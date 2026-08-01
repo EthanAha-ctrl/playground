@@ -236,22 +236,22 @@ MoE branch:
 PyTorch fp16 CPU path：
 
 ```text
-implementation: scripts/project01/torch_gemma4_fp16.py
-candidate runner: scripts/project01/collect_torch_candidate.py
-fixed config: scripts/project01/gate_common.py
+implementation: torch_gemma4_fp16.py
+candidate runner: collect_torch_candidate.py
+fixed config: gate_common.py
 ```
 
 Q4 CPU implementation artifacts：
 
 ```text
-GGUF reader: scripts/project01/gguf_reader.py
-Q4 CPU model: scripts/project01/torch_gemma4_q4.py
-Q4 -> fp16 baseline converter: scripts/project01/convert_q4_gguf_to_fp16_npy_tree.py
-Q4 CPU compare gate: scripts/project01/compare_torch_q4_cpu.py
+GGUF reader: gguf_reader.py
+Q4 CPU model: torch_gemma4_q4.py
+Q4 -> fp16 baseline converter: convert_q4_gguf_to_fp16_npy_tree.py
+Q4 CPU compare gate: compare_torch_q4_cpu.py
 Q4 CPU compare report: reports/gemma4_26b_a4b_torch_q4_cpu_compare.json
-fixed PyTorch W4ABF16 reference class: scripts/project01/torch_gemma4_q4.py::TorchGemma4Q4W4ABF16Reference
-llama.cpp CUDA teacher gate: scripts/project01/gate_llama_cpp_cuda_teacher.py
-llama.cpp CUDA speed baseline: scripts/project01/gate_baselines/llama_cpp_cuda_teacher_speed_baseline.json
+fixed PyTorch W4ABF16 reference class: torch_gemma4_q4.py::TorchGemma4Q4W4ABF16Reference
+llama.cpp CUDA teacher gate: gate_llama_cpp_cuda_teacher.py
+llama.cpp CUDA speed baseline: gate_baselines/llama_cpp_cuda_teacher_speed_baseline.json
 llama.cpp CUDA gate report: reports/gemma4_26b_a4b_llama_cpp_cuda_teacher_gate.json
 ```
 
@@ -313,10 +313,10 @@ CPU online Q4 W4A32 inference 已实现。
 PyTorch reference cleanup：
 
 ```text
-removed: scripts/project01/compare_torch_q4_gpu.py
-kept: scripts/project01/torch_gemma4_q4.py::TorchGemma4Q4ForCausalLM for CPU W4A32 oracle
-kept: scripts/project01/torch_gemma4_fp16.py for Q4-derived WFP16A32 reference
-kept: scripts/project01/torch_gemma4_q4.py::TorchGemma4Q4W4ABF16Reference for fixed BF16 numeric investigation
+removed: compare_torch_q4_gpu.py
+kept: torch_gemma4_q4.py::TorchGemma4Q4ForCausalLM for CPU W4A32 oracle
+kept: torch_gemma4_fp16.py for Q4-derived WFP16A32 reference
+kept: torch_gemma4_q4.py::TorchGemma4Q4W4ABF16Reference for fixed BF16 numeric investigation
 removed policy: no PyTorch CUDA candidate gate, no W4A32/W4ABF16 command switch
 ```
 
@@ -348,8 +348,8 @@ llama.cpp teacher extraction backend:
 ```text
 purpose: Project01 distillation buffer extraction from Gemma4 QAT Q4 GGUF
 scope: batch size 1, prefill hidden states + subset raw logits, CUDA generation gate
-Python facade: scripts/project01/llama_cpp_gemma4_teacher.py::LlamaCppGemma4Teacher
-C ABI wrapper: scripts/project01/llama_cpp_gemma4_teacher.cpp
+Python facade: llama_cpp_gemma4_teacher.py::LlamaCppGemma4Teacher
+C ABI wrapper: llama_cpp_gemma4_teacher.cpp
 default GGUF: /mnt/s8t/lm_studio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf
 default llama.cpp source: reference/llama.cpp
 default llama.cpp CUDA build, when present: /mnt/s8t/scratch-up-llm/probes/llama_cpp_build_cuda
@@ -388,7 +388,7 @@ prefill speed benchmark kind: chunked prefill
 llama.cpp CUDA teacher gate command:
 
 ```text
-uv run python scripts/project01/gate_llama_cpp_cuda_teacher.py
+uv run python gate_llama_cpp_cuda_teacher.py
 ```
 
 Gate checks:
@@ -437,17 +437,17 @@ torch.compile: embed, all transformer blocks, and final logits
 Project01 scripts do not expose command-line arguments. Run the script only:
 
 ```text
-.venv/bin/python scripts/project01/run_torch_compiled_prompt2048.py
-.venv/bin/python scripts/project01/collect_torch_candidate.py
-.venv/bin/python scripts/project01/convert_q4_gguf_to_fp16_npy_tree.py
-.venv/bin/python scripts/project01/compare_torch_q4_cpu.py
-uv run python scripts/project01/gate_llama_cpp_cuda_teacher.py
+.venv/bin/python run_torch_compiled_prompt2048.py
+.venv/bin/python collect_torch_candidate.py
+.venv/bin/python convert_q4_gguf_to_fp16_npy_tree.py
+.venv/bin/python compare_torch_q4_cpu.py
+uv run python gate_llama_cpp_cuda_teacher.py
 ```
 
 2048 上限 Torch generation：
 
 ```text
-script: scripts/project01/run_torch_compiled_prompt2048.py
+script: run_torch_compiled_prompt2048.py
 result: reports/gemma4_26b_a4b_torch_fp16_compiled_prompt7_max2048.json
 progress: reports/gemma4_26b_a4b_torch_fp16_compiled_prompt7_max2048_progress.json
 ```
@@ -497,8 +497,8 @@ reports/gemma4_26b_a4b_candidate_outputs.jsonl
 
 ```bash
 cd /mnt/s8t/scratch-up-llm/playground
-.venv/bin/python scripts/project01/collect_torch_candidate.py
-.venv/bin/python scripts/project01/generate_teacher_gate_report.py
+.venv/bin/python collect_torch_candidate.py
+.venv/bin/python generate_teacher_gate_report.py
 ```
 
 6. 生成人工验收用 Markdown：

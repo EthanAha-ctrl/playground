@@ -1,9 +1,3 @@
-[submodule "reference/differentiable-plasticity"]
-	path = reference/differentiable-plasticity
-	url = https://github.com/uber-research/differentiable-plasticity
-[submodule "reference/backpropamine"]
-	path = reference/backpropamine
-	url = https://github.com/uber-research/backpropamine
 [submodule "reference/minimind"]
 	path = reference/minimind
 	url = https://github.com/EthanAha-ctrl/minimind

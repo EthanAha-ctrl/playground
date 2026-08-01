@@ -30,7 +30,7 @@ EXPECTED_TOP20_OVERLAP = 18
 PROMPT_TPS_MIN_RATIO = 0.85
 DECODE_TPS_MIN_RATIO = 0.85
 
-SPEED_BASELINE_PATH = Path("scripts/project01/gate_baselines/llama_cpp_cuda_teacher_speed_baseline.json")
+SPEED_BASELINE_PATH = Path("gate_baselines/llama_cpp_cuda_teacher_speed_baseline.json")
 REPORT_PATH = Path("reports/gemma4_26b_a4b_llama_cpp_cuda_teacher_gate.json")
 
 
