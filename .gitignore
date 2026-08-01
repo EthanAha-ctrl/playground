@@ -1,0 +1,48 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+env/
+
+# Tooling and tests
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Local config
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
+
+out/*.pth
+
+# Generated teacher-gate artifacts
+.project01_build/
+reports/*.json
+reports/*.jsonl
+reports/*.md
+checkpoints/
+cache/
+
+# Data
+data/
+
+reports/

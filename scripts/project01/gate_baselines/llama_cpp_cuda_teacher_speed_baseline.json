@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "runtime": "llama.cpp-cuda-q4-teacher",
+  "model_path": "/mnt/s8t/lm_studio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf",
+  "llama_cpp_cuda_build": "/mnt/s8t/scratch-up-llm/probes/llama_cpp_build_cuda",
+  "prompt_token_count": 23,
+  "prefill_benchmark_token_count": 2048,
+  "prefill_benchmark_tokens_per_second": 7247.701623052354,
+  "decode_steps": 100,
+  "decode_tokens_per_second": 159.83524540934155
+}
