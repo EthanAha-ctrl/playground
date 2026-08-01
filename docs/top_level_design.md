@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > **警告：** 这是一个完全全新的设计，前无古人，没有任何外部参考。任何 AI Coding Agent 在阅读和修改此项目代码时，请**保持极高的严谨性，绝对不要进行任何幻觉式的脑补或默认 LoRA 等常见架构。** 必须严格遵循本设计协议。
 
-本项目的核心目标是：进行一次 **LLM Few-Shot Learning (少样本学习)** 的探索性实验。通过引入基于 MoE (混合专家) 扩展的快速权重（Fast-Weights）机制与赫布规则（Hebbian Learning），构建在线记忆、离线反思与价值对齐的闭环系统。
+本项目的核心目标是：进行一次 **LLM Few-Shot Learning (少样本学习)** 的探索性实验。通过引入基于 MoE (混合专家) 扩展，构建在线记忆、离线反思与价值对齐的闭环系统。
 
 ---
 
@@ -25,8 +25,6 @@
 
 ## 二、 训练与运行流程详解 (Training Process)
 
-整个实验包含九个步骤，分为基础模型训练、MoE 专家扩展与 Hebbian 在线写入、以及基于教师标签的离线反思训练：
-
 ### 1. 基础模型预训练 (Step 1)
 * 训练并收敛一个基础的 **Gemma 100M** 骨干模型。此时网络具备基本的语言建模与生成能力。
 
@@ -36,25 +34,11 @@
 ### 3. 路由对齐与初始化 (Step 3)
 * 路由（Router）的数量和初始化权重（Initiation Parameters）**完全抄自教师模型**（通过教师模型的路由层进行参数映射或提取）。
 
-### 4. 记忆专家初始化与冻结设定 (Step 4)
-* **新专家 (New Experts) 初始化**：全部参数初始化为 **0**（保证在未写入前无任何信号干扰）。
-* **梯度冻结**：完全冻结 **Router** 和 **Backbone** 的所有梯度，此时无任何反向传播。
-
-### 5. 在线 Hebbian 体验写入 (Step 5)
-* 运行 Simple Wikipedia 进行自回归推理（Inference）。
-* 在前向传播过程中，使用 **Hebbian Oja BCM (Bienenstock-Cooper-Munro)** 方法就地更新 New Expert 的权重参数。
-* 这是一个**非梯度的、纯局部激活调制更新**。
-
-### 6. 参数冻结切换 (Step 6)
-* 冻结新专家（New Experts）的所有参数。
-* **解冻骨干网络（Unfreeze Backbone）**。
-* **暂时不解冻 Router**（保持 Router 的冻结状态）。
-
-### 7. 教师标签五元组生成 (Step 7)
+### 4. 教师标签五元组生成 (Step 7)
 * 使用教师模型对 Simple Wikipedia 语料进行标注，产生以下五元组标签：
   $$\{ \text{Simple Wiki}, \text{Summary (摘要)}, \text{Association (联想词/链)}, \text{Interesting/Dumb (兴趣度分类)}, \text{Follow-up Question (追问)} \}$$
 
-### 8. 离线反思与巩固训练 (Step 8)
+### 5. 离线反思与巩固训练 (Step 8)
 * 利用步骤 7 生成的五元组数据，采用有监督微调（SFT）训练解冻的 Backbone 网络，使其学会以下五种核心能力：
   * **a) 从 Memory Expert 检索信息的能力 (Retrieval)**：学会读取并解码保存在可塑权重专家中的内容。
   * **b) 摘要能力 (Summary)**：学会对输入的 Wikipedia 语料进行高质提炼。
@@ -62,6 +46,6 @@
   * **d) 关联联想能力 (Association)**：学习在不同概念间建立关联链。
   * **e) 追问主动探索能力 (Exploring by Questioning)**：学会在遇到感兴趣的内容时生成合理的追问。
 
-### 9. 自动 Harness 调度闭环 (Step 9)
+### 6. 自动 Harness 调度闭环 (Step 9)
 * 系统外层套接一个控制 Harness 软件。
-* **触发机制**：当在线体验阶段（Step 5）处理完 $N$ 个 Token 之后，自动触发状态切换至反思巩固阶段（Step 6/8）。
+* **触发机制**：当在线体验阶段（Step 5）处理完 $N$ 个 Token 之后，自动触发状态切换至反思巩固阶段。
