@@ -190,6 +190,25 @@ Teacher implementation breakdown:
 
 Golden standard 采用本地 LM Studio 跑 Hugging Face Gemma 4 26B A4B GGUF 的输出。
 LM Studio OpenAI-compatible API 中的模型 id 为： google/gemma-4-26b-a4b
+
+用 `lms` 启动：
+
+```bash
+lms daemon up
+lms load gemma-4-26b-a4b-it-qat --gpu max --context-length 2048 --yes
+lms server start --port 1234 --bind 127.0.0.1
+curl http://127.0.0.1:1234/v1/models
+```
+
+OpenAI-compatible base URL 是 `http://127.0.0.1:1234/v1`。
+
+卸载模型、释放显存：
+
+```bash
+lms unload gemma-4-26b-a4b-it-qat
+lms unload --all  # 卸载全部模型
+```
+
 历史 Q8 golden 权重：
 
 ```text
