@@ -4,10 +4,8 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -36,18 +34,6 @@ from torch_gemma4_q4 import TorchGemma4Q4ForCausalLM, load_torch_q4_gguf_checkpo
 
 DEFAULT_CACHE_GENERATE_TOKENS = 100
 DEFAULT_PROMPT_TOKEN_CAP = 0
-
-
-def _env_int(name: str, default: int) -> int:
-    value = os.environ.get(name)
-    if value is None or value == "":
-        return default
-    return int(value)
-
-
-def _env_path(name: str, default: Path) -> Path:
-    value = os.environ.get(name)
-    return Path(value) if value else default
 
 
 def compare_logits(fp16_logits: torch.Tensor, q4_logits: torch.Tensor) -> dict[str, Any]:
@@ -110,9 +96,9 @@ def progress_printer(label: str):
 def main() -> None:
     settings = dict(DEFAULT_SETTINGS)
     threads = configure_torch_cpu_threads(DEFAULT_TORCH_CPU_THREADS)
-    cache_generate_tokens = _env_int("PROJECT01_Q4_COMPARE_CACHE_GENERATE_TOKENS", DEFAULT_CACHE_GENERATE_TOKENS)
-    prompt_token_cap = _env_int("PROJECT01_Q4_COMPARE_PROMPT_TOKEN_CAP", DEFAULT_PROMPT_TOKEN_CAP)
-    fp16_checkpoint = _env_path("PROJECT01_FP16_BASELINE_CHECKPOINT", DEFAULT_Q4_DERIVED_FP16_CHECKPOINT)
+    cache_generate_tokens = DEFAULT_CACHE_GENERATE_TOKENS
+    prompt_token_cap = DEFAULT_PROMPT_TOKEN_CAP
+    fp16_checkpoint = DEFAULT_Q4_DERIVED_FP16_CHECKPOINT
 
     if not fp16_checkpoint.exists():
         raise FileNotFoundError(f"fp16 checkpoint not found: {fp16_checkpoint}")

@@ -23,18 +23,6 @@ DEFAULT_OUTPUT = Path(
 )
 
 
-def env_path(name: str, default: Path) -> Path:
-    value = os.environ.get(name)
-    return Path(value) if value else default
-
-
-def env_bool(name: str, default: bool) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value.lower() in {"1", "true", "yes", "on"}
-
-
 def expected_npy_path(output: Path, row: dict[str, Any]) -> Path:
     return output / str(row["file"])
 
@@ -90,28 +78,15 @@ def build_output_manifest(
 
 
 def main() -> int:
-    q4_gguf = env_path("PROJECT01_Q4_GGUF", DEFAULT_Q4_GGUF)
-    mapping_checkpoint = env_path("PROJECT01_MAPPING_CHECKPOINT", DEFAULT_FP16_BASELINE_CHECKPOINT)
-    output = env_path("PROJECT01_Q4_FP16_NPY_TREE", DEFAULT_OUTPUT)
-    resume = env_bool("PROJECT01_CONVERT_RESUME", True)
-    overwrite = env_bool("PROJECT01_CONVERT_OVERWRITE", False)
+    q4_gguf = DEFAULT_Q4_GGUF
+    mapping_checkpoint = DEFAULT_FP16_BASELINE_CHECKPOINT
+    output = DEFAULT_OUTPUT
 
     if not q4_gguf.exists():
         raise FileNotFoundError(f"Q4 GGUF not found: {q4_gguf}")
     manifest_path = mapping_checkpoint / "manifest.json"
     if not manifest_path.exists():
         raise FileNotFoundError(f"mapping manifest not found: {manifest_path}")
-    if output.exists() and not resume and not overwrite:
-        raise FileExistsError(
-            f"output exists: {output}; set PROJECT01_CONVERT_RESUME=1 or "
-            "PROJECT01_CONVERT_OVERWRITE=1"
-        )
-    if overwrite and output.exists():
-        raise FileExistsError(
-            f"refusing to delete existing output automatically: {output}. "
-            "Remove it manually, or use resume."
-        )
-
     source_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if source_manifest.get("format") != "project01-npy-tree":
         raise ValueError(f"mapping manifest is not a Project01 npy-tree manifest: {manifest_path}")
@@ -130,7 +105,12 @@ def main() -> int:
     for idx, row in enumerate(rows, start=1):
         out_path = expected_npy_path(output, row)
         target_shape = tuple(int(dim) for dim in row["shape"])
-        if resume and valid_existing_array(out_path, target_shape):
+        if out_path.exists() and not valid_existing_array(out_path, target_shape):
+            raise RuntimeError(
+                "Existing output tensor is unreadable or has the wrong dtype/shape; "
+                f"refusing to overwrite it: {out_path}"
+            )
+        if out_path.exists():
             skipped += 1
             print(
                 f"[q4-convert] {idx:04d}/{len(rows):04d} skip {row['target_text']}",
