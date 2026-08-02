@@ -1,0 +1,13 @@
+{
+  "add_bos": false,
+  "add_eos": false,
+  "bos_token_id": 2,
+  "eos_token_id": 1,
+  "gemma_to_new_file": "gemma_to_new.json",
+  "model_file": "tokenizer.model",
+  "new_to_gemma_file": "new_to_gemma.npy",
+  "pad_token_id": 0,
+  "type": "sentencepiece",
+  "unk_token_id": 3,
+  "vocab_size": 8000
+}

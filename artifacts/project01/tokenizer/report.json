@@ -1,0 +1,40 @@
+{
+  "evaluation": {
+    "byte_fallback_rate": 0.0,
+    "byte_fallback_tokens": 0,
+    "bytes_per_token": 2.53952802359882,
+    "chars_per_token": 2.53952802359882,
+    "prompt_count": 100,
+    "student_tokens": 3390
+  },
+  "forced_piece_count": 485,
+  "frequency_collection": {
+    "accepted_tokens": 350000000,
+    "documents_tokenized": 367694,
+    "elapsed_seconds": 398.97528214601334,
+    "row_groups_read": 507,
+    "throughput_tokens_per_second": 877247.327497121
+  },
+  "inputs": {
+    "corpus_manifest_sha256": "dfc91599fc8998f17be03cb94bf9f0491e9899e73a8506e5b3532f522f5508c8",
+    "evaluation_prompts_sha256": "1aa676508aaa520a72ee49863fd5a38019b34141d0d5776781424a6c7e44db14",
+    "gemma_tokenizer_sha256": "9f318ac4dc02f8580e3f65ff0b37286e7c3d1e5d664737bb2c8ca812b5453162"
+  },
+  "policy": "smollm2-release-weights-striped-row-groups-v1",
+  "source_token_quotas": {
+    "cosmopedia_v2": 5236908,
+    "dclm_edu": 186014962,
+    "finemath": 5935162,
+    "fineweb_edu": 124009975,
+    "infimm_webmath": 6982544,
+    "stack_edu": 21820449
+  },
+  "source_weights_tenth_billions": {
+    "cosmopedia_v2": 300,
+    "dclm_edu": 10656,
+    "finemath": 340,
+    "fineweb_edu": 7104,
+    "infimm_webmath": 400,
+    "stack_edu": 1250
+  }
+}

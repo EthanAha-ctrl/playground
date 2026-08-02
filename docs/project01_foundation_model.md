@@ -42,21 +42,70 @@ Tokenizer reduction 的频率统计预算固定为：
 ```text
 350,000,000 Gemma teacher tokens
 source: local EleutherAI/SmolLM2-135M-10B train split
-sampling: deterministic and source-aware
+implementation: build_project01_tokenizer.py
+tokenizer runtime: official SentencePiece, CPU batched encode
+sampling policy: smollm2-release-weights-striped-row-groups-v1
 ```
 
 这里的 `350M` 按原始 Gemma tokenizer 计数。它与 sanity training 的 `350M student tokens`
 是两个独立预算。
 
+Source policy 没有随机数。权重直接使用该 release README 列出的 2.005T-token mixture，使用
+Hamilton largest-remainder method 分配精确整数 quota：
+
+```text
+cosmopedia_v2:   weight=   30.0B ->   5,236,908 Gemma tokens
+dclm_edu:        weight=1,065.6B -> 186,014,962 Gemma tokens
+finemath:        weight=   34.0B ->   5,935,162 Gemma tokens
+fineweb_edu:     weight=  710.4B -> 124,009,975 Gemma tokens
+infimm_webmath:  weight=   40.0B ->   6,982,544 Gemma tokens
+stack_edu:       weight=  125.0B ->  21,820,449 Gemma tokens
+total:                            -> 350,000,000 Gemma tokens
+```
+
+Corpus traversal 固定为：验证 `train-00000-of-00085.parquet` 至
+`train-00084-of-00085.parquet` 全部存在；先访问每个 shard 的 row group `0`，再访问每个
+shard 的 row group `1`，依此类推；同一 row group 内保持 parquet 物理行顺序。每个 source
+达到自己的 quota 后跳过该 source 的后续文档。最后一个文档只统计填满该 source quota 所需
+的 token prefix。频率统计不添加 BOS/EOS。未知 source、缺 shard、schema 变化、quota 未填满
+或最终总数不等于 `350,000,000` 都直接报错退出。
+
 构建流程：
 
-1. 从本地 parquet 按固定顺序和固定 source policy 读取文本。
+1. 从本地 parquet 按上述固定顺序和 source quota 读取文本。
 2. 用 Gemma 4 tokenizer tokenize，并在累计达到 `350,000,000` Gemma tokens 时精确停止。
 3. 统计原始 Gemma token 频率。
-4. 强制保留 special/control tokens、ASCII punctuation、digits、常用 whitespace pieces、byte fallback tokens。
-5. 其余 token 按频率补齐到目标 vocab size。
-6. 输出 `new_to_gemma.npy`、`gemma_to_new.json`、以及 student tokenizer wrapper/config。
-7. 在 held-out 英文样本上报告 chars/token、bytes/token、byte-fallback rate，用来理解 8k tokenizer 的训练成本。
+4. 强制保留 CONTROL、UNKNOWN、BYTE、除 `<unusedN>` 外的 USER_DEFINED pieces、单字符
+   ASCII punctuation/digits，以及 newline/tab/`▁` whitespace pieces。
+5. 永久排除 `<unusedN>`；其余 token 按频率降序补齐到 `8000`，同频时原 Gemma ID 小者优先。
+6. Dense student ID 按原 Gemma ID 升序排列并生成裁剪后的 SentencePiece model。
+7. 在固定 100-prompt 英文样本上报告 chars/token、bytes/token、byte-fallback rate，并验证
+   每个 student piece 经 `new_to_gemma` 映射后与原 Gemma piece 完全一致。
+
+固定产物目录：
+
+```text
+artifacts/project01/tokenizer/
+  tokenizer.model
+  tokenizer_config.json
+  new_to_gemma.npy
+  gemma_to_new.json
+  report.json
+```
+
+整个目录通过同一文件系统内 rename 原子发布；目录已经存在时直接报错，不覆盖。正式命令：
+
+```text
+.venv/bin/python build_project01_tokenizer.py
+```
+
+路径或 CPU thread count 需要改变时只允许显式 CLI 参数；不读取环境变量。GPU tokenizer、
+替代 tokenizer backend 和自动 fallback 均不实现。
+
+Latest completed reduction：`350,000,000` tokens，`367,694` documents，`507` row groups，
+`398.975` seconds，`877,247 token/s`。100-prompt evaluation 得到 `2.539528 chars/token`、
+`2.539528 bytes/token`、`0` byte-fallback tokens。完整结果见
+`artifacts/project01/tokenizer/report.json`。
 
 蒸馏时不让 teacher 重新切文本。student 先用这个子集 tokenizer 得到 `student_input_ids`，再映射成 Gemma 原始 id 喂给 teacher：
 
