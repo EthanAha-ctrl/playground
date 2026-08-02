@@ -236,9 +236,12 @@ PCA statistics 必须在 GPU 上就地累计。raw teacher hidden batches 不落
 处理后立即释放。15 层 float64 covariance 的常驻 VRAM 预算约为 `1 GiB`；最终只保存每层
 mean、eigenvalues 和 `2816 x 768` PCA matrix。
 
-当前 wrapper 仍把 llama.cpp CUDA hidden 经 host buffer 和 NumPy 搬到 CPU，再复制回 PyTorch
-CUDA。该实现不满足本节要求。GPU-side PCA statistics 和 CUDA-to-CUDA projected hidden path
-完成并通过 gate 之前，PCA collection 和训练必须直接报错退出。
+当前 wrapper 通过 llama.cpp graph evaluation callback，在目标 layer tensor 完成计算后直接
+copy 到 PyTorch 预分配的 CUDA tensor。跨 `n_ubatch` 的 hidden rows 按 token 顺序写入，raw
+hidden 不经过 host buffer 或 NumPy。`CudaHiddenPCAAccumulator` 在同一 CUDA device 上以
+float64 执行 Welford/Chan mean/M2 update。已验证 64-token 的全部 15 层 mapping，以及
+513-token / `n_ubatch=128` 的跨 ubatch 拼接。repo 目前没有正式 350M PCA collection command、
+PCA artifacts 和 training path；调用这些缺失入口必须直接报错退出。
 
 蒸馏只执行 prefill。相同的 input token sequence 分别经过 teacher 和 student transformer；
 对应层为 `teacher layer 2i -> student layer i`。teacher hidden 投影到 768 维后，直接使用
@@ -470,6 +473,7 @@ default llama.cpp source: reference/llama.cpp
 fixed llama.cpp CUDA build: /mnt/s8t/scratch-up-llm/probes/llama_cpp_build_cuda
 fixed wrapper build directory: .project01_build
 fixed C++ compiler: g++
+fixed CUDA toolkit: /usr/local/cuda-13.1
 configuration: source constants and explicit Python constructor arguments only
 environment-variable overrides: forbidden
 CPU fallback: forbidden

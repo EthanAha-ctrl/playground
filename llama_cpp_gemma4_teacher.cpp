@@ -1,9 +1,15 @@
 #include "llama.h"
 #include "llama-ext.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -33,6 +39,19 @@ void ensure_backend(bool quiet) {
 }
 
 struct project01_llama_teacher {
+    struct hidden_target {
+        int32_t layer_number = 0;
+        void * cuda_output = nullptr;
+        int32_t copied_tokens = 0;
+    };
+
+    struct hidden_capture_state {
+        bool active = false;
+        int32_t expected_tokens = 0;
+        std::vector<hidden_target> targets;
+        std::string error;
+    } hidden_capture;
+
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     const llama_vocab * vocab = nullptr;
@@ -53,6 +72,143 @@ struct project01_llama_teacher {
         }
     }
 };
+
+int32_t hidden_layer_number_for_tensor(
+        const project01_llama_teacher * teacher,
+        const char * name) {
+    if (name == nullptr) {
+        return 0;
+    }
+    if (std::strcmp(name, "inp_scaled") == 0) {
+        return 1;
+    }
+    if (std::strcmp(name, "h_nextn") == 0) {
+        return teacher->n_layers;
+    }
+    constexpr const char * prefix = "l_out-";
+    constexpr size_t prefix_length = 6;
+    if (std::strncmp(name, prefix, prefix_length) != 0) {
+        return 0;
+    }
+    char * end = nullptr;
+    const long zero_based_layer = std::strtol(name + prefix_length, &end, 10);
+    if (end == name + prefix_length || *end != '\0') {
+        return 0;
+    }
+    const long layer_number = zero_based_layer + 1;
+    if (layer_number < 1 || layer_number >= teacher->n_layers) {
+        return 0;
+    }
+    return (int32_t) layer_number;
+}
+
+bool hidden_capture_fail(project01_llama_teacher * teacher, const std::string & message) {
+    teacher->hidden_capture.error = message;
+    return false;
+}
+
+bool hidden_eval_callback(ggml_tensor * tensor, bool ask, void * user_data) {
+    auto * teacher = static_cast<project01_llama_teacher *>(user_data);
+    if (teacher == nullptr || !teacher->hidden_capture.active) {
+        return false;
+    }
+
+    const int32_t layer_number = hidden_layer_number_for_tensor(teacher, tensor->name);
+    auto target_it = std::find_if(
+        teacher->hidden_capture.targets.begin(),
+        teacher->hidden_capture.targets.end(),
+        [layer_number](const project01_llama_teacher::hidden_target & target) {
+            return target.layer_number == layer_number;
+        });
+    if (target_it == teacher->hidden_capture.targets.end()) {
+        return false;
+    }
+    if (ask) {
+        return true;
+    }
+    if (!teacher->hidden_capture.error.empty()) {
+        return false;
+    }
+    if (tensor->type != GGML_TYPE_F32) {
+        return hidden_capture_fail(
+            teacher,
+            "teacher hidden tensor for layer " + std::to_string(layer_number)
+                + " must be F32, got " + ggml_type_name(tensor->type));
+    }
+    if (!ggml_is_contiguous(tensor)) {
+        return hidden_capture_fail(
+            teacher,
+            "teacher hidden tensor for layer " + std::to_string(layer_number)
+                + " is not contiguous");
+    }
+    if (tensor->ne[0] != teacher->hidden_size || tensor->ne[2] != 1 || tensor->ne[3] != 1) {
+        return hidden_capture_fail(
+            teacher,
+            "teacher hidden tensor for layer " + std::to_string(layer_number)
+                + " has unexpected shape");
+    }
+    if (tensor->buffer == nullptr || tensor->data == nullptr) {
+        return hidden_capture_fail(
+            teacher,
+            "teacher hidden tensor for layer " + std::to_string(layer_number)
+                + " has no backend buffer");
+    }
+    const ggml_backend_buffer_type_t buffer_type = ggml_backend_buffer_get_type(tensor->buffer);
+    const ggml_backend_dev_t device = ggml_backend_buft_get_device(buffer_type);
+    if (device == nullptr || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return hidden_capture_fail(
+            teacher,
+            "teacher hidden tensor for layer " + std::to_string(layer_number)
+                + " is not on a discrete GPU backend");
+    }
+
+    const int64_t rows = tensor->ne[1];
+    if (rows <= 0 || target_it->copied_tokens + rows > teacher->hidden_capture.expected_tokens) {
+        return hidden_capture_fail(
+            teacher,
+            "teacher hidden tensor rows exceed the CUDA output capacity for layer "
+                + std::to_string(layer_number));
+    }
+    const size_t row_bytes = (size_t) teacher->hidden_size * sizeof(float);
+    char * destination = static_cast<char *>(target_it->cuda_output)
+        + (size_t) target_it->copied_tokens * row_bytes;
+
+    cudaPointerAttributes source_attributes{};
+    cudaPointerAttributes destination_attributes{};
+    cudaError_t cuda_status = cudaPointerGetAttributes(&source_attributes, tensor->data);
+    if (cuda_status != cudaSuccess || source_attributes.type != cudaMemoryTypeDevice) {
+        return hidden_capture_fail(
+            teacher,
+            "llama.cpp hidden source is not CUDA device memory for layer "
+                + std::to_string(layer_number) + ": " + cudaGetErrorString(cuda_status));
+    }
+    cuda_status = cudaPointerGetAttributes(&destination_attributes, destination);
+    if (cuda_status != cudaSuccess || destination_attributes.type != cudaMemoryTypeDevice) {
+        return hidden_capture_fail(
+            teacher,
+            "PyTorch hidden destination is not CUDA device memory for layer "
+                + std::to_string(layer_number) + ": " + cudaGetErrorString(cuda_status));
+    }
+    if (source_attributes.device != destination_attributes.device) {
+        return hidden_capture_fail(
+            teacher,
+            "teacher hidden source and PyTorch destination use different CUDA devices for layer "
+                + std::to_string(layer_number));
+    }
+    cuda_status = cudaMemcpy(
+        destination,
+        tensor->data,
+        (size_t) rows * row_bytes,
+        cudaMemcpyDeviceToDevice);
+    if (cuda_status != cudaSuccess) {
+        return hidden_capture_fail(
+            teacher,
+            "CUDA device-to-device hidden copy failed for layer "
+                + std::to_string(layer_number) + ": " + cudaGetErrorString(cuda_status));
+    }
+    target_it->copied_tokens += (int32_t) rows;
+    return true;
+}
 
 void validate_teacher(project01_llama_teacher * teacher) {
     if (teacher == nullptr || teacher->model == nullptr || teacher->ctx == nullptr) {
@@ -242,6 +398,8 @@ int32_t project01_llama_teacher_create(
         ctx_params.n_threads_batch = options->n_threads_batch;
         ctx_params.no_perf = true;
         ctx_params.embeddings = false;
+        ctx_params.cb_eval = hidden_eval_callback;
+        ctx_params.cb_eval_user_data = teacher;
 
         teacher->ctx = llama_init_from_model(teacher->model, ctx_params);
         if (teacher->ctx == nullptr) {
@@ -267,6 +425,102 @@ int32_t project01_llama_teacher_create(
 
 void project01_llama_teacher_free(project01_llama_teacher * teacher) {
     delete teacher;
+}
+
+int32_t project01_llama_teacher_hidden_cuda(
+        project01_llama_teacher * teacher,
+        const int32_t * tokens,
+        int32_t n_tokens,
+        const int32_t * layer_numbers,
+        void * const * cuda_outputs,
+        int32_t n_layer_numbers) {
+    try {
+        g_last_error.clear();
+        validate_teacher(teacher);
+        if (tokens == nullptr || n_tokens <= 0) {
+            return fail("tokens must be non-null and non-empty");
+        }
+        if (layer_numbers == nullptr || cuda_outputs == nullptr || n_layer_numbers <= 0) {
+            return fail("hidden layer numbers and CUDA outputs must be non-null and non-empty");
+        }
+        if (n_tokens > teacher->n_ctx || n_tokens > teacher->n_batch) {
+            return fail("token count exceeds llama.cpp context or batch capacity");
+        }
+
+        auto & capture = teacher->hidden_capture;
+        if (capture.active) {
+            return fail("a teacher hidden capture is already active");
+        }
+        capture.expected_tokens = n_tokens;
+        capture.targets.clear();
+        capture.error.clear();
+        capture.targets.reserve((size_t) n_layer_numbers);
+        for (int32_t index = 0; index < n_layer_numbers; ++index) {
+            const int32_t layer_number = layer_numbers[index];
+            if (layer_number < 1 || layer_number > teacher->n_layers) {
+                return fail(
+                    "hidden layer number must be in [1, "
+                        + std::to_string(teacher->n_layers) + "]");
+            }
+            if (cuda_outputs[index] == nullptr) {
+                return fail(
+                    "CUDA output pointer is null for layer " + std::to_string(layer_number));
+            }
+            const bool duplicate = std::any_of(
+                capture.targets.begin(),
+                capture.targets.end(),
+                [layer_number](const project01_llama_teacher::hidden_target & target) {
+                    return target.layer_number == layer_number;
+                });
+            if (duplicate) {
+                return fail("duplicate hidden layer number: " + std::to_string(layer_number));
+            }
+            capture.targets.push_back({layer_number, cuda_outputs[index], 0});
+        }
+
+        struct capture_scope {
+            project01_llama_teacher::hidden_capture_state & state;
+            ~capture_scope() {
+                state.active = false;
+            }
+        } scope{capture};
+
+        llama_memory_clear(llama_get_memory(teacher->ctx), true);
+        llama_batch batch = make_prefill_batch(tokens, n_tokens, teacher->vocab_size);
+        for (int32_t index = 0; index < n_tokens; ++index) {
+            batch.logits[index] = index == n_tokens - 1 ? 1 : 0;
+        }
+        capture.active = true;
+        const int32_t decode_rc = llama_decode(teacher->ctx, batch);
+        llama_synchronize(teacher->ctx);
+        llama_batch_free(batch);
+
+        if (!capture.error.empty()) {
+            return fail(capture.error);
+        }
+        if (decode_rc != 0) {
+            return fail("hidden prefill llama_decode failed with code " + std::to_string(decode_rc));
+        }
+        for (const auto & target : capture.targets) {
+            if (target.copied_tokens != n_tokens) {
+                return fail(
+                    "teacher hidden capture for layer " + std::to_string(target.layer_number)
+                        + " copied " + std::to_string(target.copied_tokens)
+                        + " of " + std::to_string(n_tokens) + " tokens");
+            }
+        }
+        return 0;
+    } catch (const std::exception & ex) {
+        if (teacher != nullptr) {
+            teacher->hidden_capture.active = false;
+        }
+        return fail(ex.what());
+    } catch (...) {
+        if (teacher != nullptr) {
+            teacher->hidden_capture.active = false;
+        }
+        return fail("unknown exception during CUDA teacher hidden capture");
+    }
 }
 
 int32_t project01_llama_teacher_generation_gate(

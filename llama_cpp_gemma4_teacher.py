@@ -27,10 +27,10 @@ DEFAULT_WRAPPER_BUILD_DIR = REPO_ROOT / ".project01_build"
 WRAPPER_SOURCE = Path(__file__).with_suffix(".cpp")
 WRAPPER_LIBRARY_NAME = "libproject01_llama_cpp_gemma4_teacher.so"
 FIXED_CXX = Path("/usr/bin/g++")
+FIXED_CUDA_TOOLKIT = Path("/usr/local/cuda-13.1")
 DISTILLATION_BACKEND_ERROR = (
-    "Project01 hidden distillation is unavailable: the retired wrapper copied complete "
-    "hidden sequences through host/NumPy memory. Implement and gate CUDA-to-CUDA hidden "
-    "transport plus GPU-side PCA statistics before PCA collection or training."
+    "Project01 teacher distillation exposes hidden states only. Logits, host tensors, "
+    "NumPy hidden buffers, and CPU fallback are forbidden."
 )
 
 
@@ -102,6 +102,148 @@ class LlamaCppGenerationGateResult:
     decode_tokens_per_second: float
 
 
+@dataclasses.dataclass(frozen=True)
+class LlamaCppDistillationBuffers:
+    """CUDA-resident teacher hidden states keyed by one-based layer number."""
+
+    hidden_states: dict[int, torch.Tensor]
+
+
+def _normalize_hidden_layer_numbers(
+    hidden_layer_numbers: tuple[int, ...] | list[int],
+) -> tuple[int, ...]:
+    normalized = tuple(int(layer_number) for layer_number in hidden_layer_numbers)
+    if not normalized:
+        raise ValueError("hidden_layer_numbers must not be empty")
+    seen: set[int] = set()
+    for layer_number in normalized:
+        if layer_number < 1 or layer_number > NUM_LAYERS:
+            raise ValueError(
+                f"hidden layer number must be in [1, {NUM_LAYERS}], got {layer_number}"
+            )
+        if layer_number in seen:
+            raise ValueError(f"duplicate hidden layer number: {layer_number}")
+        seen.add(layer_number)
+    return normalized
+
+
+def _merge_mean_m2(
+    count: int,
+    mean: torch.Tensor,
+    m2: torch.Tensor,
+    batch_count: int,
+    batch_mean: torch.Tensor,
+    batch_m2: torch.Tensor,
+) -> tuple[int, torch.Tensor, torch.Tensor]:
+    """Merge two populations with the Chan parallel-variance identity."""
+
+    if count <= 0 or batch_count <= 0:
+        raise ValueError("both populations must contain at least one sample")
+    total_count = count + batch_count
+    delta = batch_mean - mean
+    merged_mean = mean + delta * (batch_count / total_count)
+    correction = torch.outer(delta, delta) * (count * batch_count / total_count)
+    return total_count, merged_mean, m2 + batch_m2 + correction
+
+
+class CudaHiddenPCAAccumulator:
+    """Per-layer CUDA float64 mean/M2 statistics for exact hidden-state PCA."""
+
+    def __init__(
+        self,
+        hidden_layer_numbers: tuple[int, ...] | list[int],
+        *,
+        hidden_size: int = EMBED_DIM,
+        device: str | torch.device = "cuda:0",
+    ) -> None:
+        self.hidden_layer_numbers = _normalize_hidden_layer_numbers(hidden_layer_numbers)
+        self.hidden_size = int(hidden_size)
+        self.device = torch.device(device)
+        if self.hidden_size <= 0:
+            raise ValueError("hidden_size must be positive")
+        if self.device.type != "cuda":
+            raise ValueError("Project01 PCA statistics require a CUDA device")
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is required for Project01 PCA statistics")
+
+        self.counts = {layer_number: 0 for layer_number in self.hidden_layer_numbers}
+        self.means = {
+            layer_number: torch.zeros(
+                (self.hidden_size,), dtype=torch.float64, device=self.device
+            )
+            for layer_number in self.hidden_layer_numbers
+        }
+        self.m2 = {
+            layer_number: torch.zeros(
+                (self.hidden_size, self.hidden_size),
+                dtype=torch.float64,
+                device=self.device,
+            )
+            for layer_number in self.hidden_layer_numbers
+        }
+
+    @torch.inference_mode()
+    def update(self, hidden_states: dict[int, torch.Tensor]) -> None:
+        if tuple(hidden_states) != self.hidden_layer_numbers:
+            raise ValueError(
+                "hidden state layers/order must exactly match the PCA accumulator: "
+                f"expected {self.hidden_layer_numbers}, got {tuple(hidden_states)}"
+            )
+        for layer_number in self.hidden_layer_numbers:
+            hidden = hidden_states[layer_number]
+            if hidden.device != self.device or not hidden.is_cuda:
+                raise ValueError(
+                    f"layer {layer_number} hidden state must be on {self.device}, got {hidden.device}"
+                )
+            if hidden.dtype != torch.float32:
+                raise ValueError(
+                    f"layer {layer_number} hidden state must be float32, got {hidden.dtype}"
+                )
+            if hidden.ndim != 3 or hidden.shape[0] != 1 or hidden.shape[2] != self.hidden_size:
+                raise ValueError(
+                    f"layer {layer_number} hidden state must have shape [1, T, {self.hidden_size}], "
+                    f"got {tuple(hidden.shape)}"
+                )
+            if not hidden.is_contiguous():
+                raise ValueError(f"layer {layer_number} hidden state must be contiguous")
+
+            samples = hidden.reshape(-1, self.hidden_size).to(dtype=torch.float64)
+            batch_count = samples.shape[0]
+            if batch_count <= 0:
+                raise ValueError(f"layer {layer_number} hidden state contains no token positions")
+            batch_mean = samples.mean(dim=0)
+            centered = samples - batch_mean
+            batch_m2 = centered.T @ centered
+
+            count = self.counts[layer_number]
+            if count == 0:
+                self.counts[layer_number] = batch_count
+                self.means[layer_number].copy_(batch_mean)
+                self.m2[layer_number].copy_(batch_m2)
+                continue
+            merged_count, merged_mean, merged_m2 = _merge_mean_m2(
+                count,
+                self.means[layer_number],
+                self.m2[layer_number],
+                batch_count,
+                batch_mean,
+                batch_m2,
+            )
+            self.counts[layer_number] = merged_count
+            self.means[layer_number] = merged_mean
+            self.m2[layer_number] = merged_m2
+
+    def covariance(self, layer_number: int) -> torch.Tensor:
+        if layer_number not in self.counts:
+            raise KeyError(f"layer {layer_number} is not tracked")
+        count = self.counts[layer_number]
+        if count < 2:
+            raise RuntimeError(
+                f"layer {layer_number} needs at least two samples, currently has {count}"
+            )
+        return self.m2[layer_number] / (count - 1)
+
+
 def _as_path(value: str | PathLike[str] | Path) -> Path:
     return Path(value).expanduser().resolve()
 
@@ -120,11 +262,26 @@ def build_wrapper(config: LlamaCppBuildConfig | None = None, *, force: bool = Fa
     llama_h = config.llama_cpp_dir / "include" / "llama.h"
     llama_ext_h = config.llama_cpp_dir / "src" / "llama-ext.h"
     ggml_include = config.llama_cpp_dir / "ggml" / "include"
+    ggml_h = ggml_include / "ggml.h"
+    ggml_backend_h = ggml_include / "ggml-backend.h"
     libllama = config.build_bin_dir / "libllama.so"
     libggml_cuda = config.build_bin_dir / "libggml-cuda.so"
+    cuda_runtime_header = FIXED_CUDA_TOOLKIT / "include" / "cuda_runtime_api.h"
+    cuda_runtime_library = FIXED_CUDA_TOOLKIT / "lib64" / "libcudart.so"
     output = config.wrapper_library
 
-    required = (FIXED_CXX, WRAPPER_SOURCE, llama_h, llama_ext_h, libllama, libggml_cuda)
+    required = (
+        FIXED_CXX,
+        WRAPPER_SOURCE,
+        llama_h,
+        llama_ext_h,
+        ggml_h,
+        ggml_backend_h,
+        libllama,
+        libggml_cuda,
+        cuda_runtime_header,
+        cuda_runtime_library,
+    )
     missing = [str(path) for path in required if not path.exists()]
     if missing:
         raise FileNotFoundError(
@@ -149,8 +306,12 @@ def build_wrapper(config: LlamaCppBuildConfig | None = None, *, force: bool = Fa
         str(config.llama_cpp_dir / "src"),
         "-I",
         str(ggml_include),
+        "-I",
+        str(FIXED_CUDA_TOOLKIT / "include"),
         str(libllama),
+        str(cuda_runtime_library),
         "-Wl,-rpath," + str(config.build_bin_dir),
+        "-Wl,-rpath," + str(FIXED_CUDA_TOOLKIT / "lib64"),
     ]
     subprocess.run(cmd, check=True)
     return output
@@ -194,6 +355,15 @@ def _load_cdll(config: LlamaCppBuildConfig | None = None) -> ctypes.CDLL:
     lib.project01_llama_teacher_create.restype = ctypes.c_int32
     lib.project01_llama_teacher_free.argtypes = [ctypes.c_void_p]
     lib.project01_llama_teacher_free.restype = None
+    lib.project01_llama_teacher_hidden_cuda.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int32,
+    ]
+    lib.project01_llama_teacher_hidden_cuda.restype = ctypes.c_int32
     lib.project01_llama_teacher_generation_gate.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_int32),
@@ -231,10 +401,7 @@ def _normalize_tokens(tokens: torch.Tensor | np.ndarray | list[int] | list[list[
 
 
 class LlamaCppGemma4Teacher:
-    """Fixed llama.cpp CUDA Q4 teacher used by the numeric and speed gate.
-
-    Hidden distillation stays disabled until a CUDA-to-CUDA transport exists.
-    """
+    """Fixed llama.cpp CUDA Q4 teacher for hidden distillation and runtime gates."""
 
     def __init__(
         self,
@@ -325,8 +492,50 @@ class LlamaCppGemma4Teacher:
         logit_token_ids: torch.Tensor | np.ndarray | list[int] | tuple[int, ...] | None = None,
         return_last_only: bool = False,
         return_final_hidden_states: bool = False,
-    ) -> NoReturn:
-        raise RuntimeError(DISTILLATION_BACKEND_ERROR)
+    ) -> LlamaCppDistillationBuffers:
+        if loss_mask is not None:
+            raise ValueError(
+                "loss_mask is unsupported: Project01 PCA consumes every packed token position"
+            )
+        if logit_token_ids is not None:
+            raise ValueError(DISTILLATION_BACKEND_ERROR)
+        if return_last_only:
+            raise ValueError("return_last_only is incompatible with full-sequence hidden distillation")
+        if return_final_hidden_states:
+            raise ValueError(
+                "request teacher layer 30 explicitly for the post-output-norm final hidden state"
+            )
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is required for Project01 teacher hidden extraction")
+
+        token_ids = _normalize_tokens(tokens)
+        layers = _normalize_hidden_layer_numbers(hidden_layer_numbers)
+        cuda_device = torch.device("cuda", 0)
+        hidden_states = {
+            layer_number: torch.empty(
+                (1, token_ids.shape[0], self.hidden_size),
+                dtype=torch.float32,
+                device=cuda_device,
+            )
+            for layer_number in layers
+        }
+        layer_array = np.ascontiguousarray(layers, dtype=np.int32)
+        pointer_array_type = ctypes.c_void_p * len(layers)
+        output_pointers = pointer_array_type(
+            *(ctypes.c_void_p(hidden_states[layer_number].data_ptr()) for layer_number in layers)
+        )
+
+        rc = self._lib.project01_llama_teacher_hidden_cuda(
+            self._handle,
+            token_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.c_int32(token_ids.shape[0]),
+            layer_array.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            output_pointers,
+            ctypes.c_int32(len(layers)),
+        )
+        if rc != 0:
+            raise RuntimeError(_last_error(self._lib))
+        return LlamaCppDistillationBuffers(hidden_states=hidden_states)
 
     def logits_for_tokens(
         self,
