@@ -5,17 +5,25 @@ sanity train tokens: 350M
 full first train tokens: 10B
 dataset recipe: SmolLM2-135M style, single-stage high-quality mix
 
-直接使用 `EleutherAI/SmolLM2-135M-10B`。
-需要自己重建 10B token mix，按 `EleutherAI/SmolLM2-135M-10B` dataset card 中的 2T 近似比例缩放：
+直接使用已经下载的官方 `EleutherAI/SmolLM2-135M-10B`，不重建或重新混合 corpus：
 
 ```text
-DCLM-Edu:        5.31B tokens
-FineWeb-Edu:     3.54B tokens
-Stack-Edu:       0.62B tokens
-InfiMM-WebMath:  0.20B tokens
-FineMath:        0.17B tokens
-Cosmopedia v2:   0.15B tokens
+dataset: EleutherAI/SmolLM2-135M-10B
+split: train
+local data: /mnt/s8t/dataset-corpus/EleutherAI/SmolLM2-135M-10B/data/train-*.parquet
+shards: 85 / 85
+documents: 10,058,156
+parquet bytes: 25,564,441,952
+columns: text, source
 ```
+
+本地 85 个 shard 已逐文件通过 SHA-256 清单验证，全部 parquet footer 可读，首、中、末
+shard 的实际记录可读。本项目以该官方 10B release 作为唯一 raw corpus，不再维护另一份
+source-mix 配方。
+
+官方数据集名称中的 `10B` 使用发布方的 token 计数。Project01 的 `350M` 和 `10B` 训练
+预算统一使用最终 student tokenizer 计数。完成 8k tokenizer reduction 后，packer 必须按
+student token count 精确停止；不得假设完整遍历一次 parquet 恰好等于 10B student tokens。
 
 ## 2. Tokenizer
 
@@ -29,23 +37,32 @@ new_to_gemma[student_id] = original_gemma_token_id
 
 8k vocab
 
+Tokenizer reduction 的频率统计预算固定为：
+
+```text
+350,000,000 Gemma teacher tokens
+source: local EleutherAI/SmolLM2-135M-10B train split
+sampling: deterministic and source-aware
+```
+
+这里的 `350M` 按原始 Gemma tokenizer 计数。它与 sanity training 的 `350M student tokens`
+是两个独立预算。
+
 构建流程：
 
-1. 用 Gemma 4 tokenizer 对 `EleutherAI/SmolLM2-135M-10B` 抽样 tokenize。
-2. 统计原始 Gemma token 频率。
-3. 强制保留 special/control tokens、ASCII punctuation、digits、常用 whitespace pieces、byte fallback tokens。
-4. 其余 token 按频率补齐到目标 vocab size。
-5. 输出 `new_to_gemma.npy`、`gemma_to_new.json`、以及 student tokenizer wrapper/config。
-6. 在 held-out 英文样本上报告 chars/token、bytes/token、byte-fallback rate，用来理解 8k tokenizer 的训练成本。
+1. 从本地 parquet 按固定顺序和固定 source policy 读取文本。
+2. 用 Gemma 4 tokenizer tokenize，并在累计达到 `350,000,000` Gemma tokens 时精确停止。
+3. 统计原始 Gemma token 频率。
+4. 强制保留 special/control tokens、ASCII punctuation、digits、常用 whitespace pieces、byte fallback tokens。
+5. 其余 token 按频率补齐到目标 vocab size。
+6. 输出 `new_to_gemma.npy`、`gemma_to_new.json`、以及 student tokenizer wrapper/config。
+7. 在 held-out 英文样本上报告 chars/token、bytes/token、byte-fallback rate，用来理解 8k tokenizer 的训练成本。
 
 蒸馏时不让 teacher 重新切文本。student 先用这个子集 tokenizer 得到 `student_input_ids`，再映射成 Gemma 原始 id 喂给 teacher：
 
 ```python
 teacher_input_ids = new_to_gemma[student_input_ids]
-teacher_logits_sub = teacher_logits[..., new_to_gemma]
 ```
-
-KL loss 计算前，teacher logits 需要在 subset vocab 上重新归一化。
 
 
 
@@ -85,6 +102,15 @@ pretrain_seq_len: 2048
 
 - `num_attention_heads=12` and `num_key_value_heads=6` preserve the Gemma-style `2:1` GQA ratio.
 
+```text
+sanity run:     350,000,000 student tokens
+full first run: 10,000,000,000 student tokens
+objective:      prefill hidden-sequence channel CE
+```
+
+两个训练规模使用相同的 prefill distillation objective。训练 token budget 在 fixed-block packing
+之后按有效 student token positions 计数。
+
 ## 5. Distillation Plan
 
 蒸馏是本项目主线。
@@ -94,9 +120,11 @@ teacher 生产运行时使用本项目 wrapper 管理的 llama.cpp CUDA path。t
 ```text
 GGUF QAT Q4_0 weights
 -> llama.cpp CUDA teacher runtime on RTX 6000 Ada
--> Project01 wrapper returns logits / hidden buffers as tensors
+-> Project01 wrapper exposes teacher hidden buffers on CUDA
+-> frozen teacher PCA projects 2816 -> 768 on CUDA
+-> per-token channel CE compares teacher and student hidden sequences
 -> PyTorch W4A32 / WFP16A32 / W4ABF16 references guard numeric drift
--> student loss consumes tensors directly
+-> student loss consumes CUDA tensors directly
 ```
 
 Q4 model local paths:
@@ -141,34 +169,54 @@ Student tokenizer 是 Gemma tokenizer 的 `8k` 英文子集，并保留 `student
 
 ```python
 teacher_input_ids = new_to_gemma[student_input_ids]
-teacher_logits_sub = teacher_logits[..., new_to_gemma]
 ```
-
-Teacher logits 在 subset vocab 上重新归一化后，与 student logits 做 KL。
 
 Gemma hidden size 是 `2816`，student hidden size 是 `768`，不能直接做 MSE。
 `teacher_pca` 是离线预计算并冻结的：
 
-1. 对每个被蒸馏的 teacher layer `2, 4, ..., 30`，在训练语料样本上收集一小批 teacher hidden states。
-2. 对该层 hidden states 做 PCA/SVD，取 top `768` 个主方向。
-3. 固定该层投影矩阵 `teacher_pca[layer]: 2816 -> 768`。
+1. 使用 `350,000,000` 个有效 packed prefill student-token positions，不抽样 hidden positions。
+2. 对 teacher layers `2, 4, ..., 30` 的全部 token hidden states 在线累计统计量。
+3. 每层只保留 `count`、`running_mean[2816]` 和 `running_M2[2816, 2816]`。
+4. 使用 Welford/Chan batch update，按累计 token count 合并 mean/covariance；其结果在浮点
+   误差范围内等效于一次性对全部 350M hidden vectors 计算 covariance。
+5. 完成 streaming statistics 后，对每层 covariance 做 eigendecomposition，取 top `768`
+   个主方向。
+6. 固定该层投影矩阵 `teacher_pca[layer]: 2816 -> 768`。
 
-蒸馏时将 teacher hidden 投影到 768 维，再和 student hidden 对齐。
+PCA statistics 必须在 GPU 上就地累计。raw teacher hidden batches 不落盘、不进入 CPU DRAM，
+处理后立即释放。15 层 float64 covariance 的常驻 VRAM 预算约为 `1 GiB`；最终只保存每层
+mean、eigenvalues 和 `2816 x 768` PCA matrix。
+
+当前 wrapper 仍把 llama.cpp CUDA hidden 经 host buffer 和 NumPy 搬到 CPU，再复制回 PyTorch
+CUDA。该实现不满足本节要求。GPU-side PCA statistics 和 CUDA-to-CUDA projected hidden path
+完成并通过 gate 之前，PCA collection 和训练必须直接报错退出。
+
+蒸馏只执行 prefill。相同的 input token sequence 分别经过 teacher 和 student transformer；
+对应层为 `teacher layer 2i -> student layer i`。teacher hidden 投影到 768 维后，直接使用
+raw hidden channels 做 soft-target cross entropy：
 
 ```python
 teacher_h_768 = teacher_h_2816 @ teacher_pca[layer]
-loss_hidden = mse(norm(student_h_768), norm(teacher_h_768))
+teacher_prob = softmax(teacher_h_768.float(), dim=-1)
+student_log_prob = log_softmax(student_h_768.float(), dim=-1)
+loss_per_token = -(teacher_prob * student_log_prob).sum(dim=-1)
+loss_layer = masked_mean(loss_per_token, loss_mask)
+loss = mean(loss_layer for each of the 15 mapped layers)
 ```
-
-Loss Schedule:
 
 ```text
-0B - 1B tokens:    CE only
-1B - 10B tokens:   hidden PCA loss
+CE axis: 768 hidden channels
+normalization before softmax: none
+temperature: 1.0
+teacher gradient: detached
+valid positions: loss_mask == true
 ```
 
+训练 objective 不包含 next-token prediction、teacher argmax hard labels、teacher/student logits
+KL、full-vocab KL 或 subset-vocab KL。这里的 CE 专指对应 teacher/student hidden sequence 在
+每个 token position 上的 768-channel soft-target cross entropy。
+
 不蒸馏 teacher router 或 expert activation；backbone 只有 `1` 个普通 FFN expert。
-不做 full-vocab KL；只在 student 8k subset vocab 上蒸馏。
 
 Teacher implementation breakdown:
 
@@ -354,27 +402,29 @@ Distillation-facing API:
 teacher_buf = teacher.distillation_buffers_for_tokens(
     teacher_input_ids,
     hidden_layer_numbers=(2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30),
-    logit_token_ids=new_to_gemma,
-    return_last_only=False,
 )
 
-teacher_logits_sub = teacher_buf.logits
 teacher_hidden = teacher_buf.hidden_states[2]
+assert teacher_hidden.is_cuda
 ```
 
 llama.cpp teacher extraction backend:
 
 ```text
-purpose: Project01 distillation buffer extraction from Gemma4 QAT Q4 GGUF
-scope: batch size 1, prefill hidden states + subset raw logits, CUDA generation gate
+purpose: Project01 distillation hidden extraction from Gemma4 QAT Q4 GGUF
+training scope: batch size 1, prefill hidden states, CUDA-to-CUDA output only
+gate-only scope: raw logits and deterministic CUDA generation
 Python facade: llama_cpp_gemma4_teacher.py::LlamaCppGemma4Teacher
 C ABI wrapper: llama_cpp_gemma4_teacher.cpp
 default GGUF: /mnt/s8t/lm_studio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf
 default llama.cpp source: reference/llama.cpp
-default llama.cpp CUDA build, when present: /mnt/s8t/scratch-up-llm/probes/llama_cpp_build_cuda
-default llama.cpp CPU fallback build: /mnt/s8t/scratch-up-llm/probes/llama_cpp_build_cpu
-override env: PROJECT01_LLAMA_CPP_DIR, PROJECT01_LLAMA_CPP_BUILD, PROJECT01_LLAMA_CPP_WRAPPER_BUILD_DIR, PROJECT01_LLAMA_CPP_N_GPU_LAYERS
-GPU default: all layers offloaded when libggml-cuda.so is present; pass n_gpu_layers=0 for CPU
+fixed llama.cpp CUDA build: /mnt/s8t/scratch-up-llm/probes/llama_cpp_build_cuda
+fixed wrapper build directory: .project01_build
+fixed C++ compiler: g++
+configuration: source constants and explicit Python constructor arguments only
+environment-variable overrides: forbidden
+CPU fallback: forbidden
+GPU policy: all layers offloaded; missing CUDA library or GPU access is fatal
 ```
 
 Layer mapping policy:
@@ -382,7 +432,7 @@ Layer mapping policy:
 ```text
 requested teacher layer k in [1, 29] -> llama.cpp layer_inp[k]
 requested teacher layer 30          -> llama.cpp final post-output-norm nextn hidden
-raw logits subset                   -> llama_get_logits_ith(ctx, row)[logit_token_ids]
+raw logits subset for numeric gate  -> llama_get_logits_ith(ctx, row)[logit_token_ids]
 ```
 
 
@@ -407,7 +457,7 @@ prefill speed benchmark kind: chunked prefill
 llama.cpp CUDA teacher gate command:
 
 ```text
-uv run python gate_llama_cpp_cuda_teacher.py
+.venv/bin/python gate_llama_cpp_cuda_teacher.py
 ```
 
 Gate checks:
@@ -441,26 +491,14 @@ generated token comparison:
 report: reports/gemma4_26b_a4b_llama_cpp_cuda_teacher_gate.json
 ```
 
-当前固定配置：
-
-```text
-prompt: Explain why the sky appears blue during the day.
-temperature: 0
-top_p: 1
-max_new_tokens: 2048
-cache_length: 4096
-torch threads: 8
-torch.compile: embed, all transformer blocks, and final logits
-```
-
-Project01 scripts do not expose command-line arguments. Run the script only:
+Teacher reference scripts do not expose command-line arguments. Run the script only:
 
 ```text
 .venv/bin/python run_torch_compiled_prompt2048.py
 .venv/bin/python collect_torch_candidate.py
 .venv/bin/python convert_q4_gguf_to_fp16_npy_tree.py
 .venv/bin/python compare_torch_q4_cpu.py
-uv run python gate_llama_cpp_cuda_teacher.py
+.venv/bin/python gate_llama_cpp_cuda_teacher.py
 ```
 
 2048 上限 Torch generation：
@@ -471,101 +509,59 @@ result: reports/gemma4_26b_a4b_torch_fp16_compiled_prompt7_max2048.json
 progress: reports/gemma4_26b_a4b_torch_fp16_compiled_prompt7_max2048_progress.json
 ```
 
-验收流程：
+The PyTorch fp16/Q4 paths and LM Studio artifacts in this section are teacher-reproduction references.
+They are not the 100M student and are not production distillation runtimes.
+
+Pre-training hard gates：
+
+```text
+local corpus: 85 / 85 SHA-256 checks pass
+teacher runtime: llama.cpp CUDA numeric and speed gate passes
+hidden transport: CUDA-to-CUDA; any host/NumPy hidden path is fatal
+PCA statistics: all valid positions included; running count must finish at exactly 350,000,000
+runtime configuration: fixed source constants; environment overrides and CPU fallback are forbidden
+```
+
+## 8. Student Prefill Evaluation
+
+Student evaluation happens after the corresponding 350M or 10B distillation run. The fixed 100-prompt
+set is used for prefill hidden evaluation：
 
 1. 固定一份 `prompts/gemma4_26b_a4b_100.jsonl`，包含 100 条英文 prompt。
    覆盖事实问答、续写、摘要、数学、代码、指令跟随、长上下文、格式化输出、边界 token 等场景。
-2. 固定 generation settings：
+2. 使用 student 8k tokenizer 产生 input ids，再通过 `new_to_gemma` 生成完全对齐的 teacher
+   input ids。
+3. teacher 固定为 llama.cpp CUDA Gemma 4 26B A4B QAT Q4 runtime；candidate 固定为当前
+   100M student checkpoint。
+4. 两边只执行 prefill，不执行 generation。对 15 组 mapped layers 记录：
 
 ```text
-temperature: 0
-top_p: 1
-max_new_tokens: 2048
-stop_tokens: Gemma 4 / LM Studio 实际使用的 stop tokens
-system_prompt: empty unless explicitly tested
-chat_template: Gemma 4 format, must be recorded
+valid token count
+per-layer raw-hidden channel CE
+mean raw-hidden channel CE across 15 mapped layers
+non-finite value count
 ```
 
-3. 通过 LM Studio OpenAI-compatible endpoint 跑 GGUF golden，输出：
+5. 输出固定为：
 
 ```text
-reports/gemma4_26b_a4b_golden_outputs.jsonl
+reports/project01_student_prefill_hidden_ce_100.json
 ```
 
-每行至少记录：
+该 evaluation 衡量当前训练 objective 本身。Project01 没有 next-token objective，因此
+generated-text exact match、sampling quality、perplexity 和 2048-token generation 不作为 student
+acceptance criteria。
+
+报告至少记录：
 
 ```json
 {
-  "id": 1,
-  "prompt": "...",
-  "model": "lmstudio-gemma4-26b-a4b-gguf",
-  "settings": {},
-  "response": "...",
-  "finish_reason": "...",
-  "latency_ms": 0
+  "teacher_runtime": "llama.cpp-cuda-q4",
+  "student_checkpoint": "...",
+  "prompt_count": 100,
+  "valid_token_count": 0,
+  "layer_channel_ce": {},
+  "mean_channel_ce": 0.0,
+  "non_finite_value_count": 0
 }
 ```
-
-5. 本项目实现优先使用 PyTorch candidate，跑同一份 prompt 和同一套 generation settings，输出：
-
-```text
-reports/gemma4_26b_a4b_candidate_outputs.jsonl
-```
-
-命令固定为 no-arg：
-
-```bash
-cd /mnt/s8t/scratch-up-llm/playground
-.venv/bin/python collect_torch_candidate.py
-.venv/bin/python generate_teacher_gate_report.py
-```
-
-6. 生成人工验收用 Markdown：
-
-```text
-reports/gemma4_26b_a4b_lmstudio_comparison.md
-```
-
-表格格式：
-
-| # | Prompt | LM Studio GGUF Golden | Our Implementation | Notes | Pass? |
-|---|--------|------------------------|--------------------|-------|-------|
-| 1 | ... | ... | ... | ... | ... |
-
-7. 附带机器辅助 summary，但最终以人工 sign-off 为准：
-
-```text
-exact_match_count
-near_match_count
-clear_divergence_count
-empty_output_count
-garbled_output_count
-template_leak_count
-avg_length_delta
-```
-
-8. 若 candidate 明显偏离 golden，按以下顺序回溯：
-
-```text
-tokenizer
-prompt template
-special tokens / stop tokens
-sampling and decoding settings
-position ids
-RoPE
-attention mask
-sliding-window mask
-KV cache
-RMSNorm
-Q/K/V projections
-global attention KV sharing
-MoE router logits
-top-k expert ids
-routing weights
-expert output combine
-shared dense MLP branch
-final norm
-final logit softcap
-```
-
-只有 `reports/gemma4_26b_a4b_lmstudio_comparison.md` 通过人工 sign-off 后，才进入 student 100M backbone、8k tokenizer subset、350M sanity train、10B train 和 distillation pipeline。
