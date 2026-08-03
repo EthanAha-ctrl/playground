@@ -223,7 +223,7 @@ documents 构造 prompt。唯一 prompt source 固定为：
 ```text
 dataset: jingyaogong/minimind_dataset
 file: sft_t2t.jsonl
-remote file bytes: 14.1 GB
+remote file bytes: 14,096,018,369
 remote file sha256: b5dab3d590b3b4ae3bfeec891ba0c76b0de5acbec4f4b078dcd3912eb1735c79
 local file: /mnt/s8t/dataset-corpus/jingyaogong/minimind_dataset/sft_t2t.jsonl
 reference implementation: reference/minimind
@@ -259,6 +259,12 @@ sample 都跳过。遍历保持 JSONL 物理行顺序，不 shuffle、不随机�
 reports/project01_teacher_reasoning_prompt_capacity.json
 ```
 
+固定命令：
+
+```text
+.venv/bin/python preflight_project01_teacher_reasoning_prompts.py
+```
+
 该 report 必须记录 dataset hash、filter policy version、chat-template hash、student-tokenizer hash、
 accepted-row-index stream 的 SHA-256、64-row pilot indices、所有 count/length statistics 和
 capacity estimate。正式 materializer 只接受与当前 inputs hashes 完全一致且所有 capacity gates
@@ -271,20 +277,24 @@ capacity estimate。正式 materializer 只接受与当前 inputs hashes 完全�
 reasoning: on
 reasoning budget: -1 (unrestricted within the 2048-token context)
 sampling: top_k=64, top_p=0.95, temperature=1.0
-seed: sha256(dataset file sha256 || physical line index), truncated to the runtime seed width
+seed: first 32 big-endian bits of sha256(ASCII(dataset_sha256 + ":" + zero-based physical row index))
 tools: disabled
 ```
 
 `reasoning=on` 必须使 template 的 `enable_thinking=true`，并在最终 serialized prompt 中产生
-模型定义的 thinking start marker。`reasoning budget=-1` 禁止 collector 提前强制结束 thought
+模型定义的 thinking start marker。`reasoning budget=-1` 表示 llama.cpp 不施加独立的
+thinking-token 上限；2048-token 总 context 仍是硬上限。collector 禁止提前强制结束 thought
 section。teacher 必须自然生成完整 thought channel、channel transition、final answer 和
 template-defined assistant/turn terminator。prompt 超出 context、generation 用尽 context 仍未
 结束、输出无法按 GGUF template 解析或缺少规定 channel/turn terminator 时，丢弃该 sample 并在
 manifest 中记录明确原因；不得把截断 trajectory 送入 PCA。
 
-teacher generation 使用原始 Gemma tokenizer。生成结束后，collector 将 system/user message、
-完整 reasoning content 和 final answer 重新交给同一个 GGUF chat template 序列化，再使用
-student 8k tokenizer tokenize。所得 `student_input_ids` 通过 `new_to_gemma` 映射为
+teacher generation 使用原始 Gemma tokenizer。生成结束后，canonical replay text 固定为
+“经过 GGUF template 验证的原始 serialized generation prompt”直接拼接“teacher 解码后的完整
+generated token stream”。禁止把 assistant output 重新构造成 message 再交给 template，因为当前
+template 会在普通、无 tool-call 的 assistant message 上丢弃 `reasoning_content`。canonical replay
+text 使用 student 8k tokenizer tokenize；BOS CONTROL piece 通过显式 BOS ID prepend，不能把
+`<bos>` 当普通字符串交给 SentencePiece。所得 `student_input_ids` 通过 `new_to_gemma` 映射为
 `teacher_input_ids`。PCA replay 只使用这组一一对应的 IDs：
 
 ```python

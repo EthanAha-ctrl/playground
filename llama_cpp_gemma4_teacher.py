@@ -103,6 +103,16 @@ class LlamaCppGenerationGateResult:
 
 
 @dataclasses.dataclass(frozen=True)
+class LlamaCppGenerationResult:
+    """Variable-length sampled generation payload."""
+
+    generated_token_ids: list[int]
+    stopped_on_eog: bool
+    prompt_ms: float
+    decode_ms: float
+
+
+@dataclasses.dataclass(frozen=True)
 class LlamaCppDistillationBuffers:
     """CUDA-resident teacher hidden states keyed by one-based layer number."""
 
@@ -376,6 +386,21 @@ def _load_cdll(config: LlamaCppBuildConfig | None = None) -> ctypes.CDLL:
         ctypes.POINTER(_TeacherGateMetrics),
     ]
     lib.project01_llama_teacher_generation_gate.restype = ctypes.c_int32
+    lib.project01_llama_teacher_generate.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_bool),
+        ctypes.POINTER(_TeacherGateMetrics),
+    ]
+    lib.project01_llama_teacher_generate.restype = ctypes.c_int32
     return lib
 
 
@@ -398,6 +423,27 @@ def _normalize_tokens(tokens: torch.Tensor | np.ndarray | list[int] | list[list[
     if arr.shape[1] == 0:
         raise ValueError("tokens must not be empty")
     return np.ascontiguousarray(arr[0], dtype=np.int32)
+
+
+def _validate_generation_parameters(
+    *,
+    max_new_tokens: int,
+    top_k: int,
+    top_p: float,
+    temperature: float,
+    seed: int,
+    vocab_size: int,
+) -> None:
+    if max_new_tokens <= 0:
+        raise ValueError("max_new_tokens must be positive")
+    if top_k < 1 or top_k > vocab_size:
+        raise ValueError(f"top_k must be in [1, {vocab_size}], got {top_k}")
+    if not 0.0 < top_p <= 1.0:
+        raise ValueError(f"top_p must be in (0, 1], got {top_p}")
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be positive, got {temperature}")
+    if seed < 0 or seed > 0xFFFFFFFF:
+        raise ValueError(f"seed must be an unsigned 32-bit integer, got {seed}")
 
 
 class LlamaCppGemma4Teacher:
@@ -547,6 +593,59 @@ class LlamaCppGemma4Teacher:
         raise RuntimeError(
             "Project01 teacher logits are gate-only; use generation_gate_for_tokens(). "
             + DISTILLATION_BACKEND_ERROR
+        )
+
+    @torch.inference_mode()
+    def generate_for_tokens(
+        self,
+        tokens: torch.Tensor | np.ndarray | list[int] | list[list[int]],
+        *,
+        max_new_tokens: int,
+        top_k: int,
+        top_p: float,
+        temperature: float,
+        seed: int,
+    ) -> LlamaCppGenerationResult:
+        token_ids = _normalize_tokens(tokens)
+        _validate_generation_parameters(
+            max_new_tokens=max_new_tokens,
+            top_k=top_k,
+            top_p=top_p,
+            temperature=temperature,
+            seed=seed,
+            vocab_size=self.vocab_size,
+        )
+
+        generated = np.empty((max_new_tokens,), dtype=np.int32)
+        generated_count = ctypes.c_int32()
+        stopped_on_eog = ctypes.c_bool()
+        metrics = _TeacherGateMetrics()
+        rc = self._lib.project01_llama_teacher_generate(
+            self._handle,
+            token_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.c_int32(token_ids.shape[0]),
+            ctypes.c_int32(max_new_tokens),
+            ctypes.c_int32(top_k),
+            ctypes.c_float(top_p),
+            ctypes.c_float(temperature),
+            ctypes.c_uint32(seed),
+            generated.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.byref(generated_count),
+            ctypes.byref(stopped_on_eog),
+            ctypes.byref(metrics),
+        )
+        if rc != 0:
+            raise RuntimeError(_last_error(self._lib))
+        count = int(generated_count.value)
+        if count < 1 or count > max_new_tokens:
+            raise RuntimeError(
+                f"llama.cpp returned invalid generated token count {count} for capacity {max_new_tokens}"
+            )
+        return LlamaCppGenerationResult(
+            generated_token_ids=[int(token_id) for token_id in generated[:count].tolist()],
+            stopped_on_eog=bool(stopped_on_eog.value),
+            prompt_ms=float(metrics.prompt_ms),
+            decode_ms=float(metrics.decode_ms),
         )
 
     @torch.inference_mode()

@@ -559,6 +559,9 @@ int32_t project01_llama_teacher_generation_gate(
         llama_memory_clear(llama_get_memory(teacher->ctx), true);
 
         llama_batch prompt_batch = make_prefill_batch(tokens, n_tokens, teacher->vocab_size);
+        for (int32_t index = 0; index < n_tokens; ++index) {
+            prompt_batch.logits[index] = index == n_tokens - 1 ? 1 : 0;
+        }
         const auto prompt_start = std::chrono::steady_clock::now();
         const int32_t prompt_rc = llama_decode(teacher->ctx, prompt_batch);
         llama_synchronize(teacher->ctx);
@@ -613,6 +616,123 @@ int32_t project01_llama_teacher_generation_gate(
         return fail(ex.what());
     } catch (...) {
         return fail("unknown exception during llama.cpp generation gate");
+    }
+}
+
+int32_t project01_llama_teacher_generate(
+        project01_llama_teacher * teacher,
+        const int32_t * tokens,
+        int32_t n_tokens,
+        int32_t max_new_tokens,
+        int32_t top_k,
+        float top_p,
+        float temperature,
+        uint32_t seed,
+        int32_t * generated_token_ids_out,
+        int32_t * generated_count_out,
+        bool * stopped_on_eog_out,
+        project01_llama_teacher_gate_metrics * metrics_out) {
+    try {
+        g_last_error.clear();
+        validate_teacher(teacher);
+        if (tokens == nullptr || n_tokens <= 0) {
+            return fail("tokens must be non-null and non-empty");
+        }
+        if (max_new_tokens <= 0) {
+            return fail("max_new_tokens must be positive");
+        }
+        if (top_k <= 0 || top_k > teacher->vocab_size) {
+            return fail("top_k must be positive and no larger than vocab size");
+        }
+        if (!(top_p > 0.0f && top_p <= 1.0f)) {
+            return fail("top_p must be in (0, 1]");
+        }
+        if (!(temperature > 0.0f)) {
+            return fail("temperature must be positive");
+        }
+        if (generated_token_ids_out == nullptr || generated_count_out == nullptr
+                || stopped_on_eog_out == nullptr || metrics_out == nullptr) {
+            return fail("generation output buffers must be non-null");
+        }
+        if (n_tokens > teacher->n_ctx || n_tokens > teacher->n_batch) {
+            return fail("token count exceeds llama.cpp context or batch capacity");
+        }
+        if ((int64_t) n_tokens + max_new_tokens > teacher->n_ctx) {
+            return fail("prompt plus maximum generated token count exceeds llama.cpp context capacity");
+        }
+
+        *generated_count_out = 0;
+        *stopped_on_eog_out = false;
+        llama_memory_clear(llama_get_memory(teacher->ctx), true);
+
+        llama_batch prompt_batch = make_prefill_batch(tokens, n_tokens, teacher->vocab_size);
+        for (int32_t index = 0; index < n_tokens; ++index) {
+            prompt_batch.logits[index] = index == n_tokens - 1 ? 1 : 0;
+        }
+        const auto prompt_start = std::chrono::steady_clock::now();
+        const int32_t prompt_rc = llama_decode(teacher->ctx, prompt_batch);
+        llama_synchronize(teacher->ctx);
+        const auto prompt_end = std::chrono::steady_clock::now();
+        llama_batch_free(prompt_batch);
+        if (prompt_rc != 0) {
+            return fail("prompt llama_decode failed with code " + std::to_string(prompt_rc));
+        }
+
+        llama_sampler * sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        if (sampler == nullptr) {
+            return fail("failed to create llama.cpp sampler chain");
+        }
+        struct sampler_scope {
+            llama_sampler * sampler;
+            ~sampler_scope() { llama_sampler_free(sampler); }
+        } sampler_guard{sampler};
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_k(top_k));
+        llama_sampler_chain_add(sampler, llama_sampler_init_top_p(top_p, 1));
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(sampler, llama_sampler_init_dist(seed));
+
+        double decode_ms_total = 0.0;
+        for (int32_t step = 0; step < max_new_tokens; ++step) {
+            const int32_t logits_index = step == 0 ? n_tokens - 1 : 0;
+            const llama_token token_id = llama_sampler_sample(sampler, teacher->ctx, logits_index);
+            generated_token_ids_out[step] = token_id;
+            *generated_count_out = step + 1;
+            if (llama_vocab_is_eog(teacher->vocab, token_id)) {
+                *stopped_on_eog_out = true;
+                break;
+            }
+
+            llama_batch decode_batch = make_decode_batch(
+                token_id,
+                n_tokens + step,
+                teacher->vocab_size);
+            const auto decode_start = std::chrono::steady_clock::now();
+            const int32_t decode_rc = llama_decode(teacher->ctx, decode_batch);
+            llama_synchronize(teacher->ctx);
+            const auto decode_end = std::chrono::steady_clock::now();
+            llama_batch_free(decode_batch);
+            if (decode_rc != 0) {
+                return fail("decode llama_decode failed with code " + std::to_string(decode_rc));
+            }
+            decode_ms_total += elapsed_ms(decode_start, decode_end);
+        }
+
+        const double prompt_ms = elapsed_ms(prompt_start, prompt_end);
+        metrics_out->prompt_ms = prompt_ms;
+        metrics_out->decode_ms = decode_ms_total;
+        metrics_out->prompt_tokens_per_second =
+            prompt_ms > 0.0 ? (1000.0 * (double) n_tokens / prompt_ms) : 0.0;
+        metrics_out->decode_tokens_per_second =
+            decode_ms_total > 0.0
+                ? (1000.0 * (double) *generated_count_out / decode_ms_total)
+                : 0.0;
+        metrics_out->prompt_tokens = n_tokens;
+        metrics_out->decode_tokens = *generated_count_out;
+        return 0;
+    } catch (const std::exception & ex) {
+        return fail(ex.what());
+    } catch (...) {
+        return fail("unknown exception during sampled llama.cpp generation");
     }
 }
 

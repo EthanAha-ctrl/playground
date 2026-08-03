@@ -5,9 +5,11 @@ import unittest
 import torch
 
 from llama_cpp_gemma4_teacher import (
+    LlamaCppGenerationResult,
     NUM_LAYERS,
     _merge_mean_m2,
     _normalize_hidden_layer_numbers,
+    _validate_generation_parameters,
 )
 
 
@@ -59,6 +61,43 @@ class ChanMergeTests(unittest.TestCase):
         self.assertEqual(count, combined.shape[0])
         torch.testing.assert_close(mean, expected_mean)
         torch.testing.assert_close(m2, expected_m2)
+
+
+class SampledGenerationContractTests(unittest.TestCase):
+    def test_result_contract(self) -> None:
+        result = LlamaCppGenerationResult(
+            generated_token_ids=[1, 2],
+            stopped_on_eog=True,
+            prompt_ms=3.0,
+            decode_ms=4.0,
+        )
+        self.assertEqual(result.generated_token_ids, [1, 2])
+        self.assertTrue(result.stopped_on_eog)
+
+    def test_sampling_parameters_accept_fixed_project_values(self) -> None:
+        _validate_generation_parameters(
+            max_new_tokens=1024,
+            top_k=64,
+            top_p=0.95,
+            temperature=1.0,
+            seed=0xFFFFFFFF,
+            vocab_size=262144,
+        )
+
+    def test_sampling_parameters_fail_loudly(self) -> None:
+        cases = (
+            {"max_new_tokens": 0, "top_k": 64, "top_p": 0.95, "temperature": 1.0, "seed": 0},
+            {"max_new_tokens": 1, "top_k": 0, "top_p": 0.95, "temperature": 1.0, "seed": 0},
+            {"max_new_tokens": 1, "top_k": 64, "top_p": 0.0, "temperature": 1.0, "seed": 0},
+            {"max_new_tokens": 1, "top_k": 64, "top_p": 1.01, "temperature": 1.0, "seed": 0},
+            {"max_new_tokens": 1, "top_k": 64, "top_p": 0.95, "temperature": 0.0, "seed": 0},
+            {"max_new_tokens": 1, "top_k": 64, "top_p": 0.95, "temperature": 1.0, "seed": -1},
+            {"max_new_tokens": 1, "top_k": 64, "top_p": 0.95, "temperature": 1.0, "seed": 0x100000000},
+        )
+        for values in cases:
+            with self.subTest(values=values):
+                with self.assertRaises(ValueError):
+                    _validate_generation_parameters(vocab_size=262144, **values)
 
 
 if __name__ == "__main__":
