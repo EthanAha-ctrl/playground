@@ -41,6 +41,7 @@ reports/*.jsonl
 reports/*.md
 checkpoints/
 cache/
+artifacts/project01/teacher_pca/
 
 # Data
 data/

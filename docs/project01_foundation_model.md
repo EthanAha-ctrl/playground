@@ -196,7 +196,8 @@ for chunk in packed_token_blocks:
 
     for microbatch, teacher_buf in zip(chunk, teacher_buffers):
         student_out = student_forward(microbatch)
-        loss = distill_loss(student_out, teacher_buf, microbatch.loss_mask)
+        pca_loss_mask = microbatch.loss_mask & ~microbatch.special_token_mask
+        loss = distill_loss(student_out, teacher_buf, pca_loss_mask)
         loss.backward()
 
     optimizer.step()
@@ -214,6 +215,108 @@ shape stays fixed for compile / CUDA graph / allocator stability
 
 允许样本通过 EOS / Gemma4 turn boundary 串接在同一个 packed block 中。若后续评估发现 cross-sample attention 污染明显，再引入 block-diagonal attention mask。
 
+### Teacher reasoning trajectory corpus for PCA
+
+PCA statistics 使用独立的 instruction/reasoning prompt corpus，不从 raw SmolLM2 pretraining
+documents 构造 prompt。唯一 prompt source 固定为：
+
+```text
+dataset: jingyaogong/minimind_dataset
+file: sft_t2t.jsonl
+remote file bytes: 14.1 GB
+remote file sha256: b5dab3d590b3b4ae3bfeec891ba0c76b0de5acbec4f4b078dcd3912eb1735c79
+local file: /mnt/s8t/dataset-corpus/jingyaogong/minimind_dataset/sft_t2t.jsonl
+reference implementation: reference/minimind
+```
+
+该文件包含 instruction conversations、Qwen3 reasoning data 和 tool-call data。Project01 第一版
+只读取 conversation 开头的可选 system message 和第一条 user message；原 assistant answer、
+`reasoning_content` 及其后的 turns 全部忽略。任何包含 `tools`、`tool_calls` 或 `tool` role 的
+sample 都跳过。遍历保持 JSONL 物理行顺序，不 shuffle、不随机抽样、不按任务类型加权。
+
+文件大小不能证明 prompt capacity。正式 teacher generation 前必须完成独立 preflight：
+
+1. 验证本地文件存在、byte size 和 SHA-256 完全匹配；任一不匹配直接退出。
+2. CPU 全量顺序扫描 JSONL，记录 `total_rows`、`accepted_prompt_rows`，以及每类 rejection 的
+   精确数量。JSON parse error、未知 schema 或非法 role 直接退出，不归入可跳过 rejection。
+3. 每个接受的 physical row 最多使用一次。materializer 禁止回绕文件、重复消费 row 或通过更换
+   seed 扩充 prompt 数量；源文件自然存在的重复内容保持原样，不额外 deduplicate。
+4. 用 student tokenizer 计算每个接受 prompt 的 serialized prompt length，并根据 2048 context
+   计算全文件可达到的理论 eligible-position upper bound。upper bound 小于 `350,000,000` 时，
+   在任何 teacher generation 启动前直接失败。无法为完整 assistant turn 留出空间的 prompt 在
+   CPU scan 阶段计入明确的 `context_too_long` rejection。
+5. 从 accepted rows 按全文件等间距选择固定 `64` 条 prompt，运行一次独立 teacher generation
+   pilot，报告自然结束率、拒绝率、input/output/replay token lengths 和每条 PCA-eligible positions。
+   pilot rows 及 seed 写入 report；pilot 产物不计入正式 trajectory corpus。
+6. 使用 pilot 每个候选 prompt 的实际 eligible positions 计算 mean；generation rejection 按 `0`
+   eligible positions 计入 mean。该 mean 乘以 `accepted_prompt_rows` 得到 capacity estimate。
+   estimate 小于 `350,000,000` 时禁止启动正式 generation。estimate 只用于启动 gate；正式运行
+   若消费完所有 accepted rows 仍未达到目标，必须直接失败，不降低目标、不重复 prompt。
+
+固定 preflight report：
+
+```text
+reports/project01_teacher_reasoning_prompt_capacity.json
+```
+
+该 report 必须记录 dataset hash、filter policy version、chat-template hash、student-tokenizer hash、
+accepted-row-index stream 的 SHA-256、64-row pilot indices、所有 count/length statistics 和
+capacity estimate。正式 materializer 只接受与当前 inputs hashes 完全一致且所有 capacity gates
+通过的 report。
+
+每个接受的 prompt 使用当前 GGUF 内嵌 Gemma 4 chat template，由 llama.cpp CUDA teacher 生成
+一次完整 assistant trajectory：
+
+```text
+reasoning: on
+reasoning budget: -1 (unrestricted within the 2048-token context)
+sampling: top_k=64, top_p=0.95, temperature=1.0
+seed: sha256(dataset file sha256 || physical line index), truncated to the runtime seed width
+tools: disabled
+```
+
+`reasoning=on` 必须使 template 的 `enable_thinking=true`，并在最终 serialized prompt 中产生
+模型定义的 thinking start marker。`reasoning budget=-1` 禁止 collector 提前强制结束 thought
+section。teacher 必须自然生成完整 thought channel、channel transition、final answer 和
+template-defined assistant/turn terminator。prompt 超出 context、generation 用尽 context 仍未
+结束、输出无法按 GGUF template 解析或缺少规定 channel/turn terminator 时，丢弃该 sample 并在
+manifest 中记录明确原因；不得把截断 trajectory 送入 PCA。
+
+teacher generation 使用原始 Gemma tokenizer。生成结束后，collector 将 system/user message、
+完整 reasoning content 和 final answer 重新交给同一个 GGUF chat template 序列化，再使用
+student 8k tokenizer tokenize。所得 `student_input_ids` 通过 `new_to_gemma` 映射为
+`teacher_input_ids`。PCA replay 只使用这组一一对应的 IDs：
+
+```python
+teacher_input_ids = new_to_gemma[student_input_ids]
+```
+
+禁止直接把 teacher generation 的原始 262k-vocab token IDs 当作 student IDs。重新序列化后的
+每个 student piece 必须经 `new_to_gemma` 映射为内容完全相同的原 Gemma piece；special-token
+boundaries 必须保持为对应的单个 USER_DEFINED/CONTROL piece。piece alignment 或 special-token
+boundary 任一不一致都直接报错退出。
+
+每条完整 trajectory 单独作为一个 causal sequence replay；不同 conversations 不共享 attention
+context。长度不足 2048 的 sequence 使用 padding 保持固定 shape，padding 不计入 PCA。完成的
+trajectory shards 和 manifest 在 PCA 开始前原子发布，使昂贵的 autoregressive generation 只做
+一次；PCA statistics 和后续验证均从这些固定 token IDs 做 CUDA prefill replay。
+
+该 trajectory corpus 在本阶段只用于 PCA basis estimation 和 reasoning-mode evaluation。sanity/full
+distillation 的训练 corpus 继续使用第 1 节固定的 SmolLM2 release；将 reasoning trajectories 混入
+训练需要单独定义 token budget 和 mixture policy，不在本次设计变更中自动发生。
+
+固定入口与产物：
+
+```text
+trajectory materializer: materialize_project01_teacher_reasoning_trajectories.py
+trajectory shards: data/project01/teacher_reasoning_trajectories/
+trajectory manifest: reports/project01_teacher_reasoning_trajectory_manifest.json
+materialize command: .venv/bin/python materialize_project01_teacher_reasoning_trajectories.py
+```
+
+默认路径全部是 source constants；需要改变路径时只接受显式 CLI 参数，不读取环境变量。目标目录
+已经存在时直接报错，不覆盖；resume 只能通过显式 `--resume` 进入，并验证全部 provenance hashes。
+
 Student tokenizer 是 Gemma tokenizer 的 `8k` 英文子集，并保留 `student_id -> gemma_id` 映射：
 
 ```python
@@ -223,14 +326,23 @@ teacher_input_ids = new_to_gemma[student_input_ids]
 Gemma hidden size 是 `2816`，student hidden size 是 `768`，不能直接做 MSE。
 `teacher_pca` 是离线预计算并冻结的：
 
-1. 使用 `350,000,000` 个有效 packed prefill student-token positions，不抽样 hidden positions。
-2. 对 teacher layers `2, 4, ..., 30` 的全部 token hidden states 在线累计统计量。
-3. 每层只保留 `count`、`running_mean[2816]` 和 `running_M2[2816, 2816]`。
-4. 使用 Welford/Chan batch update，按累计 token count 合并 mean/covariance；其结果在浮点
+1. capacity preflight 通过后，使用上述完整 reasoning trajectories，累计恰好 `350,000,000` 个
+   PCA-eligible student-token positions，不抽样 eligible hidden positions。
+2. 每条 trajectory 按 student 8k token IDs 构造固定 `special_token_mask`。UNKNOWN、CONTROL、
+   USER_DEFINED 和 padding positions 不参与 PCA；BYTE pieces 仍是普通文本 token，正常参与。
+3. 特殊 token 继续进入 Transformer。其后的普通 token positions 正常进入 PCA，因此 thinking
+   marker、channel transition 和 turn boundary 对后续 hidden states 的影响得到保留。
+4. 对 teacher layers `2, 4, ..., 30` 的全部 PCA-eligible hidden states 在线累计统计量。
+5. 每层只保留 `count`、`running_mean[2816]` 和 `running_M2[2816, 2816]`。
+6. 使用 Welford/Chan batch update，按累计 eligible token count 合并 mean/covariance；其结果在浮点
    误差范围内等效于一次性对全部 350M hidden vectors 计算 covariance。
-5. 完成 streaming statistics 后，对每层 covariance 做 eigendecomposition，取 top `768`
+7. 完成 streaming statistics 后，对每层 covariance 做 eigendecomposition，取 top `768`
    个主方向。
-6. 固定该层投影矩阵 `teacher_pca[layer]: 2816 -> 768`。
+8. 固定该层投影矩阵 `teacher_pca[layer]: 2816 -> 768`。
+
+达到预算的最后一条 trajectory 仍完整 replay。若它使 eligible count 超过 `350,000,000`，只在
+PCA accumulator 的 selection mask 中保留该 trajectory 最前面的剩余 eligible positions；输入
+sequence、attention context 和 special tokens 都不截断。最终 count 不等于精确预算时直接失败。
 
 PCA statistics 必须在 GPU 上就地累计。raw teacher hidden batches 不落盘、不进入 CPU DRAM，
 处理后立即释放。15 层 float64 covariance 的常驻 VRAM 预算约为 `1 GiB`；最终只保存每层
@@ -240,10 +352,26 @@ mean、eigenvalues 和 `2816 x 768` PCA matrix。
 copy 到 PyTorch 预分配的 CUDA tensor。跨 `n_ubatch` 的 hidden rows 按 token 顺序写入，raw
 hidden 不经过 host buffer 或 NumPy。`CudaHiddenPCAAccumulator` 在同一 CUDA device 上以
 float64 执行 Welford/Chan mean/M2 update。已验证 64-token 的全部 15 层 mapping，以及
-513-token / `n_ubatch=128` 的跨 ubatch 拼接。repo 目前没有正式 350M PCA collection command、
-PCA artifacts 和 training path；调用这些缺失入口必须直接报错退出。
+513-token / `n_ubatch=128` 的跨 ubatch 拼接。
 
-蒸馏只执行 prefill。相同的 input token sequence 分别经过 teacher 和 student transformer；
+正式 PCA collector 只读取已经原子发布的 reasoning trajectory shards。累计 count 只包含
+`special_token_mask == false` 且非 padding 的 positions，必须精确停止在 `350,000,000`。
+checkpoint 固定每 10M eligible positions 在 trajectory boundary 原子替换一次；resume 必须显式
+传 `--resume`，prompt dataset、GGUF、chat template、student tokenizer、`new_to_gemma`、trajectory
+manifest 或 special-token ID list 的 hash 任一不一致都直接退出。
+
+```text
+collector: collect_project01_teacher_pca.py
+checkpoint: checkpoints/project01_teacher_pca.pt
+final artifacts: artifacts/project01/teacher_pca/{teacher_pca.pt,report.json}
+formal command: .venv/bin/python collect_project01_teacher_pca.py
+explicit resume: .venv/bin/python collect_project01_teacher_pca.py --resume
+```
+
+PCA artifacts 完成之前，training path 必须直接报错退出。此前基于 raw SmolLM2 prefill 收集的
+checkpoint 与本设计不兼容，禁止 resume 或合并。
+
+蒸馏阶段仍执行 prefill。相同的 input token sequence 分别经过 teacher 和 student transformer；
 对应层为 `teacher layer 2i -> student layer i`。teacher hidden 投影到 768 维后，直接使用
 raw hidden channels 做 soft-target cross entropy：
 
@@ -252,7 +380,8 @@ teacher_h_768 = teacher_h_2816 @ teacher_pca[layer]
 teacher_prob = softmax(teacher_h_768.float(), dim=-1)
 student_log_prob = log_softmax(student_h_768.float(), dim=-1)
 loss_per_token = -(teacher_prob * student_log_prob).sum(dim=-1)
-loss_layer = masked_mean(loss_per_token, loss_mask)
+pca_loss_mask = loss_mask & ~special_token_mask
+loss_layer = masked_mean(loss_per_token, pca_loss_mask)
 loss = mean(loss_layer for each of the 15 mapped layers)
 ```
 
@@ -261,12 +390,14 @@ CE axis: 768 hidden channels
 normalization before softmax: none
 temperature: 1.0
 teacher gradient: detached
-valid positions: loss_mask == true
+valid positions: loss_mask == true and special_token_mask == false
 ```
 
 训练 objective 不包含 next-token prediction、teacher argmax hard labels、teacher/student logits
 KL、full-vocab KL 或 subset-vocab KL。这里的 CE 专指对应 teacher/student hidden sequence 在
-每个 token position 上的 768-channel soft-target cross entropy。
+每个 PCA-eligible token position 上的 768-channel soft-target cross entropy。特殊 token 本身不计算
+该 loss；当它们出现在 distillation input 中时仍保留在 sequence，并可通过后续普通 token 的
+causal hidden loss 接收梯度。
 
 不蒸馏 teacher router 或 expert activation；backbone 只有 `1` 个普通 FFN expert。
 
@@ -569,41 +700,50 @@ Pre-training hard gates：
 
 ```text
 local corpus: 85 / 85 SHA-256 checks pass
+reasoning prompt corpus: fixed sft_t2t.jsonl SHA-256 passes
+reasoning prompt capacity: full CPU scan plus fixed 64-prompt pilot pass; no row reuse
+trajectory materialization: reasoning=on, reasoning-budget=-1, all accepted outputs terminate naturally
+trajectory token alignment: student IDs map one-to-one to Gemma IDs; any round-trip mismatch is fatal
 teacher runtime: llama.cpp CUDA numeric and speed gate passes
 hidden transport: CUDA-to-CUDA; any host/NumPy hidden path is fatal
-PCA statistics: all valid positions included; running count must finish at exactly 350,000,000
+PCA statistics: all non-special, non-padding positions included; running count must finish at exactly 350,000,000
 runtime configuration: fixed source constants; environment overrides and CPU fallback are forbidden
 ```
 
-## 8. Student Prefill Evaluation
+## 8. Student Hidden Evaluation
 
 Student evaluation happens after the corresponding 350M or 10B distillation run. The fixed 100-prompt
-set is used for prefill hidden evaluation：
+set is used for reasoning-trajectory hidden evaluation：
 
 1. 固定一份 `prompts/gemma4_26b_a4b_100.jsonl`，包含 100 条英文 prompt。
    覆盖事实问答、续写、摘要、数学、代码、指令跟随、长上下文、格式化输出、边界 token 等场景。
-2. 使用 student 8k tokenizer 产生 input ids，再通过 `new_to_gemma` 生成完全对齐的 teacher
-   input ids。
-3. teacher 固定为 llama.cpp CUDA Gemma 4 26B A4B QAT Q4 runtime；candidate 固定为当前
+2. teacher 使用与 PCA trajectory materialization 完全相同的 GGUF chat template、reasoning=on、
+   reasoning-budget=-1 和固定 sampler 生成完整 trajectory；未自然结束的样本直接使 evaluation
+   失败。
+3. 完整 conversation 使用 student 8k tokenizer 重新序列化，再通过 `new_to_gemma` 生成完全
+   对齐的 teacher input ids。特殊 token positions 保留在 sequence 中，但不计入 hidden CE。
+4. teacher 固定为 llama.cpp CUDA Gemma 4 26B A4B QAT Q4 runtime；candidate 固定为当前
    100M student checkpoint。
-4. 两边只执行 prefill，不执行 generation。对 15 组 mapped layers 记录：
+5. teacher 与 candidate 对固定 trajectory IDs 做 prefill replay。对 15 组 mapped layers 记录：
 
 ```text
-valid token count
+PCA-eligible token count
+special token count
 per-layer raw-hidden channel CE
 mean raw-hidden channel CE across 15 mapped layers
 non-finite value count
 ```
 
-5. 输出固定为：
+6. 输出固定为：
 
 ```text
-reports/project01_student_prefill_hidden_ce_100.json
+reports/project01_student_reasoning_hidden_ce_100.json
 ```
 
-该 evaluation 衡量当前训练 objective 本身。Project01 没有 next-token objective，因此
-generated-text exact match、sampling quality、perplexity 和 2048-token generation 不作为 student
-acceptance criteria。
+该 evaluation 衡量当前训练 objective 在 reasoning-mode runtime sequence 上的 hidden alignment。
+Project01 没有 next-token objective，因此 student generated-text exact match、sampling quality 和
+perplexity 不作为 acceptance criteria。teacher generation 只负责构造固定 evaluation trajectory，
+不计入 candidate 指标。
 
 报告至少记录：
 
@@ -612,7 +752,8 @@ acceptance criteria。
   "teacher_runtime": "llama.cpp-cuda-q4",
   "student_checkpoint": "...",
   "prompt_count": 100,
-  "valid_token_count": 0,
+  "pca_eligible_token_count": 0,
+  "special_token_count": 0,
   "layer_channel_ce": {},
   "mean_channel_ce": 0.0,
   "non_finite_value_count": 0
