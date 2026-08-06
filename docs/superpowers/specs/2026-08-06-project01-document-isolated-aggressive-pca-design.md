@@ -15,6 +15,16 @@ The populations retain the actual-count ratio `6:1`, so their Chan-merged covari
 weights remain `6/7` and `1/7`. Distillation token budgets, optimizer schedules, and
 training mixtures are outside this design and will be decided separately.
 
+The frozen transform consumed by later distillation is direct projection:
+
+```python
+teacher_projected = teacher_hidden @ teacher_pca[layer]
+```
+
+Covariance fitting remains centered and the FP64 per-layer mean is saved, but the mean is
+not subtracted in the distillation forward path. Student forward/backward uses BF16;
+optimizer state and gradient accumulation use FP32.
+
 The existing 50M reasoning materialization remains an immutable reservoir. This design
 does not regenerate trajectories, start hidden replay, collect PCA, or start training.
 
@@ -81,12 +91,16 @@ The teacher runtime uses:
 maximum document sequence: 2,048 positions
 n_batch:                    4,096 total tokens
 n_ubatch:                     512 tokens
+maximum sequences per batch:   64
 ```
 
 Documents are appended in deterministic traversal order to a flat physical batch. Each
 document receives a unique llama.cpp sequence ID and position IDs `0..length-1`. No
 token belongs to multiple sequence IDs. Causal attention may access tokens with the same
-sequence ID only; cross-document attention is forbidden.
+sequence ID only; cross-document attention is forbidden. The 65th document starts a new
+physical batch. With a 131,072-token context, `n_seq_max=64` preserves 2,048 KV positions
+per raw document. Reasoning replay uses a separate `n_seq_max=1` context so one trajectory
+may use the full 128K budget.
 
 If the remaining physical-batch capacity can hold BOS plus at least one text token, the
 next document contributes the prefix that fits and its remaining tail is discarded. If
@@ -178,7 +192,9 @@ The two completed populations are merged once with the Chan identity, including 
 between-population mean correction. The final count must equal exactly `17,500,000`.
 
 Each merged `2816 x 2816` covariance is eigendecomposed and its top `768` directions are
-stored as the frozen `teacher_pca[layer]: 2816 -> 768` projection.
+stored in FP64 as the frozen `teacher_pca[layer]: 2816 -> 768` projection. The artifact
+also stores the FP64 mean and eigenvalues. A later BF16 training runtime must cast the
+frozen basis explicitly and applies `hidden @ basis` without mean subtraction.
 
 ## Aggressive-budget convergence audit
 

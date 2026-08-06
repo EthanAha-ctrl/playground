@@ -60,6 +60,12 @@ struct project01_llama_teacher {
     int32_t n_layers = 0;
     int32_t n_ctx = 0;
     int32_t n_batch = 0;
+    int32_t n_ubatch = 0;
+    int32_t n_seq_max = 0;
+    bool hidden_stream_active = false;
+    int32_t hidden_next_position = 0;
+    bool hidden_batch_stream_active = false;
+    std::vector<int32_t> hidden_batch_next_positions;
 
     ~project01_llama_teacher() {
         if (ctx != nullptr) {
@@ -216,7 +222,11 @@ void validate_teacher(project01_llama_teacher * teacher) {
     }
 }
 
-llama_batch make_prefill_batch(const int32_t * tokens, int32_t n_tokens, int32_t vocab_size) {
+llama_batch make_prefill_batch(
+        const int32_t * tokens,
+        int32_t n_tokens,
+        int32_t vocab_size,
+        int32_t position_start = 0) {
     llama_batch batch = llama_batch_init(n_tokens, 0, 1);
     batch.n_tokens = n_tokens;
     for (int32_t i = 0; i < n_tokens; ++i) {
@@ -226,7 +236,7 @@ llama_batch make_prefill_batch(const int32_t * tokens, int32_t n_tokens, int32_t
             throw std::runtime_error("input token id is out of range");
         }
         batch.token[i] = token;
-        batch.pos[i] = i;
+        batch.pos[i] = position_start + i;
         batch.n_seq_id[i] = 1;
         batch.seq_id[i][0] = 0;
         batch.logits[i] = 1;
@@ -246,6 +256,80 @@ llama_batch make_decode_batch(int32_t token, int32_t position, int32_t vocab_siz
     batch.seq_id[0][0] = 0;
     batch.logits[0] = 1;
     return batch;
+}
+
+int32_t execute_hidden_batch(
+        project01_llama_teacher * teacher,
+        llama_batch batch,
+        bool clear_kv,
+        const int32_t * layer_numbers,
+        void * const * cuda_outputs,
+        int32_t n_layer_numbers) {
+    struct batch_scope {
+        llama_batch & batch;
+        ~batch_scope() {
+            llama_batch_free(batch);
+        }
+    } batch_guard{batch};
+
+    auto & capture = teacher->hidden_capture;
+    if (capture.active) {
+        return fail("a teacher hidden capture is already active");
+    }
+    capture.expected_tokens = batch.n_tokens;
+    capture.targets.clear();
+    capture.error.clear();
+    capture.targets.reserve((size_t) n_layer_numbers);
+    for (int32_t index = 0; index < n_layer_numbers; ++index) {
+        const int32_t layer_number = layer_numbers[index];
+        if (layer_number < 1 || layer_number > teacher->n_layers) {
+            return fail(
+                "hidden layer number must be in [1, "
+                    + std::to_string(teacher->n_layers) + "]");
+        }
+        if (cuda_outputs[index] == nullptr) {
+            return fail("CUDA output pointer is null for layer " + std::to_string(layer_number));
+        }
+        const bool duplicate = std::any_of(
+            capture.targets.begin(),
+            capture.targets.end(),
+            [layer_number](const project01_llama_teacher::hidden_target & target) {
+                return target.layer_number == layer_number;
+            });
+        if (duplicate) {
+            return fail("duplicate hidden layer number: " + std::to_string(layer_number));
+        }
+        capture.targets.push_back({layer_number, cuda_outputs[index], 0});
+    }
+
+    struct capture_scope {
+        project01_llama_teacher::hidden_capture_state & state;
+        ~capture_scope() {
+            state.active = false;
+        }
+    } capture_guard{capture};
+
+    if (clear_kv) {
+        llama_memory_clear(llama_get_memory(teacher->ctx), true);
+    }
+    capture.active = true;
+    const int32_t decode_rc = llama_decode(teacher->ctx, batch);
+    llama_synchronize(teacher->ctx);
+    if (!capture.error.empty()) {
+        return fail(capture.error);
+    }
+    if (decode_rc != 0) {
+        return fail("hidden prefill llama_decode failed with code " + std::to_string(decode_rc));
+    }
+    for (const auto & target : capture.targets) {
+        if (target.copied_tokens != batch.n_tokens) {
+            return fail(
+                "teacher hidden capture for layer " + std::to_string(target.layer_number)
+                    + " copied " + std::to_string(target.copied_tokens)
+                    + " of " + std::to_string(batch.n_tokens) + " tokens");
+        }
+    }
+    return 0;
 }
 
 int32_t greedy_argmax(const float * logits, int32_t vocab_size) {
@@ -307,6 +391,7 @@ struct project01_llama_teacher_options {
     int32_t n_ctx;
     int32_t n_batch;
     int32_t n_ubatch;
+    int32_t n_seq_max;
     int32_t n_threads;
     int32_t n_threads_batch;
     int32_t n_gpu_layers;
@@ -337,6 +422,7 @@ void project01_llama_teacher_default_options(project01_llama_teacher_options * o
     options->n_ctx = 2048;
     options->n_batch = 2048;
     options->n_ubatch = 2048;
+    options->n_seq_max = 1;
     options->n_threads = 16;
     options->n_threads_batch = 16;
     options->n_gpu_layers = -1;
@@ -362,6 +448,9 @@ int32_t project01_llama_teacher_create(
         }
         if (options->n_gpu_layers != -1) {
             return fail("Project01 teacher requires n_gpu_layers=-1");
+        }
+        if (options->n_seq_max <= 0 || options->n_seq_max > options->n_batch) {
+            return fail("n_seq_max must be positive and no greater than n_batch");
         }
 
         ensure_backend(options->quiet);
@@ -393,6 +482,7 @@ int32_t project01_llama_teacher_create(
         ctx_params.n_ctx = (uint32_t) options->n_ctx;
         ctx_params.n_batch = (uint32_t) options->n_batch;
         ctx_params.n_ubatch = (uint32_t) options->n_ubatch;
+        ctx_params.n_seq_max = (uint32_t) options->n_seq_max;
         ctx_params.n_outputs_max = (uint32_t) options->n_batch;
         ctx_params.n_threads = options->n_threads;
         ctx_params.n_threads_batch = options->n_threads_batch;
@@ -409,6 +499,9 @@ int32_t project01_llama_teacher_create(
 
         teacher->n_ctx = (int32_t) llama_n_ctx(teacher->ctx);
         teacher->n_batch = (int32_t) llama_n_batch(teacher->ctx);
+        teacher->n_ubatch = (int32_t) llama_n_ubatch(teacher->ctx);
+        teacher->n_seq_max = (int32_t) llama_n_seq_max(teacher->ctx);
+        teacher->hidden_batch_next_positions.assign((size_t) teacher->n_seq_max, -1);
         if (out_info != nullptr) {
             out_info->hidden_size = teacher->hidden_size;
             out_info->vocab_size = teacher->vocab_size;
@@ -427,10 +520,12 @@ void project01_llama_teacher_free(project01_llama_teacher * teacher) {
     delete teacher;
 }
 
-int32_t project01_llama_teacher_hidden_cuda(
+int32_t project01_llama_teacher_hidden_cuda_chunk(
         project01_llama_teacher * teacher,
         const int32_t * tokens,
         int32_t n_tokens,
+        int32_t position_start,
+        bool clear_kv,
         const int32_t * layer_numbers,
         void * const * cuda_outputs,
         int32_t n_layer_numbers) {
@@ -443,83 +538,172 @@ int32_t project01_llama_teacher_hidden_cuda(
         if (layer_numbers == nullptr || cuda_outputs == nullptr || n_layer_numbers <= 0) {
             return fail("hidden layer numbers and CUDA outputs must be non-null and non-empty");
         }
-        if (n_tokens > teacher->n_ctx || n_tokens > teacher->n_batch) {
-            return fail("token count exceeds llama.cpp context or batch capacity");
+        if (position_start < 0) {
+            return fail("hidden chunk position_start must be nonnegative");
+        }
+        if (n_tokens > teacher->n_batch || (int64_t) position_start + n_tokens > teacher->n_ctx) {
+            return fail("hidden chunk exceeds llama.cpp context or batch capacity");
+        }
+        if (clear_kv != (position_start == 0)) {
+            return fail("clear_kv must be true exactly for the position-zero hidden chunk");
+        }
+        if (!clear_kv && (!teacher->hidden_stream_active
+                || position_start != teacher->hidden_next_position)) {
+            return fail(
+                "hidden chunk position is not contiguous with the retained KV context: expected "
+                    + std::to_string(teacher->hidden_next_position)
+                    + ", got " + std::to_string(position_start));
         }
 
-        auto & capture = teacher->hidden_capture;
-        if (capture.active) {
-            return fail("a teacher hidden capture is already active");
-        }
-        capture.expected_tokens = n_tokens;
-        capture.targets.clear();
-        capture.error.clear();
-        capture.targets.reserve((size_t) n_layer_numbers);
-        for (int32_t index = 0; index < n_layer_numbers; ++index) {
-            const int32_t layer_number = layer_numbers[index];
-            if (layer_number < 1 || layer_number > teacher->n_layers) {
-                return fail(
-                    "hidden layer number must be in [1, "
-                        + std::to_string(teacher->n_layers) + "]");
-            }
-            if (cuda_outputs[index] == nullptr) {
-                return fail(
-                    "CUDA output pointer is null for layer " + std::to_string(layer_number));
-            }
-            const bool duplicate = std::any_of(
-                capture.targets.begin(),
-                capture.targets.end(),
-                [layer_number](const project01_llama_teacher::hidden_target & target) {
-                    return target.layer_number == layer_number;
-                });
-            if (duplicate) {
-                return fail("duplicate hidden layer number: " + std::to_string(layer_number));
-            }
-            capture.targets.push_back({layer_number, cuda_outputs[index], 0});
-        }
-
-        struct capture_scope {
-            project01_llama_teacher::hidden_capture_state & state;
-            ~capture_scope() {
-                state.active = false;
-            }
-        } scope{capture};
-
-        llama_memory_clear(llama_get_memory(teacher->ctx), true);
-        llama_batch batch = make_prefill_batch(tokens, n_tokens, teacher->vocab_size);
+        llama_batch batch = make_prefill_batch(
+            tokens,
+            n_tokens,
+            teacher->vocab_size,
+            position_start);
         for (int32_t index = 0; index < n_tokens; ++index) {
             batch.logits[index] = index == n_tokens - 1 ? 1 : 0;
         }
-        capture.active = true;
-        const int32_t decode_rc = llama_decode(teacher->ctx, batch);
-        llama_synchronize(teacher->ctx);
-        llama_batch_free(batch);
-
-        if (!capture.error.empty()) {
-            return fail(capture.error);
+        const int32_t rc = execute_hidden_batch(
+            teacher,
+            batch,
+            clear_kv,
+            layer_numbers,
+            cuda_outputs,
+            n_layer_numbers);
+        if (rc != 0) {
+            teacher->hidden_stream_active = false;
+            teacher->hidden_batch_stream_active = false;
+            return rc;
         }
-        if (decode_rc != 0) {
-            return fail("hidden prefill llama_decode failed with code " + std::to_string(decode_rc));
-        }
-        for (const auto & target : capture.targets) {
-            if (target.copied_tokens != n_tokens) {
-                return fail(
-                    "teacher hidden capture for layer " + std::to_string(target.layer_number)
-                        + " copied " + std::to_string(target.copied_tokens)
-                        + " of " + std::to_string(n_tokens) + " tokens");
-            }
-        }
+        teacher->hidden_stream_active = true;
+        teacher->hidden_next_position = position_start + n_tokens;
+        teacher->hidden_batch_stream_active = false;
         return 0;
     } catch (const std::exception & ex) {
         if (teacher != nullptr) {
             teacher->hidden_capture.active = false;
+            teacher->hidden_stream_active = false;
         }
         return fail(ex.what());
     } catch (...) {
         if (teacher != nullptr) {
             teacher->hidden_capture.active = false;
+            teacher->hidden_stream_active = false;
         }
-        return fail("unknown exception during CUDA teacher hidden capture");
+        return fail("unknown exception during chunked CUDA teacher hidden capture");
+    }
+}
+
+int32_t project01_llama_teacher_hidden_cuda(
+        project01_llama_teacher * teacher,
+        const int32_t * tokens,
+        int32_t n_tokens,
+        const int32_t * layer_numbers,
+        void * const * cuda_outputs,
+        int32_t n_layer_numbers) {
+    return project01_llama_teacher_hidden_cuda_chunk(
+        teacher,
+        tokens,
+        n_tokens,
+        0,
+        true,
+        layer_numbers,
+        cuda_outputs,
+        n_layer_numbers);
+}
+
+int32_t project01_llama_teacher_hidden_cuda_batch_chunk(
+        project01_llama_teacher * teacher,
+        const int32_t * tokens,
+        const int32_t * positions,
+        const int32_t * sequence_ids,
+        int32_t n_tokens,
+        bool clear_kv,
+        const int32_t * layer_numbers,
+        void * const * cuda_outputs,
+        int32_t n_layer_numbers) {
+    try {
+        g_last_error.clear();
+        validate_teacher(teacher);
+        if (tokens == nullptr || positions == nullptr || sequence_ids == nullptr || n_tokens <= 0) {
+            return fail("packed tokens, positions, and sequence_ids must be non-null and non-empty");
+        }
+        if (layer_numbers == nullptr || cuda_outputs == nullptr || n_layer_numbers <= 0) {
+            return fail("hidden layer numbers and CUDA outputs must be non-null and non-empty");
+        }
+        if (n_tokens > teacher->n_ubatch || n_tokens > teacher->n_batch) {
+            return fail("packed hidden chunk exceeds llama.cpp ubatch or batch capacity");
+        }
+        if (!clear_kv && !teacher->hidden_batch_stream_active) {
+            return fail("packed hidden continuation has no active retained KV context");
+        }
+
+        std::vector<int32_t> next_positions = clear_kv
+            ? std::vector<int32_t>((size_t) teacher->n_seq_max, -1)
+            : teacher->hidden_batch_next_positions;
+        llama_batch batch = llama_batch_init(n_tokens, 0, teacher->n_seq_max);
+        batch.n_tokens = n_tokens;
+        for (int32_t index = 0; index < n_tokens; ++index) {
+            const int32_t token = tokens[index];
+            const int32_t position = positions[index];
+            const int32_t sequence_id = sequence_ids[index];
+            if (token < 0 || token >= teacher->vocab_size) {
+                llama_batch_free(batch);
+                return fail("packed input token id is out of range");
+            }
+            if (sequence_id < 0 || sequence_id >= teacher->n_seq_max) {
+                llama_batch_free(batch);
+                return fail("packed sequence id is out of range");
+            }
+            const int32_t expected_position = next_positions[(size_t) sequence_id] < 0
+                ? 0
+                : next_positions[(size_t) sequence_id];
+            if (position != expected_position || position >= teacher->n_ctx) {
+                llama_batch_free(batch);
+                return fail(
+                    "packed sequence position is discontinuous: seq="
+                        + std::to_string(sequence_id) + ", expected="
+                        + std::to_string(expected_position) + ", got="
+                        + std::to_string(position));
+            }
+            next_positions[(size_t) sequence_id] = position + 1;
+            batch.token[index] = token;
+            batch.pos[index] = position;
+            batch.n_seq_id[index] = 1;
+            batch.seq_id[index][0] = sequence_id;
+            batch.logits[index] = index == n_tokens - 1 ? 1 : 0;
+        }
+
+        const int32_t rc = execute_hidden_batch(
+            teacher,
+            batch,
+            clear_kv,
+            layer_numbers,
+            cuda_outputs,
+            n_layer_numbers);
+        if (rc != 0) {
+            teacher->hidden_stream_active = false;
+            teacher->hidden_batch_stream_active = false;
+            return rc;
+        }
+        teacher->hidden_batch_next_positions = std::move(next_positions);
+        teacher->hidden_batch_stream_active = true;
+        teacher->hidden_stream_active = false;
+        return 0;
+    } catch (const std::exception & ex) {
+        if (teacher != nullptr) {
+            teacher->hidden_capture.active = false;
+            teacher->hidden_stream_active = false;
+            teacher->hidden_batch_stream_active = false;
+        }
+        return fail(ex.what());
+    } catch (...) {
+        if (teacher != nullptr) {
+            teacher->hidden_capture.active = false;
+            teacher->hidden_stream_active = false;
+            teacher->hidden_batch_stream_active = false;
+        }
+        return fail("unknown exception during packed CUDA teacher hidden capture");
     }
 }
 
@@ -556,6 +740,7 @@ int32_t project01_llama_teacher_generation_gate(
             return fail("prompt plus generated token count exceeds llama.cpp context capacity");
         }
 
+        teacher->hidden_stream_active = false;
         llama_memory_clear(llama_get_memory(teacher->ctx), true);
 
         llama_batch prompt_batch = make_prefill_batch(tokens, n_tokens, teacher->vocab_size);
@@ -663,6 +848,7 @@ int32_t project01_llama_teacher_generate(
 
         *generated_count_out = 0;
         *stopped_on_eog_out = false;
+        teacher->hidden_stream_active = false;
         llama_memory_clear(llama_get_memory(teacher->ctx), true);
 
         llama_batch prompt_batch = make_prefill_batch(tokens, n_tokens, teacher->vocab_size);

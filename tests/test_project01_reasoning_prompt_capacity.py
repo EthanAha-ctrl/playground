@@ -16,6 +16,10 @@ from project01_reasoning_prompt_capacity import (
     render_reasoning_prompt,
     scan_prompt_file,
 )
+from preflight_project01_teacher_reasoning_prompts import (
+    CONTEXT_LENGTH as PREFLIGHT_CONTEXT_LENGTH,
+    TARGET_ELIGIBLE_POSITIONS as PREFLIGHT_TARGET_ELIGIBLE_POSITIONS,
+)
 
 
 DATASET_SHA256 = "b5dab3d590b3b4ae3bfeec891ba0c76b0de5acbec4f4b078dcd3912eb1735c79"
@@ -76,6 +80,10 @@ class PromptFilteringTests(unittest.TestCase):
 
 
 class DeterminismTests(unittest.TestCase):
+    def test_formal_preflight_uses_the_fixed_reasoning_stratum_budget(self) -> None:
+        self.assertEqual(PREFLIGHT_CONTEXT_LENGTH, 131_072)
+        self.assertEqual(PREFLIGHT_TARGET_ELIGIBLE_POSITIONS, 50_000_000)
+
     def test_evenly_spaced_indices(self) -> None:
         self.assertEqual(evenly_spaced_indices(64, 64), tuple(range(64)))
         result = evenly_spaced_indices(1000, 64)

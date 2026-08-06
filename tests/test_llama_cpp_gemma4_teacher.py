@@ -2,13 +2,21 @@ from __future__ import annotations
 
 import unittest
 
+import numpy as np
 import torch
 
 from llama_cpp_gemma4_teacher import (
+    CudaHiddenPCAAccumulator,
     LlamaCppGenerationResult,
     NUM_LAYERS,
     _merge_mean_m2,
+    _normalize_eligible_mask,
     _normalize_hidden_layer_numbers,
+    _normalize_packed_hidden_metadata,
+    _llama_split_equal_output_order,
+    _resolve_batch_sizes,
+    _token_chunk_ranges,
+    _validate_hidden_chunk_request,
     _validate_generation_parameters,
 )
 
@@ -25,6 +33,177 @@ class HiddenLayerContractTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
                     _normalize_hidden_layer_numbers(invalid)
+
+
+class BatchSizingTests(unittest.TestCase):
+    def test_defaults_are_bounded_by_fixed_project_limits(self) -> None:
+        self.assertEqual(_resolve_batch_sizes(2048, None, None), (2048, 512))
+        self.assertEqual(_resolve_batch_sizes(65536, None, None), (4096, 512))
+        self.assertEqual(_resolve_batch_sizes(256, None, None), (256, 256))
+
+    def test_explicit_valid_sizes_are_preserved(self) -> None:
+        self.assertEqual(_resolve_batch_sizes(65536, 8192, 256), (8192, 256))
+
+    def test_invalid_sizes_fail_loudly(self) -> None:
+        for values in (
+            (0, None, None),
+            (2048, 0, None),
+            (2048, 2049, None),
+            (2048, 1024, 0),
+            (2048, 1024, 1025),
+        ):
+            with self.subTest(values=values):
+                with self.assertRaises(ValueError):
+                    _resolve_batch_sizes(*values)
+
+
+class HiddenChunkContractTests(unittest.TestCase):
+    def test_first_and_later_chunks_have_contiguous_capacity_contract(self) -> None:
+        _validate_hidden_chunk_request(
+            position_start=0,
+            token_count=512,
+            clear_kv=True,
+            n_ctx=65536,
+            n_batch=4096,
+        )
+        _validate_hidden_chunk_request(
+            position_start=512,
+            token_count=4096,
+            clear_kv=False,
+            n_ctx=65536,
+            n_batch=4096,
+        )
+
+    def test_invalid_chunk_requests_fail_loudly(self) -> None:
+        cases = (
+            {"position_start": -1, "token_count": 1, "clear_kv": False},
+            {"position_start": 0, "token_count": 0, "clear_kv": True},
+            {"position_start": 0, "token_count": 4097, "clear_kv": True},
+            {"position_start": 65000, "token_count": 537, "clear_kv": False},
+            {"position_start": 0, "token_count": 1, "clear_kv": False},
+            {"position_start": 1, "token_count": 1, "clear_kv": True},
+        )
+        for values in cases:
+            with self.subTest(values=values):
+                with self.assertRaises(ValueError):
+                    _validate_hidden_chunk_request(
+                        n_ctx=65536,
+                        n_batch=4096,
+                        **values,
+                    )
+
+
+class MultiSequenceHiddenContractTests(unittest.TestCase):
+    def test_llama_equal_sequence_callback_order_is_explicit(self) -> None:
+        self.assertEqual(
+            _llama_split_equal_output_order(
+                np.asarray([0, 0, 0, 0, 1, 1, 1], dtype=np.int32),
+                n_ubatch=8,
+            ).tolist(),
+            [0, 1, 2, 4, 5, 6, 3],
+        )
+
+    def test_valid_document_isolated_metadata_is_normalized(self) -> None:
+        token_ids, positions, sequence_ids, eligible = _normalize_packed_hidden_metadata(
+            [2, 4, 5, 2, 6],
+            [0, 1, 2, 0, 1],
+            [0, 0, 0, 1, 1],
+            [False, True, True, False, True],
+            n_ctx=8,
+            n_batch=8,
+            n_seq_max=4,
+        )
+        np.testing.assert_array_equal(token_ids, np.asarray([2, 4, 5, 2, 6], dtype=np.int32))
+        np.testing.assert_array_equal(positions, np.asarray([0, 1, 2, 0, 1], dtype=np.int32))
+        np.testing.assert_array_equal(sequence_ids, np.asarray([0, 0, 0, 1, 1], dtype=np.int32))
+        np.testing.assert_array_equal(
+            eligible, np.asarray([False, True, True, False, True], dtype=np.bool_)
+        )
+
+    def test_invalid_document_metadata_fails_loudly(self) -> None:
+        cases = (
+            ([2, 4], [0], [0, 0]),
+            ([2, 4], [0, 2], [0, 0]),
+            ([2, 4], [0, 0], [0, 0]),
+            ([2, 4], [0, 0], [0, 2]),
+            ([2, 4, 5], [0, 0, 1], [0, 1, 0]),
+            (list(range(9)), list(range(9)), [0] * 9),
+        )
+        for token_ids, positions, sequence_ids in cases:
+            with self.subTest(
+                token_ids=token_ids,
+                positions=positions,
+                sequence_ids=sequence_ids,
+            ):
+                with self.assertRaises((TypeError, ValueError)):
+                    _normalize_packed_hidden_metadata(
+                        token_ids,
+                        positions,
+                        sequence_ids,
+                        [True] * len(token_ids),
+                        n_ctx=8,
+                        n_batch=8,
+                        n_seq_max=4,
+                    )
+
+
+class StreamingPCAContractTests(unittest.TestCase):
+    def test_boolean_eligible_mask_is_normalized_without_integer_coercion(self) -> None:
+        expected = np.asarray([True, False, True], dtype=np.bool_)
+        np.testing.assert_array_equal(
+            _normalize_eligible_mask([True, False, True], token_count=3),
+            expected,
+        )
+        np.testing.assert_array_equal(
+            _normalize_eligible_mask(expected, token_count=3),
+            expected,
+        )
+        np.testing.assert_array_equal(
+            _normalize_eligible_mask(torch.tensor([True, False, True]), token_count=3),
+            expected,
+        )
+
+    def test_invalid_eligible_masks_fail_loudly(self) -> None:
+        for mask, token_count in (
+            ([1, 0], 2),
+            (np.asarray([1, 0], dtype=np.int32), 2),
+            (np.asarray([[True, False]], dtype=np.bool_), 2),
+            (np.asarray([True], dtype=np.bool_), 2),
+        ):
+            with self.subTest(mask=mask, token_count=token_count):
+                with self.assertRaises((TypeError, ValueError)):
+                    _normalize_eligible_mask(mask, token_count=token_count)
+
+    def test_chunk_ranges_are_contiguous_and_complete(self) -> None:
+        self.assertEqual(
+            _token_chunk_ranges(1025, 512),
+            ((0, 512), (512, 1024), (1024, 1025)),
+        )
+        for values in ((0, 512), (1, 0), (513, 513)):
+            with self.subTest(values=values):
+                with self.assertRaises(ValueError):
+                    _token_chunk_ranges(*values)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_masked_accumulator_matches_direct_selected_statistics(self) -> None:
+        accumulator = CudaHiddenPCAAccumulator([2], hidden_size=3)
+        hidden = torch.tensor(
+            [[[1.0, 2.0, 3.0], [4.0, 8.0, 2.0], [7.0, 1.0, 9.0], [2.0, 6.0, 3.0]]],
+            dtype=torch.float32,
+            device="cuda:0",
+        )
+        mask = torch.tensor([True, False, True, True], dtype=torch.bool, device="cuda:0")
+        accumulator.update({2: hidden}, selection_mask=mask)
+
+        selected = hidden[0, mask].to(torch.float64)
+        self.assertEqual(accumulator.counts[2], selected.shape[0])
+        torch.testing.assert_close(accumulator.means[2], selected.mean(dim=0))
+        expected_centered = selected - selected.mean(dim=0)
+        torch.testing.assert_close(accumulator.m2[2], expected_centered.T @ expected_centered)
+
+        empty = torch.zeros((4,), dtype=torch.bool, device="cuda:0")
+        accumulator.update({2: hidden}, selection_mask=empty)
+        self.assertEqual(accumulator.counts[2], selected.shape[0])
 
 
 class ChanMergeTests(unittest.TestCase):

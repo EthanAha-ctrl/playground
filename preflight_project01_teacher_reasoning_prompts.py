@@ -24,6 +24,7 @@ from project01_reasoning_prompt_capacity import (
     render_reasoning_prompt,
     scan_prompt_file,
 )
+from project01_reasoning_trajectories import CONTEXT_LENGTH, REASONING_PCA_TARGET
 from torch_gemma4_fp16 import DEFAULT_TOKENIZER
 
 
@@ -39,9 +40,8 @@ EXPECTED_CHAT_TEMPLATE_SHA256 = (
     "9abc5d44ba649151b05d8350315cda3040a678482c01bffa242fedf9b1fd5471"
 )
 FILTER_POLICY_VERSION = "project01-reasoning-prompts-v1"
-CONTEXT_LENGTH = 2048
 PILOT_COUNT = 64
-TARGET_ELIGIBLE_POSITIONS = 350_000_000
+TARGET_ELIGIBLE_POSITIONS = REASONING_PCA_TARGET
 TOP_K = 64
 TOP_P = 0.95
 TEMPERATURE = 1.0

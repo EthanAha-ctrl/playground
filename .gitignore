@@ -43,6 +43,7 @@ reports/*.md
 checkpoints/
 cache/
 artifacts/project01/teacher_pca/
+artifacts/project01/teacher_pca_smoke/
 
 # Data
 data/

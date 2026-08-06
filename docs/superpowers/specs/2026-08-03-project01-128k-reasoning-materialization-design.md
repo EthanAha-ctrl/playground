@@ -58,9 +58,11 @@ reports/project01_teacher_reasoning_trajectory_inspection_2_128k.json
 reports/project01_teacher_reasoning_trajectory_inspection_2_128k.md
 ```
 
-The report records exact token IDs, decoded output, special-token positions and mapped
-IDs, prompt/decode timing, peak GPU memory, and comparison with the corresponding 64K
-rows. Token divergence is reported rather than treated as a fallback condition.
+The report records exact new token IDs, decoded output, special-token positions and
+mapped IDs, prompt/decode timing, peak GPU memory, and decoded-text comparison with the
+corresponding 64K rows. The historical 64K artifact did not retain generated token IDs,
+so it cannot support an exact cross-run token-ID comparison. Text divergence is reported
+rather than treated as a fallback condition.
 
 ## Deterministic 50M trajectory materialization
 
