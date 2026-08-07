@@ -405,6 +405,10 @@ statistics checkpoint: checkpoints/project01_teacher_pca/statistics.pt
 provisional PCA: checkpoints/project01_teacher_pca/stage-01-pca.pt ... stage-05-pca.pt
 final artifact: artifacts/project01/teacher_pca/teacher_pca.pt
 final report: reports/project01_teacher_pca_report.json
+DVC metadata: artifacts/project01/teacher_pca.dvc
+DVC default remote: storage = ssh://dvc@llm-server/srv/dvc/projects/default
+DVC directory hash: d3453c2d24875c8d64d91990bcb8e0fc.dir
+DVC restore: dvc pull artifacts/project01/teacher_pca.dvc
 formal command: .venv/bin/python collect_project01_teacher_pca.py
 explicit resume: .venv/bin/python collect_project01_teacher_pca.py --resume
 ```
@@ -413,6 +417,59 @@ explicit resume: .venv/bin/python collect_project01_teacher_pca.py --resume
 `>=0.99`、top-768 explained-variance drift `<=1%`、normalized eigenvalue L2 drift `<=1%`、
 held-out projected-energy drift `<=1%`。任一失败即发布 failed audit 并退出；不自动扩充预算、
 更换 selection 或回退旧 artifact。
+
+### Completed 17.5M PCA result and matrix health
+
+2026-08-06 formal collection 已完成。collector 从 provenance publication 到 final artifact publication
+耗时 `2:21:35`；包括启动前的 corpus/GGUF hash 和 deterministic selection，端到端约 `2:27`。
+
+```text
+status: complete
+provenance_sha256: 1a3d86b44c5fa683ea3d759451f58f27a60673b4cf9a8cf0882e88c1829018b6
+raw eligible positions: 15,000,000
+reasoning eligible positions: 2,500,000
+layers: 2,4,...,30 (15 total)
+basis shape per layer: [2816, 768]
+basis dtype: float64
+all finite: yes
+final artifact: artifacts/project01/teacher_pca/teacher_pca.pt
+formal audit: reports/project01_teacher_pca_report.json
+```
+
+所有 15 个 `teacher_pca[layer]` basis 都具有 numerical rank `768/768`。每个 basis 的 singular
+values 在 float64 误差内等于 1，basis 2-norm condition number 范围为
+`1.0000000000000073` 至 `1.0000000000000093`；最大
+`||B.T @ B - I||_F = 8.77e-14`，最大逐元素正交误差为 `3.69e-15`。projection matrix 本身没有
+rank collapse、NaN/Inf 或 conditioning 问题。
+
+每层完整 covariance spectrum 的 2816 个 eigenvalues 都为正，float64 numerical rank 为
+`2816/2816`，全谱 condition number 范围为 `3.26e3` 至 `1.18e8`。top-768 retained spectrum
+的 `lambda_1 / lambda_768` 范围为 `179` 至 `14,420`。这些 covariance condition numbers 描述
+hidden variance 的动态范围；它们不会改变正交 basis 的 condition number。当前 frozen transform
+保持 `hidden @ basis`，不做 whitening，因此 768 个 projected channels 的 variance 仍然不均匀。
+后续 per-token channel CE 必须显式监控高方差方向是否支配 loss；不得静默加入 whitening、
+temperature 或 channel normalization。
+
+top-768 explained variance 随 layer 明显下降：
+
+```text
+layer:                 2      4      6      8     10     12     14     16
+explained variance: 99.87  99.85  99.11  98.59  97.47  94.82  91.43  90.84 %
+
+layer:                18     20     22     24     26     28     30
+explained variance: 91.50  87.27  82.21  76.15  69.15  71.33  74.31 %
+```
+
+full-spectrum effective rank 范围为 `131.7` 至 `1026.6`；retained top-768 effective rank 范围为
+`130.1` 至 `338.8`。全部 basis 保持 full rank，但固定 768 维对 layers 24--30 是明显激进的
+compression，尤其 layer 26 只保留 `69.15%` covariance variance。该结果属于 student hidden
+width `768` 的真实 information bottleneck，必须在 distillation loss、held-out hidden matching 和
+downstream evaluation 中单独验证，不能仅凭 basis 数值健康判定模型设计已经成功。
+
+14M 到 17.5M convergence audit 在全部 15 层通过：minimum projector overlap
+`0.9967699`；maximum explained-variance drift `8.63e-05`；maximum normalized eigenvalue L2
+drift `1.173e-03`；maximum held-out projected-energy drift `1.693e-04`。因此当前样本预算足以稳定
+估计这组 768-dimensional subspaces；这些 convergence 结果不消除后段层 compression risk。
 
 PCA artifacts 完成之前，training path 必须直接报错退出。此前任何 raw SmolLM2 prefill、
 reasoning-only 或 300M/50M PCA checkpoint 都不兼容，禁止 resume 或合并；两个 strata 全部重新采集。

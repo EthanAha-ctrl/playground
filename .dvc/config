@@ -1,0 +1,4 @@
+[core]
+    remote = storage
+['remote "storage"']
+    url = ssh://dvc@llm-server/srv/dvc/projects/default
