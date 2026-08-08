@@ -78,6 +78,56 @@ class StudentModelTests(unittest.TestCase):
         torch.testing.assert_close(attention(hidden, metadata), expected)
         self.assertEqual(window, (1023, 0))
 
+    def test_nonreentrant_block_checkpointing_preserves_outputs_and_gradients(self) -> None:
+        architecture = StudentArchitecture(
+            layers=3,
+            hidden_size=8,
+            q_heads=2,
+            kv_heads=1,
+            head_dim=4,
+            intermediate_size=16,
+            vocab_size=32,
+            max_physical_tokens=16,
+            raw_max_sequence_tokens=8,
+            sliding_window=4,
+        )
+        model = Project01Student(architecture, attention_impl=fake_varlen_attention)
+        input_ids = torch.tensor([2, 4, 5, 7], dtype=torch.long)
+        metadata = VarlenAttentionMetadata(
+            cu_seqlens=torch.tensor([0, 4], dtype=torch.int32),
+            positions=torch.arange(4, dtype=torch.long),
+            max_seqlen=4,
+        )
+
+        ordinary = model(
+            input_ids,
+            metadata,
+            return_logits=False,
+            activation_checkpointing=False,
+        )
+        ordinary.final_hidden.float().square().sum().backward()
+        ordinary_gradient = model.embedding.weight.grad.detach().clone()
+        model.zero_grad(set_to_none=True)
+
+        with mock.patch(
+            "project01_student_model.checkpoint",
+            wraps=__import__("project01_student_model").checkpoint,
+        ) as checkpoint_call:
+            checkpointed = model(
+                input_ids,
+                metadata,
+                return_logits=False,
+                activation_checkpointing=True,
+            )
+            checkpointed.final_hidden.float().square().sum().backward()
+
+        torch.testing.assert_close(checkpointed.final_hidden, ordinary.final_hidden)
+        torch.testing.assert_close(model.embedding.weight.grad, ordinary_gradient)
+        self.assertEqual(checkpoint_call.call_count, 3)
+        self.assertTrue(
+            all(call.kwargs.get("use_reentrant") is False for call in checkpoint_call.call_args_list)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

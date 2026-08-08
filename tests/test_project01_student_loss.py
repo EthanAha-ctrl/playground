@@ -3,18 +3,115 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import torch
 
 from project01_student_loss import (
+    chunked_project01_distillation_loss,
     combine_losses,
     hidden_channel_ce,
     output_logit_kd,
+    project01_distillation_loss,
 )
 from project01_teacher_target_fp8 import quantize_teacher_target_fp8
 
 
 class StudentLossTests(unittest.TestCase):
+    def test_chunked_loss_matches_direct_loss_and_masks_dummy_gradients(self) -> None:
+        torch.manual_seed(7)
+        token_count = 5
+        width = 7
+        vocab = 11
+        teacher_hidden = {
+            2 * layer: torch.randn(token_count, width, dtype=torch.float32)
+            for layer in range(1, 16)
+        }
+        teacher_logits = torch.randn(token_count, vocab, dtype=torch.float32)
+        valid_mask = torch.tensor([True, False, True, True, False])
+
+        direct_hidden = {
+            layer: torch.randn(token_count, width, requires_grad=True)
+            for layer in range(1, 16)
+        }
+        direct_embedding = torch.randn(vocab, width, requires_grad=True)
+        direct_final = direct_hidden[15]
+        direct_logits = torch.tanh(
+            (direct_final.float() @ direct_embedding.float().T) / 30.0
+        ).mul(30.0)
+        direct = project01_distillation_loss(
+            teacher_hidden,
+            direct_hidden,
+            teacher_logits,
+            direct_logits,
+            valid_mask,
+        )
+        direct.total.backward()
+
+        chunked_hidden = {
+            layer: value.detach().clone().requires_grad_(True)
+            for layer, value in direct_hidden.items()
+        }
+        chunked_embedding = direct_embedding.detach().clone().requires_grad_(True)
+        chunked = chunked_project01_distillation_loss(
+            teacher_hidden,
+            chunked_hidden,
+            teacher_logits,
+            chunked_hidden[15],
+            chunked_embedding,
+            valid_mask,
+            chunk_size=2,
+            checkpoint_chunks=True,
+        )
+        chunked.total.backward()
+
+        torch.testing.assert_close(chunked.total, direct.total)
+        torch.testing.assert_close(chunked.hidden.mean, direct.hidden.mean)
+        torch.testing.assert_close(chunked.output.loss, direct.output.loss)
+        torch.testing.assert_close(chunked_embedding.grad, direct_embedding.grad)
+        for layer in range(1, 16):
+            torch.testing.assert_close(chunked_hidden[layer].grad, direct_hidden[layer].grad)
+            self.assertGreater(chunked_hidden[layer].grad[0].abs().sum().item(), 0.0)
+            self.assertEqual(chunked_hidden[layer].grad[[1, 4]].abs().sum().item(), 0.0)
+
+    def test_chunked_scaled_fp8_decodes_only_active_slices(self) -> None:
+        token_count = 5
+        width = 4
+        vocab = 6
+        teacher_hidden = {
+            2 * layer: quantize_teacher_target_fp8(torch.randn(token_count, width))
+            for layer in range(1, 16)
+        }
+        teacher_logits = quantize_teacher_target_fp8(torch.randn(token_count, vocab))
+        student_hidden = {
+            layer: torch.randn(token_count, width, requires_grad=True)
+            for layer in range(1, 16)
+        }
+        embedding = torch.randn(vocab, width, requires_grad=True)
+        valid_mask = torch.tensor([True, True, False, True, False])
+
+        with mock.patch(
+            "project01_student_loss._output_chunk_terms",
+            wraps=__import__("project01_student_loss")._output_chunk_terms,
+        ) as output_chunk:
+            result = chunked_project01_distillation_loss(
+                teacher_hidden,
+                student_hidden,
+                teacher_logits,
+                student_hidden[15],
+                embedding,
+                valid_mask,
+                chunk_size=2,
+                checkpoint_chunks=True,
+            )
+            result.total.backward()
+
+        self.assertEqual(output_chunk.call_count, 4)
+        self.assertTrue(
+            all(call.args[0].shape[0] <= 2 for call in output_chunk.call_args_list)
+        )
+        self.assertTrue(torch.isfinite(result.total))
+
     def test_hidden_loss_is_equal_mean_of_fifteen_layers(self) -> None:
         torch.manual_seed(1)
         mask = torch.tensor([True, True, False])

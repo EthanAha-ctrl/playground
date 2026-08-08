@@ -7,13 +7,14 @@ import dataclasses
 import json
 import math
 import os
+import re
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
 import torch
 
 
-CHECKPOINT_SCHEMA_VERSION = 1
+CHECKPOINT_SCHEMA_VERSION = 2
 ROUTER_STATUS = "deferred"
 FIXED_PROFILES = frozenset({"local_100m", "server_350m", "full_10b"})
 METRIC_FIELDS = frozenset(
@@ -54,7 +55,13 @@ class TrainingCursor:
     reasoning_physical_row: int
 
     def validate(self) -> None:
-        if self.phase not in {"raw", "reasoning", "complete"}:
+        if self.phase not in {
+            "short_raw",
+            "short_reasoning",
+            "short_complete",
+            "long_reasoning",
+            "long_complete",
+        }:
             raise ValueError(f"invalid checkpoint phase: {self.phase!r}")
         if self.global_eligible_tokens < 0 or self.phase_eligible_tokens < 0:
             raise ValueError("checkpoint token counters must be nonnegative")
@@ -82,6 +89,9 @@ class CheckpointState:
     profile_name: str
     provenance: dict[str, str]
     software_versions: dict[str, str]
+    deferred_manifest_sha256: str | None = None
+    target_manifest_sha256: str | None = None
+    pending_gradient_positions: int = 0
 
     def optimizer_tensors(self) -> tuple[torch.Tensor, ...]:
         moments: list[torch.Tensor] = []
@@ -124,6 +134,27 @@ class CheckpointState:
             for key, value in self.software_versions.items()
         ):
             raise ValueError("checkpoint software_versions must be a nonempty string mapping")
+        if (
+            not isinstance(self.pending_gradient_positions, int)
+            or isinstance(self.pending_gradient_positions, bool)
+            or self.pending_gradient_positions != 0
+        ):
+            raise ValueError("checkpoint must not contain pending gradient positions")
+        sha256_pattern = re.compile(r"[0-9a-f]{64}")
+        for name, value in (
+            ("deferred manifest", self.deferred_manifest_sha256),
+            ("target manifest", self.target_manifest_sha256),
+        ):
+            if value is not None and (
+                not isinstance(value, str) or sha256_pattern.fullmatch(value) is None
+            ):
+                raise ValueError(f"checkpoint {name} SHA-256 is invalid")
+        if self.cursor.phase in {"short_complete", "long_reasoning", "long_complete"}:
+            if self.deferred_manifest_sha256 is None:
+                raise ValueError("checkpoint deferred manifest SHA-256 is required")
+        if self.cursor.phase in {"long_reasoning", "long_complete"}:
+            if self.target_manifest_sha256 is None:
+                raise ValueError("checkpoint target manifest SHA-256 is required")
 
 
 def _checkpoint_payload(state: CheckpointState) -> dict[str, Any]:
@@ -138,6 +169,9 @@ def _checkpoint_payload(state: CheckpointState) -> dict[str, Any]:
         "profile_name": state.profile_name,
         "provenance": state.provenance,
         "software_versions": state.software_versions,
+        "deferred_manifest_sha256": state.deferred_manifest_sha256,
+        "target_manifest_sha256": state.target_manifest_sha256,
+        "pending_gradient_positions": state.pending_gradient_positions,
     }
 
 
@@ -181,6 +215,9 @@ def load_checkpoint_strict(
         "profile_name",
         "provenance",
         "software_versions",
+        "deferred_manifest_sha256",
+        "target_manifest_sha256",
+        "pending_gradient_positions",
     }
     if not isinstance(payload, dict) or set(payload) != expected_keys:
         raise RuntimeError("checkpoint top-level schema is invalid")
@@ -210,6 +247,9 @@ def load_checkpoint_strict(
         profile_name=payload["profile_name"],
         provenance=payload["provenance"],
         software_versions=payload["software_versions"],
+        deferred_manifest_sha256=payload["deferred_manifest_sha256"],
+        target_manifest_sha256=payload["target_manifest_sha256"],
+        pending_gradient_positions=payload["pending_gradient_positions"],
     )
     state.validate()
     return state

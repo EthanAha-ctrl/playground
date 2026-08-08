@@ -10,6 +10,25 @@ import torch
 
 FP8_DTYPE = torch.float8_e4m3fn
 FP8_MAX = float(torch.finfo(FP8_DTYPE).max)
+FP8_VALIDATION_CHUNK_ELEMENTS = 8 * 1024 * 1024
+
+
+def _validate_fp8_values_finite_chunked(
+    raw_values: torch.Tensor,
+    *,
+    chunk_elements: int = FP8_VALIDATION_CHUNK_ELEMENTS,
+) -> None:
+    if raw_values.dtype != torch.uint8:
+        raise TypeError("FP8 finite validation requires a uint8 tensor view")
+    if chunk_elements <= 0:
+        raise ValueError("FP8 finite validation chunk size must be positive")
+    flattened = raw_values.reshape(-1)
+    for start in range(0, flattened.numel(), chunk_elements):
+        chunk = flattened[start : start + chunk_elements]
+        nonfinite = chunk == 0x7F
+        nonfinite.logical_or_(chunk == 0xFF)
+        if bool(torch.any(nonfinite).item()):
+            raise FloatingPointError("scaled teacher target values contain non-finite data")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -34,8 +53,7 @@ class ScaledFP8Tensor:
         if self.values.requires_grad or self.scales.requires_grad:
             raise ValueError("scaled teacher targets must remain detached")
         raw_values = self.values.view(torch.uint8)
-        if torch.any((raw_values == 0x7F) | (raw_values == 0xFF)):
-            raise FloatingPointError("scaled teacher target values contain non-finite data")
+        _validate_fp8_values_finite_chunked(raw_values)
         scales_fp32 = self.scales.float()
         if not torch.isfinite(scales_fp32).all():
             raise FloatingPointError("scaled teacher target scales contain non-finite data")

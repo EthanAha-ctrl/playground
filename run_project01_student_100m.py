@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Fail-loud parent controller for the three Project01 distillation processes."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+
+STAGES = ("short-distill", "materialize-long", "long-distill")
+PROJECT_ROOT = Path(__file__).resolve().parent
+VENV_PYTHON = PROJECT_ROOT / ".venv" / "bin" / "python"
+
+
+def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path = Path(path)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    if temporary.exists():
+        raise FileExistsError(f"stale controller temporary file exists: {temporary}")
+    encoded = (json.dumps(dict(payload), sort_keys=True, indent=2) + "\n").encode("utf-8")
+    with temporary.open("xb") as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    directory_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def build_stage_commands(
+    *,
+    profile: Path,
+    gate_report: Path,
+    output_dir: Path,
+) -> dict[str, list[str]]:
+    if not VENV_PYTHON.is_file():
+        raise FileNotFoundError(f"fixed Project01 Python is missing: {VENV_PYTHON}")
+    return {
+        stage: [
+            str(VENV_PYTHON),
+            "train_project01_student.py",
+            "--profile",
+            str(Path(profile)),
+            "--gate-report",
+            str(Path(gate_report)),
+            "--output-dir",
+            str(Path(output_dir)),
+            "--stage",
+            stage,
+        ]
+        for stage in STAGES
+    }
+
+
+def _run_child(command: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        command,
+        cwd=PROJECT_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _validate_stage_artifact(stage: str, output_dir: Path) -> None:
+    required = {
+        "short-distill": (
+            output_dir / "checkpoints" / "short-complete.pt",
+            output_dir / "deferred_long.json",
+        ),
+        "materialize-long": (output_dir / "long_targets" / "manifest.json",),
+        "long-distill": (
+            output_dir / "checkpoints" / "long-complete.pt",
+            output_dir / "final_report.json",
+        ),
+    }[stage]
+    missing = [str(path) for path in required if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"stage {stage} did not publish required artifacts: {missing}")
+
+
+def _verify_gpu_released(max_used_mib: int = 1024) -> None:
+    result = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=memory.used",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"nvidia-smi GPU release check failed: {result.stderr.strip()}")
+    try:
+        used = [int(line.strip()) for line in result.stdout.splitlines() if line.strip()]
+    except ValueError as error:
+        raise RuntimeError(f"nvidia-smi returned malformed memory data: {result.stdout!r}") from error
+    if not used:
+        raise RuntimeError("nvidia-smi returned no GPU memory rows")
+    if any(value > max_used_mib for value in used):
+        raise RuntimeError(f"previous stage did not release GPU memory: used_mib={used}")
+
+
+def run_controller(
+    *,
+    profile: Path,
+    gate_report: Path,
+    output_dir: Path,
+    command_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_child,
+    stage_validator: Callable[[str, Path], None] = _validate_stage_artifact,
+    gpu_release_checker: Callable[[], None] = _verify_gpu_released,
+) -> dict[str, Any]:
+    output_dir = Path(output_dir)
+    if output_dir.exists():
+        raise FileExistsError(f"refusing to overwrite controller output directory: {output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=False)
+    commands = build_stage_commands(
+        profile=profile,
+        gate_report=gate_report,
+        output_dir=output_dir,
+    )
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "status": "running",
+        "profile": str(profile),
+        "completed_stages": [],
+    }
+    status_path = output_dir / "controller_status.json"
+    _atomic_json(status_path, report)
+    try:
+        for stage in STAGES:
+            result = command_runner(commands[stage])
+            if result.returncode != 0:
+                details = result.stderr.strip() or result.stdout.strip() or "no child output"
+                raise RuntimeError(
+                    f"Project01 stage {stage} exited {result.returncode}: {details}"
+                )
+            stage_validator(stage, output_dir)
+            gpu_release_checker()
+            report["completed_stages"].append(stage)
+            _atomic_json(status_path, report)
+        report["status"] = "complete"
+        _atomic_json(status_path, report)
+        return report
+    except BaseException as error:
+        report["status"] = "failed"
+        report["error_type"] = type(error).__name__
+        report["error"] = str(error)
+        _atomic_json(status_path, report)
+        raise
+
+
+def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", required=True, type=Path)
+    parser.add_argument("--gate-report", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_cli(sys.argv[1:] if argv is None else argv)
+    report = run_controller(
+        profile=args.profile,
+        gate_report=args.gate_report,
+        output_dir=args.output_dir,
+    )
+    print(json.dumps(report, sort_keys=True, indent=2), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

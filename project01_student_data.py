@@ -26,6 +26,9 @@ from project01_student_model import VarlenAttentionMetadata
 RAW_MAX_SEQUENCE_TOKENS = 2_048
 PHYSICAL_BATCH_TOKENS = 131_072
 RAW_MAX_SEQUENCES = 64
+SHORT_SEQUENCE_TOKENS = 8_192
+STATIC_SEQUENCE_SLOTS = 64
+STATIC_BUCKET_TOKENS = (8_192, 16_384, 32_768, 65_536, 131_072)
 
 
 def _validate_mapping(new_to_gemma: np.ndarray) -> np.ndarray:
@@ -79,6 +82,7 @@ class LogicalSequence:
     valid_loss_mask: tuple[bool, ...]
     source: str | None = None
     physical_row: int | None = None
+    is_dummy: bool = False
 
     def __post_init__(self) -> None:
         length = len(self.student_ids)
@@ -95,6 +99,8 @@ class LogicalSequence:
             raise ValueError(
                 f"logical sequence has {length} tokens, exceeding {PHYSICAL_BATCH_TOKENS}"
             )
+        if self.is_dummy and (any(self.eligible_mask) or any(self.valid_loss_mask)):
+            raise ValueError("dummy logical sequence must have false eligible and valid masks")
         if any(eligible and not valid for eligible, valid in zip(self.eligible_mask, self.valid_loss_mask)):
             # A source-level exact quota may mask an eligible tail, so it must be a suffix.
             first_masked = next(
@@ -168,6 +174,10 @@ class StudentPhysicalBatch:
             max_seqlen=self.max_seqlen,
         )
 
+    @property
+    def valid_positions(self) -> int:
+        return int(self.valid_loss_mask.sum().item())
+
     def to(self, device: torch.device | str) -> "StudentPhysicalBatch":
         target = torch.device(device)
         return dataclasses.replace(
@@ -181,6 +191,138 @@ class StudentPhysicalBatch:
             eligible_mask=self.eligible_mask.to(target),
         )
 
+
+@dataclasses.dataclass(frozen=True)
+class ReasoningRouting:
+    short: tuple[LogicalSequence, ...]
+    deferred: tuple[LogicalSequence, ...]
+    accepted_eligible_positions: int
+
+
+def apply_sequence_budget(
+    sequence: LogicalSequence,
+    *,
+    remaining_eligible_budget: int,
+) -> tuple[LogicalSequence, int]:
+    local_valid, taken = _budget_mask(
+        sequence.eligible_mask,
+        sequence.valid_loss_mask,
+        remaining_eligible_budget,
+    )
+    return dataclasses.replace(sequence, valid_loss_mask=local_valid), taken
+
+
+def route_reasoning_sequences(
+    sequences: Sequence[LogicalSequence],
+    *,
+    remaining_eligible_budget: int,
+) -> ReasoningRouting:
+    """Apply the exact budget, then route complete trajectories by literal token length."""
+    if remaining_eligible_budget <= 0:
+        raise ValueError("remaining reasoning budget must be positive")
+    short: list[LogicalSequence] = []
+    deferred: list[LogicalSequence] = []
+    remaining = int(remaining_eligible_budget)
+    accepted = 0
+    last_physical_row = -1
+    for sequence in sequences:
+        physical_row = sequence.physical_row
+        if not isinstance(physical_row, int) or physical_row <= last_physical_row:
+            raise ValueError("reasoning physical rows must be present and strictly increasing")
+        routed, taken = apply_sequence_budget(
+            sequence,
+            remaining_eligible_budget=remaining,
+        )
+        if taken == 0:
+            break
+        if len(routed.student_ids) <= SHORT_SEQUENCE_TOKENS:
+            short.append(routed)
+        else:
+            deferred.append(routed)
+        accepted += taken
+        remaining -= taken
+        last_physical_row = physical_row
+        if remaining == 0:
+            break
+    return ReasoningRouting(
+        short=tuple(short),
+        deferred=tuple(deferred),
+        accepted_eligible_positions=accepted,
+    )
+
+
+def select_static_bucket(token_count: int) -> int:
+    if token_count <= 0:
+        raise ValueError("static bucket token count must be positive")
+    for bucket_tokens in STATIC_BUCKET_TOKENS:
+        if token_count <= bucket_tokens:
+            return bucket_tokens
+    raise ValueError(
+        f"no static bucket can hold {token_count} tokens; maximum is {STATIC_BUCKET_TOKENS[-1]}"
+    )
+
+
+def pack_static_student_bucket(
+    sequences: Sequence[LogicalSequence],
+    *,
+    phase: str,
+    remaining_eligible_budget: int,
+    dummy_student_id: int,
+    dummy_teacher_id: int,
+) -> StudentPhysicalBatch:
+    """Pack real sequences plus isolated padding into one fixed token/slot bucket."""
+    if not sequences:
+        raise ValueError("cannot pack an empty static bucket")
+    if len(sequences) > STATIC_SEQUENCE_SLOTS:
+        raise ValueError(f"static bucket has more than {STATIC_SEQUENCE_SLOTS} real sequences")
+    total_real_tokens = sum(len(sequence.student_ids) for sequence in sequences)
+    bucket_tokens = select_static_bucket(total_real_tokens)
+    padding_tokens = bucket_tokens - total_real_tokens
+    dummy_slots = STATIC_SEQUENCE_SLOTS - len(sequences)
+    if padding_tokens and dummy_slots == 0:
+        raise ValueError("under-filled static bucket has no isolated padding slot")
+
+    dummy_sequences: list[LogicalSequence] = []
+    zero_length_slots = dummy_slots
+    if padding_tokens:
+        base_length, longer_slots = divmod(padding_tokens, dummy_slots)
+        for slot in range(dummy_slots):
+            length = base_length + int(slot < longer_slots)
+            if length == 0:
+                continue
+            dummy_sequences.append(
+                LogicalSequence(
+                    student_ids=(int(dummy_student_id),) * length,
+                    teacher_ids=(int(dummy_teacher_id),) * length,
+                    eligible_mask=(False,) * length,
+                    valid_loss_mask=(False,) * length,
+                    is_dummy=True,
+                )
+            )
+        zero_length_slots -= len(dummy_sequences)
+
+    packed = pack_student_batch(
+        [*sequences, *dummy_sequences],
+        phase=phase,
+        max_tokens=bucket_tokens,
+        remaining_eligible_budget=remaining_eligible_budget,
+    )
+    if packed.student_ids.numel() != bucket_tokens:
+        raise RuntimeError("static bucket packer did not fill the selected token shape")
+    if zero_length_slots:
+        packed = dataclasses.replace(
+            packed,
+            cu_seqlens=torch.cat(
+                [
+                    packed.cu_seqlens,
+                    torch.full((zero_length_slots,), bucket_tokens, dtype=torch.int32),
+                ]
+            ),
+            physical_rows=packed.physical_rows + (-1,) * zero_length_slots,
+        )
+    if packed.cu_seqlens.numel() != STATIC_SEQUENCE_SLOTS + 1:
+        raise RuntimeError("static bucket packer did not produce exactly 64 sequence slots")
+    return packed
 
 def build_raw_training_sequence(
     text: str,
@@ -227,7 +369,9 @@ def pack_student_batch(
             f"physical token count {total_tokens} exceeds configured limit {max_tokens}"
         )
     if phase == "raw" and any(
-        len(sequence.student_ids) > RAW_MAX_SEQUENCE_TOKENS for sequence in sequences
+        len(sequence.student_ids) > RAW_MAX_SEQUENCE_TOKENS
+        for sequence in sequences
+        if not sequence.is_dummy
     ):
         raise ValueError("raw logical sequence exceeds 2,048 tokens")
 

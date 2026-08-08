@@ -523,26 +523,29 @@ checkpoint metadata 固定记录 `router_status: deferred`。每层一个 gated 
 Raw logical sequence 固定为 `[BOS] + student_tokenize(text)[:2047]`。第一遍蒸馏的 student
 physical microbatch 上限为 8,192 个对齐位置；多篇 raw document 使用 FA2 varlen
 packing，`cu_seqlens` 阻止跨文档 attention，每条 logical sequence 的 position 从 0
-重启。Reasoning trajectory 始终保持完整，最高 131,072 个对齐位置。
+重启。Static compiled batch 固定 64 个 sequence slots；padding 使用隔离的 dummy sequences，
+未使用的 trailing slots 为零长度。Reasoning trajectory 始终保持完整，最高 131,072 个对齐位置。
 
-蒸馏采用已批准的 two-pass runtime：
+蒸馏采用已批准的 two-pass training / three-process runtime：
 
-1. 第一遍保留 teacher。不超过 8,192 个对齐位置的样本立即进行 teacher/student
-   蒸馏；多条完整短 trajectory 可 packing 到同一 8K varlen microbatch。遇到超过
-   8,192 个对齐位置的 trajectory 时，teacher 完整处理该 trajectory，将全部 15 层
-   projected hidden targets、direct 8K logits、FP8 scales、token/position/mask 和 provenance
-   写入可恢复的 Parquet shards；该样本在第一遍不运行 student，不推进 trained-token
-   scheduler。
-2. 第一遍完成后保存 student、AdamW 和 scheduler 的完整状态，然后完全卸载 teacher。
-   第二遍按原始 row index 读取所有落盘的长 trajectory，用完整上下文训练
-   student，上限 131,072 positions。不切断 trajectory，不使用 detached KV，不重置
-   optimizer，不重新 warmup。
+1. `short-distill` 进程使用 `n_ctx=8192` teacher。不超过 8,192 个对齐位置的
+   样本立即进行 teacher/student 蒸馏；多条完整短 trajectory 可 packing 到同一 8K
+   varlen microbatch。超过 8,192 个对齐位置的 trajectory 只写入 deterministic deferred
+   manifest，本进程不运行它的 teacher/student forward，不推进 trained-token scheduler。
+2. `materialize-long` 进程在第一个进程完全退出后启动，只加载 `n_ctx=131072`
+   teacher。它按原始 row index 生成全部 15 层 projected hidden targets、direct 8K logits、
+   FP8 scales、token/mask 和 provenance，写入可恢复的 Parquet shards。Student 和 optimizer
+   不进入 CUDA。
+3. `long-distill` 进程在 teacher 进程完全退出后启动，按原始 row index 读取长
+   trajectory，使用完整上下文训练 student，上限 131,072 positions。它使用 per-block
+   activation checkpointing 和 2,048-position chunked hidden/output loss；不切断 trajectory，
+   不使用 detached KV，不重置 optimizer，不重新 warmup。
 
 Teacher projection 和 direct 8K logit matmul 保持 FP32。它们产生的常驻、host 和磁盘
 teacher targets 统一使用 per-row scaled FP8 E4M3FN，scale 使用 BF16。计算 hidden CE
 和 output KD 时只将当前 loss chunk 解码为 FP32；softmax、log-softmax 和 reduction
-保持 FP32。FP8 producer/consumer 必须通过 FP32 parity gate；精度、scale、schema 或 checksum
-不匹配立即终止。
+保持 FP32。项目明确接受 scaled-FP8 target quantization，不执行真实 teacher-target FP32
+numerical parity experiment；non-finite data、scale、schema 或 checksum 不匹配立即终止。
 
 固定 profiles：
 
@@ -556,25 +559,27 @@ Raw 完成后保存 immutable checkpoint，再连续进入 reasoning。AdamW sta
 warmup/cosine schedule 全部延续；不 reset optimizer，不重新 warmup，不交错两个 phase。student
 parameters、gradients、Adam `exp_avg` 和 `exp_avg_sq` 固定 BF16。optimizer 为 vanilla AdamW：
 peak LR `3e-4`、betas `(0.9,0.95)`、epsilon `1e-8`、weight decay `0.01`、global grad clip
-`1.0`。两遍各自的 gradient-accumulation 和 optimizer-step token grouping 等 teacher 显存优化与
-FP8 target interface 完成后再根据实测锁定；任何实现不得自行选择或自动缩小。
+`1.0`。两个 student-training stages 固定每累计 131,072 个真实 loss positions 执行一次
+optimizer step；完整长 trajectory 可使该 step overshoot。Raw end、short-distill end 和 long-distill
+end 强制完成 partial step，checkpoint 不保存 pending gradients。
 
 实现入口与完整合约：
 
 ```text
 design: docs/project01_student_distillation_design.md
-implementation plan: docs/project01_student_distillation_implementation_plan.md
+implementation plan: docs/project01_three_stage_distillation_implementation_plan.md
 profiles: configs/project01_student_100m.json, project01_student_350m.json, project01_student_10b.json
 trainer: train_project01_student.py
 evaluation: evaluate_project01_student.py
-CUDA gate: .venv/bin/python train_project01_student.py --profile <config> --gate-only
-formal training: .venv/bin/python train_project01_student.py --profile <config> --train --gate-report <json> --output-dir <new-dir>
+CUDA gate: .venv/bin/python train_project01_student.py --profile <config> --gate-only --gate-report <json>
+formal controller: .venv/bin/python run_project01_student_100m.py --profile <config> --gate-report <json> --output-dir <new-dir>
 ```
 
-当前 trainer 已实现 chunk-immediate scaled-FP8 in-memory targets，仍是同驻 one-batch
-implementation，不满足上述 two-pass 合约。在 teacher 显存重测、真实 teacher-target FP32
-parity gate、Parquet materialization 和后续 two-pass implementation plan 全部完成前，禁止运行
-formal training。
+当前 runtime 已实现并验证上述 three-process 合约。Passing gate 位于
+`reports/project01_student_three_stage_cuda_gate.json`：8K short child 通过；130,236-token
+teacher-only scaled-FP8 Parquet child 通过；teacher 进程退出并释放 GPU 后，matching
+130,236-token student-only activation-checkpointed backward/AdamW child 通过。Parent controller
+对任何 nonzero child、OOM、artifact mismatch 或 GPU 未释放状态立即终止。
 
 不蒸馏 teacher router 或 expert activation；backbone 只有 `1` 个普通 FFN expert。
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import tempfile
 import unittest
 import hashlib
@@ -13,7 +14,11 @@ import torch
 import numpy as np
 
 from project01_student_config import OptimizerConfig
-from project01_student_data import LogicalSequence
+from project01_student_data import (
+    STATIC_BUCKET_TOKENS,
+    LogicalSequence,
+    pack_static_student_bucket,
+)
 from train_project01_student import (
     _prepare_teacher_cpu_inputs,
     _split_teacher_cpu_sequences,
@@ -21,10 +26,12 @@ from train_project01_student import (
     TokenCosineScheduler,
     _load_passing_gate,
     build_optimizer,
-    compile_student_strict,
+    CompiledStudentBuckets,
+    compile_student_buckets_strict,
     iter_physical_batches,
     load_teacher_pca_bases,
     TeacherTargets,
+    TokenWeightedGradientAccumulator,
 )
 from project01_teacher_target_fp8 import quantize_teacher_target_fp8
 
@@ -85,13 +92,21 @@ class GateBatchTests(unittest.TestCase):
                     {
                         "status": "passed",
                         "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest(),
-                        "full_128k_step": {"physical_tokens": 129_963},
+                        "short_distill": {"status": "passed", "physical_tokens": 8192},
+                        "materialize_long": {
+                            "status": "passed",
+                            "physical_tokens": 129_963,
+                        },
+                        "long_distill": {
+                            "status": "passed",
+                            "physical_tokens": 129_963,
+                        },
                     }
                 ),
                 encoding="utf-8",
             )
             loaded = _load_passing_gate(report, config)
-            self.assertEqual(loaded["full_128k_step"]["physical_tokens"], 129_963)
+            self.assertEqual(loaded["long_distill"]["physical_tokens"], 129_963)
 
 
 class CompileMetricTests(unittest.TestCase):
@@ -156,8 +171,80 @@ class TeacherBoundaryTests(unittest.TestCase):
         self.assertEqual(sequences[0][2].tolist(), [0, 0, 0])
         self.assertEqual(sequences[1][2].tolist(), [0, 0])
 
+    def test_teacher_serialization_skips_static_trailing_zero_length_slots(self) -> None:
+        sequences = _split_teacher_cpu_sequences(
+            torch.tensor([10, 11, 12, 13, 14], dtype=torch.int32),
+            torch.tensor([0, 1, 2, 0, 1], dtype=torch.int32),
+            torch.tensor([0, 0, 0, 1, 1], dtype=torch.int32),
+            torch.tensor([0, 3, 5, 5, 5], dtype=torch.int32),
+        )
+        self.assertEqual(len(sequences), 2)
+        self.assertEqual(sequences[0][0].tolist(), [10, 11, 12])
+        self.assertEqual(sequences[1][0].tolist(), [13, 14])
+
 
 class OptimizerTests(unittest.TestCase):
+    def test_token_weighted_accumulation_normalizes_once_and_keeps_scheduler_progress(self) -> None:
+        parameter = torch.nn.Parameter(torch.tensor(1.0, dtype=torch.bfloat16))
+
+        class RecordingOptimizer:
+            def __init__(self) -> None:
+                self.param_groups = [{"params": [parameter], "lr": 0.0}]
+                self.observed_gradients: list[float] = []
+
+            def zero_grad(self, *, set_to_none: bool) -> None:
+                parameter.grad = None if set_to_none else torch.zeros_like(parameter)
+
+            def step(self) -> None:
+                self.observed_gradients.append(float(parameter.grad.float().item()))
+
+        class RecordingScheduler:
+            def __init__(self) -> None:
+                self.progress: list[int] = []
+
+            def apply(self, optimizer, global_eligible_tokens: int) -> float:
+                self.progress.append(global_eligible_tokens)
+                optimizer.param_groups[0]["lr"] = 0.25
+                return 0.25
+
+        optimizer = RecordingOptimizer()
+        scheduler = RecordingScheduler()
+        accumulator = TokenWeightedGradientAccumulator(
+            parameters=(parameter,),
+            optimizer=optimizer,
+            scheduler=scheduler,
+            target_valid_positions=4,
+            grad_clip_norm=100.0,
+        )
+        self.assertIsNone(
+            accumulator.backward(
+                parameter.float() * 2.0,
+                valid_positions=3,
+                eligible_positions=2,
+            )
+        )
+        step = accumulator.backward(
+            parameter.float() * 4.0,
+            valid_positions=1,
+            eligible_positions=1,
+        )
+        self.assertIsNotNone(step)
+        self.assertEqual(optimizer.observed_gradients, [2.5])
+        self.assertEqual(scheduler.progress, [0])
+        self.assertEqual(accumulator.global_eligible_tokens, 3)
+        self.assertEqual(accumulator.pending_valid_positions, 0)
+
+        accumulator.backward(
+            parameter.float() * 6.0,
+            valid_positions=2,
+            eligible_positions=2,
+        )
+        partial = accumulator.force_partial_step()
+        self.assertIsNotNone(partial)
+        self.assertEqual(optimizer.observed_gradients, [2.5, 6.0])
+        self.assertEqual(scheduler.progress, [0, 3])
+        self.assertEqual(accumulator.global_eligible_tokens, 5)
+
     def test_adam_moments_are_bf16_after_first_step(self) -> None:
         model = torch.nn.Linear(4, 3, bias=False, dtype=torch.bfloat16)
         config = OptimizerConfig("AdamW", 3e-4, (0.9, 0.95), 1e-8, 0.01, 1.0)
@@ -170,15 +257,61 @@ class OptimizerTests(unittest.TestCase):
 
     def test_compile_contract_has_no_eager_fallback(self) -> None:
         model = torch.nn.Linear(2, 2)
-        with mock.patch("torch.compile", return_value="compiled") as compile_mock:
-            self.assertEqual(compile_student_strict(model), "compiled")
-        compile_mock.assert_called_once_with(
-            model,
-            backend="inductor",
-            mode="default",
-            fullgraph=True,
-            dynamic=True,
+        compiled_values = [f"compiled-{bucket}" for bucket in STATIC_BUCKET_TOKENS]
+        with mock.patch("torch.compile", side_effect=compiled_values) as compile_mock:
+            compiled = compile_student_buckets_strict(model)
+        self.assertEqual(tuple(compiled.runners), STATIC_BUCKET_TOKENS)
+        self.assertEqual(tuple(compiled.runners.values()), tuple(compiled_values))
+        self.assertEqual(compile_mock.call_count, 5)
+        runner_ids = set()
+        for call, bucket in zip(compile_mock.call_args_list, STATIC_BUCKET_TOKENS):
+            runner = call.args[0]
+            runner_ids.add(id(runner))
+            self.assertEqual(runner.bucket_tokens, bucket)
+            self.assertEqual(
+                call.kwargs,
+                {
+                    "backend": "inductor",
+                    "mode": "default",
+                    "fullgraph": True,
+                    "dynamic": False,
+                },
+            )
+        self.assertEqual(len(runner_ids), 5)
+        self.assertTrue(torch._dynamo.config.error_on_recompile)
+        self.assertFalse(torch._dynamo.config.suppress_errors)
+
+    def test_compiled_bucket_dispatch_requires_exact_static_shapes(self) -> None:
+        mapping = np.arange(32, dtype=np.int64) + 100
+        sequence = LogicalSequence.from_student_ids(
+            [2, 4, 5],
+            mapping,
+            special_student_ids=frozenset({2}),
         )
+        batch = pack_static_student_bucket(
+            [sequence],
+            phase="reasoning",
+            remaining_eligible_budget=2,
+            dummy_student_id=2,
+            dummy_teacher_id=102,
+        )
+        calls: list[tuple[int, int, int]] = []
+        runners = {
+            bucket: (
+                lambda input_ids, cu_seqlens, positions, bucket=bucket: calls.append(
+                    (input_ids.numel(), cu_seqlens.numel(), positions.numel())
+                )
+                or bucket
+            )
+            for bucket in STATIC_BUCKET_TOKENS
+        }
+        compiled = CompiledStudentBuckets(runners)
+        self.assertEqual(compiled(batch), 8192)
+        self.assertEqual(calls, [(8192, 65, 8192)])
+
+        malformed = dataclasses.replace(batch, cu_seqlens=batch.cu_seqlens[:-1])
+        with self.assertRaisesRegex(ValueError, "65"):
+            compiled(malformed)
 
 
 class PCALoaderTests(unittest.TestCase):

@@ -1,7 +1,7 @@
 # Project01 Student Distillation Design
 
 Date: 2026-08-06; two-pass revision approved 2026-08-07
-Status: approved design; in-memory FP8 targets implemented; two-pass implementation paused
+Status: approved three-process design; implementation in progress
 
 ## Goal
 
@@ -238,7 +238,7 @@ weight decay:        0.01
 global grad clip:    1.0
 first-pass student microbatch: <= 8192 aligned positions
 second-pass trajectory:       >8192 and <=131072 aligned positions
-gradient accumulation:        deferred until the teacher optimization measurement is available
+optimizer target:             131072 real loss positions per step
 ```
 
 The LR schedule uses global eligible-token progress: linear warmup for the first 2%, then cosine
@@ -251,85 +251,90 @@ Parquet storage; scales use BF16. Only the active loss chunk is decoded to FP32.
 softmax/log-softmax, loss reduction, gradient-norm scalars, and diagnostics use FP32. No dtype
 fallback is allowed.
 
-The student is compiled from the first formal step:
+The student owns one separately compiled callable for each fixed physical token bucket
+`8192,16384,32768,65536,131072`:
 
 ```python
 torch.compile(
-    student,
+    bucket_runner,
     backend="inductor",
     mode="default",
     fullgraph=True,
-    dynamic=True,
+    dynamic=False,
 )
 ```
 
-Attention uses FA2 `flash_attn_varlen_func`. Missing FA2, graph breaks, recompile storms, and eager
-fallback are fatal.
+Every callable fixes its token shape, 65-entry `cu_seqlens` shape, and FA2 `max_seqlen` upper
+bound. `torch._dynamo.config.error_on_recompile=True` is mandatory. Attention uses FA2
+`flash_attn_varlen_func`. Missing FA2, graph breaks, recompiles, and eager fallback are fatal.
 
-## Approved two-pass runtime flow
+## Approved two-pass training / three-process runtime
 
-### Pass 1: 8K distillation and long-target materialization
+### Process 1: 8K short distillation
 
 Traverse the fixed raw-then-reasoning stream deterministically while the frozen teacher remains
-resident.
+resident with `n_ctx=8192`, `n_batch=4096`, `n_ubatch=512`, and `n_seq_max=1`.
 
 1. For a sample with at most 8,192 aligned positions, produce scaled-FP8 projected hidden targets
-   and 8K logits, run the BF16 student in an at-most-8K FA2 varlen microbatch, decode only active
+   and 8K logits, run the BF16 student in a fixed-8K, 64-slot FA2 varlen microbatch, decode only active
    loss chunks to FP32, and train immediately.
-2. For a trajectory with more than 8,192 aligned positions, run the teacher over the complete
-   trajectory and atomically write all 15 projected hidden targets, direct 8K logits, scales,
-   token IDs, positions, masks, row index, and provenance to resumable Parquet shards.
-3. Do not run the student for that long trajectory during pass 1. Do not advance trained-token LR
-   progress for a target that has only been materialized.
-4. At pass-1 completion, save the complete student, BF16 AdamW, scheduler, counters, source cursor,
+2. For a trajectory with more than 8,192 aligned positions, write its row/hash contract to the
+   deferred manifest. Do not run either model and do not advance trained-token LR progress.
+3. At pass-1 completion, save the complete student, BF16 AdamW, scheduler, counters, source cursor,
    and long-target manifest state.
 
-### Pass 2: teacher-free long-context distillation
+### Process 2: 128K teacher-only materialization
+
+1. Process 1 exits completely.
+2. Load only the 128K teacher, PCA bases, selected embedding, mapping, and deferred manifest.
+3. Replay deferred trajectories in original row-index order and atomically write all 15 projected
+   hidden targets, direct 8K logits, BF16 scales, token/mask data, and provenance to resumable
+   Parquet shards.
+4. Student parameters and optimizer never enter CUDA; trained-token progress remains unchanged.
+
+### Process 3: teacher-free long-context distillation
 
 1. Fully unload the teacher and verify that its CUDA allocations have been released.
 2. Read the materialized trajectories in original row-index order.
 3. Train the student on each complete context, above 8K and up to 128K, using per-block activation
-   checkpointing and chunked hidden/output losses. Trajectories are never cut, and detached KV is
-   forbidden.
+   checkpointing and 2,048-position chunked hidden/output losses. Trajectories are never cut, and
+   detached KV is forbidden.
 4. Continue the same AdamW and scheduler state. Do not restart warmup or reset counters.
 
 The long trajectories therefore train after all pass-1 short samples. This ordering is deliberate.
-The exact gradient-accumulation and optimizer-step token grouping for both passes remains frozen
-until the separate teacher optimization and FP8 target producer report measured memory. No code
-may infer a value, silently reduce context, or begin formal training before that decision.
-
-The FP8 target codec requires a held-out FP32 parity gate covering hidden/output loss error,
-teacher-distribution KL, retained-vocabulary top-1 agreement, and student-gradient agreement.
-Missing scales, non-finite data, schema drift, checksum mismatch, incomplete shards, or a parity
-failure terminates immediately.
+Both student stages accumulate 131,072 real loss positions per optimizer step; a complete long
+trajectory may overshoot. Missing scales, non-finite data, schema drift, checksum mismatch, or
+incomplete shards terminate immediately. The project explicitly accepts FP8 target quantization
+without a real-teacher FP32 numerical parity experiment.
 
 ## Checkpoints, observability, and acceptance
 
-Every optimizer step emits JSONL containing profile, phase, cumulative eligible tokens, total
-loss, hidden CE, all 15 layer losses, output KD, teacher/student output entropy, 8K top-1
-agreement, LR, gradient norm, representative BF16 parameter changed fractions, teacher/student/end
-to-end throughput, and allocated/peak VRAM.
+Every optimizer step emits JSONL containing phase, cumulative eligible tokens, total loss, hidden
+CE, output KD, teacher/student output entropy, 8K top-1 agreement, LR, gradient norm, throughput,
+and allocated/reserved VRAM.
 
-Atomic rolling checkpoints contain the model, BF16 Adam moments, scheduler, global counters,
-phase, exact data cursor, and provenance hashes. Raw-end and reasoning-end checkpoints are
-immutable. Resume validates every field before allocating the training runtime.
+Atomic stage checkpoints contain the model, BF16 Adam moments, scheduler, global counters, phase,
+exact data cursor, and provenance hashes. `short-raw`, `short-complete`, and `long-complete`
+checkpoints are immutable and contain no pending gradients. Resume validates every field before
+allocating the training runtime. Non-finite targets, logits, loss, gradients, or parameters
+terminate immediately.
 
-Representative slices from attention, FFN, embedding, and RMSNorm report BF16 update fractions.
-If all representative slices have exactly zero changes for three consecutive optimizer steps,
-training terminates. Non-finite targets, logits, loss, gradients, or parameters terminate
-immediately.
-
-Pre-training gates cover:
+Repository validation and the process-isolated pre-training gate cover:
 
 - corpus, trajectory, tokenizer, mapping, GGUF, PCA, and configuration hashes;
 - all 8K mapping round trips;
-- direct 8K teacher logits versus llama.cpp full-logit gather;
-- short eager versus compiled outputs, both losses, and gradients;
-- FA2 logical-sequence isolation;
-- one complete 8K teacher/student/backward path with the measured optimized teacher residency;
-- one complete 128K teacher-only FP8 Parquet materialization;
-- complete teacher unload followed by one 128K student-only checkpointed backward path;
+- direct 8K retained-logit mapping tests;
+- FA2 logical-sequence isolation and zero-length static slots;
+- one complete 8K teacher/student/chunked-loss/backward/AdamW child process;
+- one complete near-128K teacher-only FP8 Parquet child process;
+- child exit and GPU release followed by the matching near-128K student-only checkpointed
+  backward/AdamW child process;
 - BF16 parameter updates.
+
+Latest passing gate: `reports/project01_student_three_stage_cuda_gate.json`, config SHA-256
+`c0669e2cd51768e7a449ccb9cba5c225f9477feb88b5f5e5b62a0d192e66d5de`. It verified 8,192-token
+short distillation and a 130,236-token complete long trajectory in both teacher-only and
+teacher-free processes.
 
 After the local 100M run, the fixed 100 prompts measure layerwise hidden CE, output KD, entropy,
 top-k overlap, and termination. The student also performs autoregressive generation with its 8K

@@ -13,8 +13,12 @@ import numpy as np
 from project01_student_data import (
     LogicalSequence,
     ReasoningTrainingStream,
+    STATIC_BUCKET_TOKENS,
     build_raw_training_sequence,
     pack_student_batch,
+    pack_static_student_bucket,
+    route_reasoning_sequences,
+    select_static_bucket,
 )
 
 
@@ -88,6 +92,103 @@ class PackingTests(unittest.TestCase):
                 phase="mixed",
                 max_tokens=8,
                 remaining_eligible_budget=1,
+            )
+
+
+class ReasoningRoutingTests(unittest.TestCase):
+    def test_short_boundary_and_long_deferral_are_literal(self) -> None:
+        short = sequence([4] * 8192)
+        long = sequence([5] * 8193)
+        short = LogicalSequence(**{**short.__dict__, "physical_row": 3})
+        long = LogicalSequence(**{**long.__dict__, "physical_row": 9})
+
+        routed = route_reasoning_sequences(
+            [short, long],
+            remaining_eligible_budget=20_000,
+        )
+
+        self.assertEqual([item.physical_row for item in routed.short], [3])
+        self.assertEqual([item.physical_row for item in routed.deferred], [9])
+        self.assertEqual(routed.accepted_eligible_positions, 16_385)
+
+    def test_exact_budget_masks_complete_long_context_before_classification(self) -> None:
+        long = sequence([2, 4, 5, 6] + [2] * 8189)
+        long = LogicalSequence(**{**long.__dict__, "physical_row": 11})
+
+        routed = route_reasoning_sequences([long], remaining_eligible_budget=2)
+
+        self.assertEqual(routed.short, ())
+        self.assertEqual(len(routed.deferred), 1)
+        self.assertEqual(len(routed.deferred[0].student_ids), 8193)
+        self.assertEqual(routed.deferred[0].valid_loss_mask[:4], (True, True, True, False))
+        self.assertFalse(any(routed.deferred[0].valid_loss_mask[4:]))
+        self.assertEqual(routed.accepted_eligible_positions, 2)
+
+    def test_deferred_rows_must_remain_strictly_ordered(self) -> None:
+        first = sequence([4] * 8193)
+        second = sequence([5] * 8193)
+        first = LogicalSequence(**{**first.__dict__, "physical_row": 9})
+        second = LogicalSequence(**{**second.__dict__, "physical_row": 7})
+
+        with self.assertRaisesRegex(ValueError, "physical rows"):
+            route_reasoning_sequences(
+                [first, second],
+                remaining_eligible_budget=20_000,
+            )
+
+
+class StaticBucketPackingTests(unittest.TestCase):
+    def test_smallest_fitting_bucket_is_mandatory(self) -> None:
+        self.assertEqual(STATIC_BUCKET_TOKENS, (8192, 16384, 32768, 65536, 131072))
+        self.assertEqual(select_static_bucket(1), 8192)
+        self.assertEqual(select_static_bucket(8192), 8192)
+        self.assertEqual(select_static_bucket(8193), 16384)
+        self.assertEqual(select_static_bucket(131072), 131072)
+        with self.assertRaisesRegex(ValueError, "bucket"):
+            select_static_bucket(131073)
+
+    def test_static_pack_has_64_slots_restarted_positions_and_false_dummy_masks(self) -> None:
+        batch = pack_static_student_bucket(
+            [sequence([2, 4, 5]), sequence([2, 7])],
+            phase="reasoning",
+            remaining_eligible_budget=10,
+            dummy_student_id=2,
+            dummy_teacher_id=102,
+        )
+
+        self.assertEqual(batch.student_ids.numel(), 8192)
+        self.assertEqual(batch.cu_seqlens.numel(), 65)
+        self.assertEqual(batch.cu_seqlens[0].item(), 0)
+        self.assertEqual(batch.cu_seqlens[-1].item(), 8192)
+        self.assertEqual(batch.positions[:5].tolist(), [0, 1, 2, 0, 1])
+        self.assertEqual(batch.positions[5].item(), 0)
+        self.assertEqual(batch.valid_loss_mask[:5].tolist(), [True] * 5)
+        self.assertFalse(batch.valid_loss_mask[5:].any().item())
+        self.assertFalse(batch.eligible_mask[5:].any().item())
+        self.assertEqual(batch.eligible_positions, 3)
+        batch.attention_metadata.validate(8192)
+
+    def test_exactly_full_bucket_uses_zero_length_trailing_slots(self) -> None:
+        full = sequence([4] * 8192)
+        batch = pack_static_student_bucket(
+            [full],
+            phase="reasoning",
+            remaining_eligible_budget=8192,
+            dummy_student_id=2,
+            dummy_teacher_id=102,
+        )
+        self.assertEqual(batch.cu_seqlens.tolist()[:2], [0, 8192])
+        self.assertEqual(batch.cu_seqlens.tolist()[2:], [8192] * 63)
+        batch.attention_metadata.validate(8192)
+
+    def test_underfilled_64_real_sequences_fail_loudly(self) -> None:
+        with self.assertRaisesRegex(ValueError, "padding slot"):
+            pack_static_student_bucket(
+                [sequence([4]) for _ in range(64)],
+                phase="raw",
+                remaining_eligible_budget=64,
+                dummy_student_id=2,
+                dummy_teacher_id=102,
             )
 
 

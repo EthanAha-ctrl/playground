@@ -34,7 +34,7 @@ def fixture_state() -> CheckpointState:
         },
         scheduler_state={"global_eligible_tokens": 12},
         cursor=TrainingCursor(
-            phase="raw",
+            phase="short_raw",
             global_eligible_tokens=12,
             phase_eligible_tokens=12,
             raw_physical_row=7,
@@ -71,6 +71,76 @@ class CheckpointTests(unittest.TestCase):
             save_checkpoint_atomic(path, fixture_state())
             with self.assertRaisesRegex(RuntimeError, "provenance"):
                 load_checkpoint_strict(path, {"config_sha256": "c" * 64})
+
+    def test_checkpoint_phases_are_explicit_and_pending_gradients_are_fatal(self) -> None:
+        for phase in (
+            "short_raw",
+            "short_reasoning",
+            "short_complete",
+            "long_reasoning",
+            "long_complete",
+        ):
+            cursor = TrainingCursor(
+                phase=phase,
+                global_eligible_tokens=12,
+                phase_eligible_tokens=12,
+                raw_physical_row=7,
+                reasoning_physical_row=9,
+            )
+            cursor.validate()
+        with self.assertRaisesRegex(ValueError, "phase"):
+            TrainingCursor(
+                phase="reasoning",
+                global_eligible_tokens=12,
+                phase_eligible_tokens=12,
+                raw_physical_row=7,
+                reasoning_physical_row=9,
+            ).validate()
+
+        state = fixture_state()
+        state = CheckpointState(
+            **{**state.__dict__, "pending_gradient_positions": 1}
+        )
+        with self.assertRaisesRegex(ValueError, "pending gradient"):
+            state.validate()
+
+    def test_short_and_long_boundaries_require_manifest_hashes(self) -> None:
+        state = fixture_state()
+        short = CheckpointState(
+            **{
+                **state.__dict__,
+                "cursor": TrainingCursor(
+                    phase="short_complete",
+                    global_eligible_tokens=12,
+                    phase_eligible_tokens=12,
+                    raw_physical_row=7,
+                    reasoning_physical_row=9,
+                ),
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "deferred manifest"):
+            short.validate()
+
+        long = CheckpointState(
+            **{
+                **short.__dict__,
+                "deferred_manifest_sha256": "c" * 64,
+                "cursor": TrainingCursor(
+                    phase="long_complete",
+                    global_eligible_tokens=20,
+                    phase_eligible_tokens=8,
+                    raw_physical_row=7,
+                    reasoning_physical_row=9,
+                ),
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "target manifest"):
+            long.validate()
+
+        complete = CheckpointState(
+            **{**long.__dict__, "target_manifest_sha256": "d" * 64}
+        )
+        complete.validate()
 
 
 class UpdateAndMetricsTests(unittest.TestCase):

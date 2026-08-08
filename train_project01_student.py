@@ -9,7 +9,9 @@ import hashlib
 import json
 import math
 import os
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
@@ -28,18 +30,29 @@ from project01_student_config import (
 from project01_student_data import (
     PHYSICAL_BATCH_TOKENS,
     RAW_MAX_SEQUENCES,
+    STATIC_BUCKET_TOKENS,
+    STATIC_SEQUENCE_SLOTS,
     LogicalSequence,
     RawTrainingStream,
     ReasoningTrainingStream,
     StudentPhysicalBatch,
+    apply_sequence_budget,
+    pack_static_student_bucket,
     pack_student_batch,
 )
-from project01_student_loss import DistillationLossOutput, project01_distillation_loss
-from project01_student_model import Project01Student, assert_bf16_training_state, build_student
+from project01_student_loss import (
+    DistillationLossOutput,
+    chunked_project01_distillation_loss,
+)
+from project01_student_model import (
+    Project01Student,
+    VarlenAttentionMetadata,
+    assert_bf16_training_state,
+    build_student,
+)
 from project01_teacher_logits import (
     load_selected_teacher_embedding,
     load_tokenizer_mappings,
-    teacher_logit_parity,
     teacher_logits_8k,
 )
 from project01_teacher_target_fp8 import (
@@ -47,13 +60,26 @@ from project01_teacher_target_fp8 import (
     ScaledFP8Tensor,
     quantize_teacher_target_fp8,
 )
+from project01_deferred_long import (
+    DeferredLongManifest,
+    deferred_long_row_from_sequence,
+    load_deferred_manifest_strict,
+    write_deferred_manifest_atomic,
+)
+from project01_teacher_target_parquet import (
+    LongTeacherTargetRecord,
+    TeacherTargetManifest,
+    load_teacher_target_manifest_strict,
+    read_teacher_target_shard_strict,
+    write_teacher_target_manifest_atomic,
+    write_teacher_target_shard_atomic,
+)
 from preflight_project01_teacher_reasoning_prompts import load_special_student_ids
 from project01_student_checkpoint import (
     CheckpointState,
     JsonlMetricWriter,
     TrainingCursor,
-    UpdateStallGuard,
-    changed_fraction,
+    load_checkpoint_strict,
     save_checkpoint_atomic,
 )
 
@@ -107,6 +133,105 @@ class TokenCosineScheduler:
         return learning_rate
 
 
+@dataclasses.dataclass(frozen=True)
+class GradientStepResult:
+    valid_positions: int
+    eligible_positions: int
+    learning_rate: float
+    gradient_norm: float
+
+
+class TokenWeightedGradientAccumulator:
+    def __init__(
+        self,
+        *,
+        parameters: Sequence[torch.nn.Parameter],
+        optimizer: Any,
+        scheduler: Any,
+        target_valid_positions: int = 131_072,
+        grad_clip_norm: float = 1.0,
+        global_eligible_tokens: int = 0,
+    ) -> None:
+        self.parameters = tuple(parameters)
+        if not self.parameters:
+            raise ValueError("gradient accumulator requires trainable parameters")
+        if target_valid_positions <= 0:
+            raise ValueError("gradient accumulation target must be positive")
+        if grad_clip_norm <= 0:
+            raise ValueError("gradient clip norm must be positive")
+        if global_eligible_tokens < 0:
+            raise ValueError("global eligible-token progress must be nonnegative")
+        self.optimizer = optimizer
+        self.scheduler = scheduler
+        self.target_valid_positions = int(target_valid_positions)
+        self.grad_clip_norm = float(grad_clip_norm)
+        self.global_eligible_tokens = int(global_eligible_tokens)
+        self.pending_valid_positions = 0
+        self.pending_eligible_positions = 0
+        self.pending_learning_rate: float | None = None
+        self.optimizer.zero_grad(set_to_none=True)
+
+    def backward(
+        self,
+        mean_loss: torch.Tensor,
+        *,
+        valid_positions: int,
+        eligible_positions: int,
+    ) -> GradientStepResult | None:
+        if mean_loss.ndim != 0 or not mean_loss.is_floating_point():
+            raise TypeError("accumulated mean loss must be a floating scalar tensor")
+        if valid_positions <= 0:
+            raise ValueError("accumulated valid positions must be positive")
+        if eligible_positions < 0 or eligible_positions > valid_positions:
+            raise ValueError("eligible positions must be within [0, valid_positions]")
+        if self.pending_valid_positions == 0:
+            self.pending_learning_rate = float(
+                self.scheduler.apply(self.optimizer, self.global_eligible_tokens)
+            )
+        mean_loss.mul(valid_positions).backward()
+        self.pending_valid_positions += int(valid_positions)
+        self.pending_eligible_positions += int(eligible_positions)
+        if self.pending_valid_positions >= self.target_valid_positions:
+            return self._step()
+        return None
+
+    def force_partial_step(self) -> GradientStepResult | None:
+        if self.pending_valid_positions == 0:
+            return None
+        return self._step()
+
+    def _step(self) -> GradientStepResult:
+        valid_positions = self.pending_valid_positions
+        eligible_positions = self.pending_eligible_positions
+        if self.pending_learning_rate is None:
+            raise RuntimeError("gradient accumulator has no learning rate for pending gradients")
+        for parameter in self.parameters:
+            if parameter.grad is None:
+                raise RuntimeError("student parameter has no accumulated gradient")
+            parameter.grad.div_(float(valid_positions))
+            if not torch.isfinite(parameter.grad).all():
+                raise FloatingPointError("student accumulated gradient contains NaN or Inf")
+        norm = torch.nn.utils.clip_grad_norm_(
+            self.parameters,
+            self.grad_clip_norm,
+            error_if_nonfinite=True,
+        )
+        gradient_norm = float(norm.float().item())
+        learning_rate = self.pending_learning_rate
+        self.optimizer.step()
+        self.optimizer.zero_grad(set_to_none=True)
+        self.global_eligible_tokens += eligible_positions
+        self.pending_valid_positions = 0
+        self.pending_eligible_positions = 0
+        self.pending_learning_rate = None
+        return GradientStepResult(
+            valid_positions=valid_positions,
+            eligible_positions=eligible_positions,
+            learning_rate=learning_rate,
+            gradient_norm=gradient_norm,
+        )
+
+
 def build_optimizer(
     model: torch.nn.Module,
     config: OptimizerConfig,
@@ -137,15 +262,89 @@ def assert_bf16_optimizer_moments(optimizer: torch.optim.Optimizer) -> None:
                 raise TypeError(f"AdamW {name} must be BF16, got {tensor.dtype}")
 
 
-def compile_student_strict(model: torch.nn.Module) -> Any:
+class StaticStudentBucketRunner(torch.nn.Module):
+    def __init__(self, model: torch.nn.Module, bucket_tokens: int) -> None:
+        super().__init__()
+        if bucket_tokens not in STATIC_BUCKET_TOKENS:
+            raise ValueError(f"unknown static student bucket: {bucket_tokens}")
+        self.model = model
+        self.bucket_tokens = int(bucket_tokens)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> Any:
+        if input_ids.shape != (self.bucket_tokens,):
+            raise ValueError("compiled student input_ids have the wrong static shape")
+        if cu_seqlens.shape != (STATIC_SEQUENCE_SLOTS + 1,):
+            raise ValueError("compiled student cu_seqlens must contain 65 entries")
+        if positions.shape != (self.bucket_tokens,):
+            raise ValueError("compiled student positions have the wrong static shape")
+        metadata = VarlenAttentionMetadata(
+            cu_seqlens=cu_seqlens,
+            positions=positions,
+            max_seqlen=self.bucket_tokens,
+        )
+        return self.model(
+            input_ids,
+            metadata,
+            return_logits=False,
+            activation_checkpointing=True,
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class CompiledStudentBuckets:
+    runners: Mapping[int, Any]
+
+    def __post_init__(self) -> None:
+        if tuple(self.runners) != STATIC_BUCKET_TOKENS:
+            raise ValueError(f"compiled student buckets must be exactly {STATIC_BUCKET_TOKENS}")
+
+    def __call__(self, batch: StudentPhysicalBatch) -> Any:
+        token_count = batch.student_ids.numel()
+        if token_count not in self.runners:
+            raise ValueError(
+                f"student batch token shape {token_count} is not an exact compiled bucket"
+            )
+        if batch.cu_seqlens.shape != (STATIC_SEQUENCE_SLOTS + 1,):
+            raise ValueError("compiled student batch cu_seqlens must contain exactly 65 entries")
+        if batch.positions.shape != (token_count,):
+            raise ValueError("compiled student batch positions have the wrong shape")
+        batch.attention_metadata.validate(token_count)
+        boundaries = batch.cu_seqlens.detach().cpu().tolist()
+        positions = batch.positions.detach().cpu()
+        for sequence_index, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
+            if end == start:
+                continue
+            expected = torch.arange(end - start, dtype=torch.int64)
+            if not torch.equal(positions[start:end], expected):
+                raise ValueError(
+                    f"compiled student sequence {sequence_index} positions are not local"
+                )
+        return self.runners[token_count](
+            batch.student_ids,
+            batch.cu_seqlens,
+            batch.positions,
+        )
+
+
+def compile_student_buckets_strict(model: torch.nn.Module) -> CompiledStudentBuckets:
     torch._dynamo.config.suppress_errors = False
     torch._dynamo.config.error_on_recompile = True
-    return torch.compile(
-        model,
-        backend="inductor",
-        mode="default",
-        fullgraph=True,
-        dynamic=True,
+    return CompiledStudentBuckets(
+        {
+            bucket_tokens: torch.compile(
+                StaticStudentBucketRunner(model, bucket_tokens),
+                backend="inductor",
+                mode="default",
+                fullgraph=True,
+                dynamic=False,
+            )
+            for bucket_tokens in STATIC_BUCKET_TOKENS
+        }
     )
 
 
@@ -266,8 +465,10 @@ def _split_teacher_cpu_sequences(
         raise ValueError("cu_seqlens must cover the complete teacher input")
     result: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
     for sequence_index, (start, end) in enumerate(zip(boundaries, boundaries[1:])):
-        if end <= start:
-            raise ValueError("cu_seqlens must be strictly increasing")
+        if end < start:
+            raise ValueError("cu_seqlens must be nondecreasing")
+        if end == start:
+            continue
         sequence_positions = positions[start:end]
         expected_positions = torch.arange(end - start, dtype=torch.int32)
         if not torch.equal(sequence_positions, expected_positions):
@@ -284,7 +485,7 @@ def _split_teacher_cpu_sequences(
     return tuple(result)
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def collect_teacher_targets(
     teacher: Any,
     batch: StudentPhysicalBatch,
@@ -316,7 +517,7 @@ def collect_teacher_targets(
 
     token_count = batch.teacher_ids.numel()
     projected_values = {
-        layer: torch.empty(
+        layer: torch.zeros(
             (token_count, pca_bases[layer].shape[1]),
             dtype=FP8_DTYPE,
             device=device,
@@ -324,20 +525,23 @@ def collect_teacher_targets(
         for layer in TEACHER_LAYERS
     }
     projected_scales = {
-        layer: torch.empty((token_count, 1), dtype=torch.bfloat16, device=device)
+        layer: torch.ones((token_count, 1), dtype=torch.bfloat16, device=device)
         for layer in TEACHER_LAYERS
     }
-    logit_values = torch.empty(
+    logit_values = torch.zeros(
         (token_count, selected_embedding.shape[0]),
         dtype=FP8_DTYPE,
         device=device,
     )
-    logit_scales = torch.empty((token_count, 1), dtype=torch.bfloat16, device=device)
+    logit_scales = torch.ones((token_count, 1), dtype=torch.bfloat16, device=device)
     expected_start = 0
     for physical_sequence, (sequence_tokens, sequence_positions, local_sequence_ids) in enumerate(
         teacher_sequences
     ):
         sequence_global_start = expected_start
+        if batch.physical_rows[physical_sequence] == -1:
+            expected_start += sequence_tokens.numel()
+            continue
         for start, end, buffers in teacher.distillation_chunks_for_packed_batch(
             sequence_tokens,
             sequence_positions,
@@ -393,69 +597,6 @@ def collect_teacher_targets(
     }
     logits = ScaledFP8Tensor(values=logit_values, scales=logit_scales)
     return TeacherTargets(projected_hidden=projected_hidden, logits_8k=logits)
-
-
-@dataclasses.dataclass
-class TrainingRuntime:
-    student: Project01Student
-    compiled_student: Any
-    optimizer: torch.optim.AdamW
-    scheduler: TokenCosineScheduler
-    teacher: Any
-    pca_bases: dict[int, torch.Tensor]
-    selected_teacher_embedding: torch.Tensor
-    grad_clip_norm: float = 1.0
-
-
-def train_one_batch(
-    runtime: TrainingRuntime,
-    batch: StudentPhysicalBatch,
-    *,
-    global_eligible_tokens: int,
-) -> tuple[DistillationLossOutput, float, float]:
-    if batch.eligible_positions <= 0:
-        raise ValueError("training batch has no eligible progress positions")
-    batch.attention_metadata.validate(batch.student_ids.numel())
-    learning_rate = runtime.scheduler.apply(runtime.optimizer, global_eligible_tokens)
-    runtime.optimizer.zero_grad(set_to_none=True)
-    teacher_targets = collect_teacher_targets(
-        runtime.teacher,
-        batch,
-        runtime.pca_bases,
-        runtime.selected_teacher_embedding,
-    )
-    student_output = runtime.compiled_student(
-        batch.student_ids,
-        batch.attention_metadata,
-        return_logits=True,
-    )
-    if student_output.logits is None:
-        raise RuntimeError("student logits are required for output KD")
-    losses = project01_distillation_loss(
-        teacher_targets.projected_hidden,
-        student_output.layer_hidden,
-        teacher_targets.logits_8k,
-        student_output.logits,
-        batch.valid_loss_mask,
-    )
-    losses.total.backward()
-    for name, parameter in runtime.student.named_parameters():
-        if parameter.grad is None:
-            raise RuntimeError(f"student parameter has no gradient: {name}")
-        if parameter.grad.dtype != torch.bfloat16:
-            raise TypeError(f"student gradient {name} must be BF16, got {parameter.grad.dtype}")
-        if not torch.isfinite(parameter.grad).all():
-            raise FloatingPointError(f"student gradient {name} contains NaN or Inf")
-    grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
-        runtime.student.parameters(),
-        runtime.grad_clip_norm,
-        error_if_nonfinite=True,
-    )
-    grad_norm = float(grad_norm_tensor.float().item())
-    runtime.optimizer.step()
-    assert_bf16_optimizer_moments(runtime.optimizer)
-    runtime.optimizer.zero_grad(set_to_none=True)
-    return losses, grad_norm, learning_rate
 
 
 def iter_physical_batches(
@@ -591,6 +732,777 @@ def _load_training_data_contracts(
     return tokenizer, new_to_gemma, special_ids
 
 
+def iter_static_short_batches(
+    sequences: Iterable[LogicalSequence],
+    *,
+    phase: str,
+    dummy_student_id: int,
+    dummy_teacher_id: int,
+) -> Iterator[StudentPhysicalBatch]:
+    pending: list[LogicalSequence] = []
+    pending_tokens = 0
+    for sequence in sequences:
+        length = len(sequence.student_ids)
+        if length > 8_192:
+            raise ValueError("short-distill received a trajectory longer than 8,192 tokens")
+        if pending and (pending_tokens + length > 8_192 or len(pending) == 63):
+            yield pack_static_student_bucket(
+                pending,
+                phase=phase,
+                remaining_eligible_budget=sum(item.eligible_count for item in pending),
+                dummy_student_id=dummy_student_id,
+                dummy_teacher_id=dummy_teacher_id,
+            )
+            pending = []
+            pending_tokens = 0
+        pending.append(sequence)
+        pending_tokens += length
+    if pending:
+        yield pack_static_student_bucket(
+            pending,
+            phase=phase,
+            remaining_eligible_budget=sum(item.eligible_count for item in pending),
+            dummy_student_id=dummy_student_id,
+            dummy_teacher_id=dummy_teacher_id,
+        )
+
+
+def _formal_provenance(
+    config_path: Path,
+    gate_report_path: Path,
+    config: Project01StudentConfig,
+) -> dict[str, str]:
+    return {
+        "config_sha256": _sha256_file(config_path),
+        "cuda_gate_sha256": _sha256_file(gate_report_path),
+        "pca_sha256": _sha256_file(config.paths.teacher_pca),
+        "mapping_sha256": _sha256_file(config.paths.tokenizer_dir / "new_to_gemma.npy"),
+        "reasoning_manifest_sha256": _sha256_file(config.paths.reasoning_corpus),
+    }
+
+
+def _save_stage_checkpoint(
+    path: Path,
+    *,
+    student: Project01Student,
+    optimizer: torch.optim.AdamW,
+    config: Project01StudentConfig,
+    provenance: dict[str, str],
+    cursor: TrainingCursor,
+    optimizer_steps: int,
+    deferred_manifest_sha256: str | None = None,
+    target_manifest_sha256: str | None = None,
+) -> None:
+    if path.exists():
+        raise FileExistsError(f"refusing to overwrite immutable stage checkpoint: {path}")
+    state = CheckpointState(
+        model_state=dict(student.state_dict()),
+        optimizer_state=optimizer.state_dict(),
+        scheduler_state={
+            "global_eligible_tokens": cursor.global_eligible_tokens,
+            "optimizer_steps": optimizer_steps,
+        },
+        cursor=cursor,
+        profile_name=config.profile.name,
+        provenance=provenance,
+        software_versions={
+            "python": sys.version.split()[0],
+            "torch": torch.__version__,
+            "cuda": str(torch.version.cuda),
+        },
+        deferred_manifest_sha256=deferred_manifest_sha256,
+        target_manifest_sha256=target_manifest_sha256,
+        pending_gradient_positions=0,
+    )
+    save_checkpoint_atomic(path, state)
+
+
+def _write_optimizer_metric(
+    writer: JsonlMetricWriter,
+    *,
+    step_number: int,
+    phase: str,
+    step: GradientStepResult,
+    global_eligible_tokens: int,
+    loss: DistillationLossOutput,
+    phase_eligible_tokens: int,
+    started: float,
+) -> None:
+    elapsed = time.monotonic() - started
+    writer.write(
+        {
+            "step": step_number,
+            "phase": phase,
+            "global_eligible_tokens": global_eligible_tokens,
+            "phase_eligible_tokens": phase_eligible_tokens,
+            "physical_tokens": step.valid_positions,
+            "total_loss": float(loss.total.detach().item()),
+            "hidden_ce": float(loss.hidden.mean.detach().item()),
+            "output_kd": float(loss.output.loss.detach().item()),
+            "teacher_entropy": float(loss.output.teacher_entropy.item()),
+            "student_entropy": float(loss.output.student_entropy.item()),
+            "top1_agreement": float(loss.output.top1_agreement.item()),
+            "learning_rate": step.learning_rate,
+            "gradient_norm": step.gradient_norm,
+            "tokens_per_second": global_eligible_tokens / max(elapsed, 1e-9),
+            "elapsed_seconds": elapsed,
+            "gpu_memory_allocated_mib": torch.cuda.memory_allocated() / 2**20,
+            "gpu_memory_reserved_mib": torch.cuda.memory_reserved() / 2**20,
+        }
+    )
+
+
+def _train_short_batch(
+    *,
+    batch: StudentPhysicalBatch,
+    teacher: Any,
+    student: Project01Student,
+    compiled: CompiledStudentBuckets,
+    pca_bases: Mapping[int, torch.Tensor],
+    selected_embedding: torch.Tensor,
+    accumulator: TokenWeightedGradientAccumulator,
+) -> tuple[DistillationLossOutput, GradientStepResult | None]:
+    cuda_batch = batch.to("cuda:0")
+    targets = collect_teacher_targets(
+        teacher,
+        cuda_batch,
+        pca_bases,
+        selected_embedding,
+    )
+    output = compiled(cuda_batch)
+    if output.logits is not None:
+        raise RuntimeError("compiled student unexpectedly materialized full logits")
+    loss = chunked_project01_distillation_loss(
+        targets.projected_hidden,
+        output.layer_hidden,
+        targets.logits_8k,
+        output.final_hidden,
+        student.embedding.weight,
+        cuda_batch.valid_loss_mask,
+        chunk_size=2_048,
+        checkpoint_chunks=True,
+    )
+    step = accumulator.backward(
+        loss.total,
+        valid_positions=batch.valid_positions,
+        eligible_positions=batch.eligible_positions,
+    )
+    return loss, step
+
+
+def run_short_distill_stage(
+    config_path: Path,
+    gate_report_path: Path,
+    output_dir: Path,
+) -> dict[str, Any]:
+    config_path = Path(config_path)
+    gate_report_path = Path(gate_report_path)
+    output_dir = Path(output_dir)
+    config = load_student_config(config_path)
+    _load_passing_gate(gate_report_path, config_path)
+    validate_runtime_inputs(config)
+    tokenizer, new_to_gemma, special_ids = _load_training_data_contracts(config)
+    checkpoints = output_dir / "checkpoints"
+    checkpoints.mkdir(parents=True, exist_ok=True)
+    metrics_path = output_dir / "metrics.jsonl"
+    deferred_path = output_dir / "deferred_long.json"
+    if metrics_path.exists() or deferred_path.exists():
+        raise FileExistsError("short-distill artifacts already exist")
+
+    dummy_student_id = int(tokenizer.bos_id())
+    dummy_teacher_id = int(new_to_gemma[dummy_student_id])
+    provenance = _formal_provenance(config_path, gate_report_path, config)
+    student = build_student(config.architecture, device="cuda:0")
+    compiled = compile_student_buckets_strict(student)
+    optimizer = build_optimizer(student, config.optimizer)
+    scheduler = TokenCosineScheduler(
+        config.profile.total_tokens,
+        config.schedule.warmup_fraction,
+        config.optimizer.peak_lr,
+        config.schedule.final_lr_fraction,
+    )
+    accumulator = TokenWeightedGradientAccumulator(
+        parameters=tuple(student.parameters()),
+        optimizer=optimizer,
+        scheduler=scheduler,
+        grad_clip_norm=config.optimizer.grad_clip_norm,
+    )
+    pca_bases, _ = load_teacher_pca_bases(config.paths.teacher_pca, device="cuda:0")
+    selected_embedding = load_selected_teacher_embedding(
+        config.paths.teacher_gguf,
+        new_to_gemma,
+        device="cuda:0",
+    )
+    raw_stream = RawTrainingStream(
+        tokenizer,
+        new_to_gemma,
+        special_student_ids=special_ids,
+        target_eligible_positions=config.profile.raw_tokens,
+        corpus_root=config.paths.raw_corpus,
+    )
+    reasoning_stream = ReasoningTrainingStream(
+        config.paths.reasoning_corpus,
+        new_to_gemma,
+        required_eligible_positions=config.profile.reasoning_tokens,
+    )
+    started = time.monotonic()
+    optimizer_steps = 0
+    last_loss: DistillationLossOutput | None = None
+    raw_phase_tokens = 0
+    short_reasoning_tokens = 0
+    raw_physical_row = -1
+    reasoning_physical_row = -1
+    deferred_rows = []
+
+    with LlamaCppGemma4Teacher(
+        config.paths.teacher_gguf,
+        n_ctx=8_192,
+        n_batch=4_096,
+        n_ubatch=512,
+        n_seq_max=1,
+    ) as teacher, JsonlMetricWriter(metrics_path) as metric_writer:
+        for batch in iter_static_short_batches(
+            raw_stream,
+            phase="raw",
+            dummy_student_id=dummy_student_id,
+            dummy_teacher_id=dummy_teacher_id,
+        ):
+            last_loss, step = _train_short_batch(
+                batch=batch,
+                teacher=teacher,
+                student=student,
+                compiled=compiled,
+                pca_bases=pca_bases,
+                selected_embedding=selected_embedding,
+                accumulator=accumulator,
+            )
+            raw_phase_tokens += batch.eligible_positions
+            raw_physical_row = max(row for row in batch.physical_rows if row >= 0)
+            if step is not None:
+                optimizer_steps += 1
+                assert_bf16_optimizer_moments(optimizer)
+                _write_optimizer_metric(
+                    metric_writer,
+                    step_number=optimizer_steps,
+                    phase="short_raw",
+                    step=step,
+                    global_eligible_tokens=accumulator.global_eligible_tokens,
+                    loss=last_loss,
+                    phase_eligible_tokens=raw_phase_tokens,
+                    started=started,
+                )
+        partial = accumulator.force_partial_step()
+        if partial is not None:
+            if last_loss is None:
+                raise RuntimeError("raw partial step lacks a loss")
+            optimizer_steps += 1
+            assert_bf16_optimizer_moments(optimizer)
+            _write_optimizer_metric(
+                metric_writer,
+                step_number=optimizer_steps,
+                phase="short_raw",
+                step=partial,
+                global_eligible_tokens=accumulator.global_eligible_tokens,
+                loss=last_loss,
+                phase_eligible_tokens=raw_phase_tokens,
+                started=started,
+            )
+        if raw_phase_tokens != config.profile.raw_tokens:
+            raise RuntimeError("short-distill raw phase did not consume its exact token budget")
+        _save_stage_checkpoint(
+            checkpoints / "short-raw.pt",
+            student=student,
+            optimizer=optimizer,
+            config=config,
+            provenance=provenance,
+            cursor=TrainingCursor(
+                phase="short_reasoning",
+                global_eligible_tokens=accumulator.global_eligible_tokens,
+                phase_eligible_tokens=0,
+                raw_physical_row=raw_physical_row,
+                reasoning_physical_row=-1,
+            ),
+            optimizer_steps=optimizer_steps,
+        )
+
+        remaining = config.profile.reasoning_tokens
+        pending_short: list[LogicalSequence] = []
+        pending_tokens = 0
+
+        def flush_short() -> None:
+            nonlocal pending_short, pending_tokens, last_loss, optimizer_steps
+            nonlocal short_reasoning_tokens
+            if not pending_short:
+                return
+            batch = next(
+                iter_static_short_batches(
+                    pending_short,
+                    phase="reasoning",
+                    dummy_student_id=dummy_student_id,
+                    dummy_teacher_id=dummy_teacher_id,
+                )
+            )
+            last_loss, step = _train_short_batch(
+                batch=batch,
+                teacher=teacher,
+                student=student,
+                compiled=compiled,
+                pca_bases=pca_bases,
+                selected_embedding=selected_embedding,
+                accumulator=accumulator,
+            )
+            short_reasoning_tokens += batch.eligible_positions
+            if step is not None:
+                optimizer_steps += 1
+                assert_bf16_optimizer_moments(optimizer)
+                _write_optimizer_metric(
+                    metric_writer,
+                    step_number=optimizer_steps,
+                    phase="short_reasoning",
+                    step=step,
+                    global_eligible_tokens=accumulator.global_eligible_tokens,
+                    loss=last_loss,
+                    phase_eligible_tokens=short_reasoning_tokens,
+                    started=started,
+                )
+            pending_short = []
+            pending_tokens = 0
+
+        for sequence in reasoning_stream:
+            routed, taken = apply_sequence_budget(
+                sequence,
+                remaining_eligible_budget=remaining,
+            )
+            if taken <= 0:
+                break
+            remaining -= taken
+            reasoning_physical_row = routed.physical_row or 0
+            if len(routed.student_ids) > 8_192:
+                deferred_rows.append(deferred_long_row_from_sequence(routed))
+            else:
+                length = len(routed.student_ids)
+                if pending_short and (pending_tokens + length > 8_192 or len(pending_short) == 63):
+                    flush_short()
+                pending_short.append(routed)
+                pending_tokens += length
+            if remaining == 0:
+                break
+        flush_short()
+        if remaining != 0:
+            raise RuntimeError(f"reasoning stream ended with {remaining} eligible positions missing")
+        partial = accumulator.force_partial_step()
+        if partial is not None:
+            if last_loss is None:
+                raise RuntimeError("short reasoning partial step lacks a loss")
+            optimizer_steps += 1
+            assert_bf16_optimizer_moments(optimizer)
+            _write_optimizer_metric(
+                metric_writer,
+                step_number=optimizer_steps,
+                phase="short_reasoning",
+                step=partial,
+                global_eligible_tokens=accumulator.global_eligible_tokens,
+                loss=last_loss,
+                phase_eligible_tokens=short_reasoning_tokens,
+                started=started,
+            )
+
+    deferred_manifest = DeferredLongManifest(
+        status="complete",
+        profile_name=config.profile.name,
+        config_sha256=provenance["config_sha256"],
+        source_sha256=provenance["reasoning_manifest_sha256"],
+        rows=tuple(deferred_rows),
+    )
+    deferred_eligible_tokens = sum(row.eligible_count for row in deferred_rows)
+    if (
+        accumulator.global_eligible_tokens + deferred_eligible_tokens
+        != config.profile.total_tokens
+    ):
+        raise RuntimeError(
+            "short/deferred eligible-token partition does not equal the profile total"
+        )
+    write_deferred_manifest_atomic(deferred_path, deferred_manifest)
+    deferred_sha256 = _sha256_file(deferred_path)
+    _save_stage_checkpoint(
+        checkpoints / "short-complete.pt",
+        student=student,
+        optimizer=optimizer,
+        config=config,
+        provenance=provenance,
+        cursor=TrainingCursor(
+            phase="short_complete",
+            global_eligible_tokens=accumulator.global_eligible_tokens,
+            phase_eligible_tokens=short_reasoning_tokens,
+            raw_physical_row=raw_physical_row,
+            reasoning_physical_row=reasoning_physical_row,
+        ),
+        optimizer_steps=optimizer_steps,
+        deferred_manifest_sha256=deferred_sha256,
+    )
+    result = {
+        "schema_version": 1,
+        "status": "complete",
+        "stage": "short-distill",
+        "global_eligible_tokens": accumulator.global_eligible_tokens,
+        "deferred_rows": len(deferred_rows),
+        "deferred_eligible_tokens": deferred_eligible_tokens,
+        "optimizer_steps": optimizer_steps,
+    }
+    _atomic_json(output_dir / "short_distill_report.json", result)
+    return result
+
+
+def run_materialize_long_stage(
+    config_path: Path,
+    gate_report_path: Path,
+    output_dir: Path,
+) -> dict[str, Any]:
+    config_path = Path(config_path)
+    gate_report_path = Path(gate_report_path)
+    output_dir = Path(output_dir)
+    config = load_student_config(config_path)
+    _load_passing_gate(gate_report_path, config_path)
+    validate_runtime_inputs(config)
+    _tokenizer, new_to_gemma, _special_ids = _load_training_data_contracts(config)
+    provenance = _formal_provenance(config_path, gate_report_path, config)
+    deferred_path = output_dir / "deferred_long.json"
+    deferred = load_deferred_manifest_strict(
+        deferred_path,
+        expected_profile_name=config.profile.name,
+        expected_config_sha256=provenance["config_sha256"],
+        expected_source_sha256=provenance["reasoning_manifest_sha256"],
+        require_complete=True,
+    )
+    deferred_sha256 = _sha256_file(deferred_path)
+    target_dir = output_dir / "long_targets"
+    manifest_path = target_dir / "manifest.json"
+    published = []
+    if target_dir.exists():
+        if not manifest_path.is_file():
+            raise FileNotFoundError("existing long-target directory lacks its manifest")
+        existing = load_teacher_target_manifest_strict(
+            manifest_path,
+            target_dir=target_dir,
+            expected_profile_name=config.profile.name,
+            expected_deferred_manifest_sha256=deferred_sha256,
+        )
+        published = list(existing.shards)
+        if existing.status == "complete":
+            if len(published) != len(deferred.rows):
+                raise RuntimeError("complete target manifest row count differs from deferred rows")
+            return {
+                "schema_version": 1,
+                "status": "complete",
+                "stage": "materialize-long",
+                "published_shards": len(published),
+                "resumed_complete": True,
+            }
+    else:
+        target_dir.mkdir(parents=True, exist_ok=False)
+
+    reasoning_stream = ReasoningTrainingStream(
+        config.paths.reasoning_corpus,
+        new_to_gemma,
+        required_eligible_positions=config.profile.reasoning_tokens,
+    )
+    pca_bases, _ = load_teacher_pca_bases(config.paths.teacher_pca, device="cuda:0")
+    selected_embedding = load_selected_teacher_embedding(
+        config.paths.teacher_gguf,
+        new_to_gemma,
+        device="cuda:0",
+    )
+    deferred_index = 0
+    remaining = config.profile.reasoning_tokens
+    with LlamaCppGemma4Teacher(
+        config.paths.teacher_gguf,
+        n_ctx=131_072,
+        n_batch=4_096,
+        n_ubatch=512,
+        n_seq_max=1,
+    ) as teacher:
+        for sequence in reasoning_stream:
+            routed, taken = apply_sequence_budget(
+                sequence,
+                remaining_eligible_budget=remaining,
+            )
+            if taken <= 0:
+                break
+            remaining -= taken
+            if deferred_index >= len(deferred.rows):
+                if remaining == 0:
+                    break
+                continue
+            expected_row = deferred.rows[deferred_index]
+            if routed.physical_row is None:
+                raise RuntimeError("reasoning replay row lacks its physical index")
+            if routed.physical_row < expected_row.physical_row_index:
+                if remaining == 0:
+                    break
+                continue
+            if routed.physical_row > expected_row.physical_row_index:
+                raise RuntimeError(
+                    f"deferred physical row {expected_row.physical_row_index} disappeared from replay"
+                )
+            actual_row = deferred_long_row_from_sequence(routed)
+            if actual_row != expected_row:
+                raise RuntimeError(
+                    f"deferred row/hash contract drift at physical row {routed.physical_row}"
+                )
+            if deferred_index < len(published):
+                if published[deferred_index].physical_row_index != routed.physical_row:
+                    raise RuntimeError("published long targets no longer match deferred row order")
+                deferred_index += 1
+                if remaining == 0:
+                    break
+                continue
+
+            batch = pack_student_batch(
+                [routed],
+                phase="reasoning",
+                max_tokens=131_072,
+                remaining_eligible_budget=routed.eligible_count,
+            )
+            cuda_batch = batch.to("cuda:0")
+            targets = collect_teacher_targets(
+                teacher,
+                cuda_batch,
+                pca_bases,
+                selected_embedding,
+            )
+            record = LongTeacherTargetRecord(
+                physical_row_index=routed.physical_row,
+                student_ids=cuda_batch.student_ids.to(torch.int32),
+                teacher_ids=cuda_batch.teacher_ids.to(torch.int32),
+                valid_loss_mask=cuda_batch.valid_loss_mask,
+                eligible_mask=cuda_batch.eligible_mask,
+                projected_hidden=targets.projected_hidden,
+                logits_8k=targets.logits_8k,
+            )
+            shard = write_teacher_target_shard_atomic(
+                target_dir / f"row-{routed.physical_row:09d}.parquet",
+                record,
+            )
+            published.append(shard)
+            deferred_index += 1
+            write_teacher_target_manifest_atomic(
+                manifest_path,
+                TeacherTargetManifest(
+                    status="in_progress",
+                    profile_name=config.profile.name,
+                    deferred_manifest_sha256=deferred_sha256,
+                    shards=tuple(published),
+                ),
+            )
+            del record, targets, cuda_batch, batch
+            torch.cuda.empty_cache()
+            if remaining == 0:
+                break
+    if deferred_index != len(deferred.rows):
+        raise RuntimeError(
+            f"materialized {deferred_index} deferred rows, expected {len(deferred.rows)}"
+        )
+    if remaining != 0:
+        raise RuntimeError(f"reasoning replay ended with {remaining} eligible positions missing")
+    complete = TeacherTargetManifest(
+        status="complete",
+        profile_name=config.profile.name,
+        deferred_manifest_sha256=deferred_sha256,
+        shards=tuple(published),
+    )
+    write_teacher_target_manifest_atomic(manifest_path, complete)
+    result = {
+        "schema_version": 1,
+        "status": "complete",
+        "stage": "materialize-long",
+        "published_shards": len(published),
+        "eligible_tokens": sum(shard.eligible_count for shard in published),
+    }
+    _atomic_json(output_dir / "materialize_long_report.json", result)
+    return result
+
+
+def run_long_distill_stage(
+    config_path: Path,
+    gate_report_path: Path,
+    output_dir: Path,
+) -> dict[str, Any]:
+    config_path = Path(config_path)
+    gate_report_path = Path(gate_report_path)
+    output_dir = Path(output_dir)
+    config = load_student_config(config_path)
+    _load_passing_gate(gate_report_path, config_path)
+    validate_runtime_inputs(config)
+    tokenizer, new_to_gemma, _special_ids = _load_training_data_contracts(config)
+    provenance = _formal_provenance(config_path, gate_report_path, config)
+    deferred_path = output_dir / "deferred_long.json"
+    deferred_sha256 = _sha256_file(deferred_path)
+    deferred = load_deferred_manifest_strict(
+        deferred_path,
+        expected_profile_name=config.profile.name,
+        expected_config_sha256=provenance["config_sha256"],
+        expected_source_sha256=provenance["reasoning_manifest_sha256"],
+        require_complete=True,
+    )
+    target_dir = output_dir / "long_targets"
+    target_manifest_path = target_dir / "manifest.json"
+    targets = load_teacher_target_manifest_strict(
+        target_manifest_path,
+        target_dir=target_dir,
+        expected_profile_name=config.profile.name,
+        expected_deferred_manifest_sha256=deferred_sha256,
+        require_complete=True,
+    )
+    if tuple(row.physical_row_index for row in deferred.rows) != tuple(
+        shard.physical_row_index for shard in targets.shards
+    ):
+        raise RuntimeError("long-target manifest rows differ from deferred manifest rows")
+    target_manifest_sha256 = _sha256_file(target_manifest_path)
+    checkpoint_path = output_dir / "checkpoints" / "short-complete.pt"
+    state = load_checkpoint_strict(checkpoint_path, provenance)
+    if state.cursor.phase != "short_complete":
+        raise RuntimeError("long-distill requires a short_complete checkpoint")
+    if state.deferred_manifest_sha256 != deferred_sha256:
+        raise RuntimeError("short checkpoint deferred-manifest SHA-256 mismatch")
+
+    student = build_student(config.architecture, device="cuda:0")
+    student.load_state_dict(state.model_state, strict=True)
+    compiled = compile_student_buckets_strict(student)
+    optimizer = build_optimizer(student, config.optimizer)
+    optimizer.load_state_dict(state.optimizer_state)
+    assert_bf16_optimizer_moments(optimizer)
+    scheduler = TokenCosineScheduler(
+        config.profile.total_tokens,
+        config.schedule.warmup_fraction,
+        config.optimizer.peak_lr,
+        config.schedule.final_lr_fraction,
+    )
+    accumulator = TokenWeightedGradientAccumulator(
+        parameters=tuple(student.parameters()),
+        optimizer=optimizer,
+        scheduler=scheduler,
+        grad_clip_norm=config.optimizer.grad_clip_norm,
+        global_eligible_tokens=state.cursor.global_eligible_tokens,
+    )
+    optimizer_steps = int(state.scheduler_state.get("optimizer_steps", 0))
+    phase_eligible_tokens = 0
+    dummy_student_id = int(tokenizer.bos_id())
+    dummy_teacher_id = int(new_to_gemma[dummy_student_id])
+    metrics_path = output_dir / "metrics.jsonl"
+    started = time.monotonic()
+    last_loss: DistillationLossOutput | None = None
+    last_physical_row = state.cursor.reasoning_physical_row
+    with JsonlMetricWriter(metrics_path, resume=True) as metric_writer:
+        for shard in targets.shards:
+            record = read_teacher_target_shard_strict(
+                target_dir / shard.filename,
+                expected_metadata=shard,
+            )
+            sequence = LogicalSequence(
+                student_ids=tuple(int(value) for value in record.student_ids.tolist()),
+                teacher_ids=tuple(int(value) for value in record.teacher_ids.tolist()),
+                eligible_mask=tuple(bool(value) for value in record.eligible_mask.tolist()),
+                valid_loss_mask=tuple(bool(value) for value in record.valid_loss_mask.tolist()),
+                physical_row=record.physical_row_index,
+            )
+            real_tokens = record.token_count
+            batch = pack_static_student_bucket(
+                [sequence],
+                phase="reasoning",
+                remaining_eligible_budget=record.eligible_count,
+                dummy_student_id=dummy_student_id,
+                dummy_teacher_id=dummy_teacher_id,
+            )
+            cuda_batch = batch.to("cuda:0")
+            output = compiled(cuda_batch)
+            if output.logits is not None:
+                raise RuntimeError("compiled long student unexpectedly materialized full logits")
+            student_hidden = {
+                layer: hidden[:real_tokens] for layer, hidden in output.layer_hidden.items()
+            }
+            last_loss = chunked_project01_distillation_loss(
+                dict(record.projected_hidden),
+                student_hidden,
+                record.logits_8k,
+                output.final_hidden[:real_tokens],
+                student.embedding.weight,
+                record.valid_loss_mask,
+                chunk_size=2_048,
+                checkpoint_chunks=True,
+            )
+            valid_positions = int(record.valid_loss_mask.sum().item())
+            step = accumulator.backward(
+                last_loss.total,
+                valid_positions=valid_positions,
+                eligible_positions=record.eligible_count,
+            )
+            phase_eligible_tokens += record.eligible_count
+            last_physical_row = record.physical_row_index
+            if step is not None:
+                optimizer_steps += 1
+                assert_bf16_optimizer_moments(optimizer)
+                _write_optimizer_metric(
+                    metric_writer,
+                    step_number=optimizer_steps,
+                    phase="long_reasoning",
+                    step=step,
+                    global_eligible_tokens=accumulator.global_eligible_tokens,
+                    loss=last_loss,
+                    phase_eligible_tokens=phase_eligible_tokens,
+                    started=started,
+                )
+            del output, cuda_batch, batch, sequence, student_hidden, record
+            torch.cuda.empty_cache()
+        partial = accumulator.force_partial_step()
+        if partial is not None:
+            if last_loss is None:
+                raise RuntimeError("long partial step lacks a loss")
+            optimizer_steps += 1
+            assert_bf16_optimizer_moments(optimizer)
+            _write_optimizer_metric(
+                metric_writer,
+                step_number=optimizer_steps,
+                phase="long_reasoning",
+                step=partial,
+                global_eligible_tokens=accumulator.global_eligible_tokens,
+                loss=last_loss,
+                phase_eligible_tokens=phase_eligible_tokens,
+                started=started,
+            )
+    if accumulator.global_eligible_tokens != config.profile.total_tokens:
+        raise RuntimeError(
+            f"long-distill ended at {accumulator.global_eligible_tokens} eligible tokens, "
+            f"expected {config.profile.total_tokens}"
+        )
+    _save_stage_checkpoint(
+        output_dir / "checkpoints" / "long-complete.pt",
+        student=student,
+        optimizer=optimizer,
+        config=config,
+        provenance=provenance,
+        cursor=TrainingCursor(
+            phase="long_complete",
+            global_eligible_tokens=accumulator.global_eligible_tokens,
+            phase_eligible_tokens=phase_eligible_tokens,
+            raw_physical_row=state.cursor.raw_physical_row,
+            reasoning_physical_row=last_physical_row,
+        ),
+        optimizer_steps=optimizer_steps,
+        deferred_manifest_sha256=deferred_sha256,
+        target_manifest_sha256=target_manifest_sha256,
+    )
+    result = {
+        "schema_version": 1,
+        "status": "complete",
+        "stage": "long-distill",
+        "global_eligible_tokens": accumulator.global_eligible_tokens,
+        "optimizer_steps": optimizer_steps,
+        "elapsed_seconds": time.monotonic() - started,
+    }
+    _atomic_json(output_dir / "final_report.json", result)
+    return result
+
+
 def _first_raw_sequences(
     config: Project01StudentConfig,
     *,
@@ -614,31 +1526,6 @@ def _first_raw_sequences(
     return sequences, new_to_gemma
 
 
-def _representative_gradients(model: Project01Student) -> dict[str, torch.Tensor]:
-    parameters = {
-        "embedding": model.embedding.weight,
-        "attention": model.blocks[0].attention.q_proj.weight,
-        "ffn": model.blocks[0].ffn.gate.weight,
-        "rmsnorm": model.blocks[0].pre_attention_norm.weight,
-    }
-    result: dict[str, torch.Tensor] = {}
-    for name, parameter in parameters.items():
-        if parameter.grad is None:
-            raise RuntimeError(f"gate parameter has no gradient: {name}")
-        result[name] = parameter.grad.detach().float().flatten()[:4096].clone()
-    return result
-
-
-def _tensor_cosine(left: torch.Tensor, right: torch.Tensor) -> float:
-    left_flat = left.detach().float().flatten()
-    right_flat = right.detach().float().flatten()
-    left_norm = torch.linalg.vector_norm(left_flat)
-    right_norm = torch.linalg.vector_norm(right_flat)
-    if left_norm.item() == 0.0 or right_norm.item() == 0.0:
-        return 1.0 if torch.equal(left_flat, right_flat) else 0.0
-    return float(torch.dot(left_flat, right_flat).div(left_norm * right_norm).item())
-
-
 def _validate_compile_gate_metrics(
     *,
     eager_repeat_error: float,
@@ -659,286 +1546,55 @@ def _validate_compile_gate_metrics(
         raise FloatingPointError("compiled student gradient contains NaN or Inf")
 
 
-def _short_compile_and_isolation_gate(
-    student: Project01Student,
-    compiled_student: Any,
-    sequences: Sequence[LogicalSequence],
-) -> dict[str, float]:
-    short_sequences = [
-        dataclasses.replace(
-            sequence,
-            student_ids=sequence.student_ids[:64],
-            teacher_ids=sequence.teacher_ids[:64],
-            eligible_mask=sequence.eligible_mask[:64],
-            valid_loss_mask=sequence.valid_loss_mask[:64],
-        )
-        for sequence in sequences[:2]
-    ]
-    budget = sum(sequence.eligible_count for sequence in short_sequences)
-    batch = pack_student_batch(
-        short_sequences,
-        phase="raw",
-        remaining_eligible_budget=budget,
-    ).to("cuda:0")
-
-    student.zero_grad(set_to_none=True)
-    eager = student(batch.student_ids, batch.attention_metadata, return_logits=True)
-    if eager.logits is None:
-        raise RuntimeError("eager gate did not produce logits")
-    eager_loss = eager.final_hidden.float().square().mean() + eager.logits.float().square().mean()
-    eager_loss.backward()
-    eager_gradients = _representative_gradients(student)
-
-    with torch.no_grad():
-        eager_repeat = student(batch.student_ids, batch.attention_metadata, return_logits=True)
-    eager_repeat_error = float(
-        (eager.final_hidden.float() - eager_repeat.final_hidden.float()).abs().max().item()
-    )
-    if eager_repeat_error != 0.0:
-        raise RuntimeError(f"repeated eager forward is not deterministic: {eager_repeat_error}")
-
-    student.zero_grad(set_to_none=True)
-    compiled = compiled_student(batch.student_ids, batch.attention_metadata, return_logits=True)
-    if compiled.logits is None:
-        raise RuntimeError("compiled gate did not produce logits")
-    compiled_loss = (
-        compiled.final_hidden.float().square().mean()
-        + compiled.logits.float().square().mean()
-    )
-    compiled_values_finite = all(
-        bool(torch.isfinite(value).all().item())
-        for value in (*compiled.layer_hidden.values(), compiled.final_hidden, compiled.logits, compiled_loss)
-    )
-    if not compiled_values_finite:
-        raise FloatingPointError("compiled student output or loss contains NaN or Inf")
-    compiled_loss.backward()
-    compiled_gradients = _representative_gradients(student)
-    output_error = float(
-        (eager.final_hidden.float() - compiled.final_hidden.float()).abs().max().item()
-    )
-    gradient_error = max(
-        float((eager_gradients[name] - compiled_gradients[name]).abs().max().item())
-        for name in eager_gradients
-    )
-    layer_errors = {
-        layer: float(
-            (eager.layer_hidden[layer].float() - compiled.layer_hidden[layer].float())
-            .abs()
-            .max()
-            .item()
-        )
-        for layer in eager.layer_hidden
-    }
-    layer_cosines = {
-        layer: _tensor_cosine(eager.layer_hidden[layer], compiled.layer_hidden[layer])
-        for layer in eager.layer_hidden
-    }
-    gradient_cosines = {
-        name: _tensor_cosine(eager_gradients[name], compiled_gradients[name])
-        for name in eager_gradients
-    }
-    compiled_gradients_finite = all(
-        bool(torch.isfinite(gradient).all().item()) for gradient in compiled_gradients.values()
-    )
-    logits_error = float((eager.logits.float() - compiled.logits.float()).abs().max().item())
-    _validate_compile_gate_metrics(
-        eager_repeat_error=eager_repeat_error,
-        layer_cosines=layer_cosines,
-        compiled_values_finite=compiled_values_finite,
-        compiled_gradients_finite=compiled_gradients_finite,
-    )
-
-    student.zero_grad(set_to_none=True)
-    with torch.no_grad():
-        first_block = student.blocks[0]
-        embedded = student.embedding(batch.student_ids) * math.sqrt(
-            student.architecture.hidden_size
-        )
-        normalized = first_block.pre_attention_norm(embedded)
-        q, k, v, window = first_block.attention.prepare_qkv(
-            normalized,
-            batch.attention_metadata,
-        )
-        packed_attention = first_block.attention.attention_impl(
-            q,
-            k,
-            v,
-            batch.attention_metadata,
-            window,
-        )
-    offset = 0
-    isolation_error = 0.0
-    for sequence in short_sequences:
-        single = pack_student_batch(
-            [sequence],
-            phase="raw",
-            remaining_eligible_budget=sequence.eligible_count,
-        ).to("cuda:0")
-        length = len(sequence.student_ids)
-        single_attention = first_block.attention.attention_impl(
-            q[offset : offset + length],
-            k[offset : offset + length],
-            v[offset : offset + length],
-            single.attention_metadata,
-            window,
-        )
-        isolation_error = max(
-            isolation_error,
-            float(
-                (
-                    packed_attention[offset : offset + length].float()
-                    - single_attention.float()
-                )
-                .abs()
-                .max()
-                .item()
-            ),
-        )
-        offset += length
-    if isolation_error != 0.0:
-        raise RuntimeError(f"FA2 document-isolation parity failed: max error {isolation_error}")
-    student.zero_grad(set_to_none=True)
-    return {
-        "eager_compiled_output_max_abs": output_error,
-        "eager_compiled_gradient_max_abs": gradient_error,
-        "eager_repeat_output_max_abs": eager_repeat_error,
-        "eager_compiled_layer_max_abs": layer_errors,
-        "eager_compiled_layer_cosine": layer_cosines,
-        "eager_compiled_gradient_cosine": gradient_cosines,
-        "eager_compiled_logits_max_abs": logits_error,
-        "fa2_isolation_max_abs": isolation_error,
-    }
-
-
-@torch.inference_mode()
-def _teacher_logit_gate(
-    teacher: LlamaCppGemma4Teacher,
-    prompt_teacher_ids: Sequence[int],
-    selected_embedding: torch.Tensor,
-    new_to_gemma: np.ndarray,
-) -> dict[str, float]:
-    generation = teacher.generation_gate_for_tokens(
-        prompt_teacher_ids,
-        max_new_tokens=1,
-        top_k=teacher.vocab_size,
-    )
-    full_logits = torch.empty(
-        (teacher.vocab_size,),
-        dtype=torch.float32,
-        device="cuda:0",
-    )
-    token_ids = torch.tensor(generation.top_token_ids, dtype=torch.long, device="cuda:0")
-    values = torch.tensor(generation.top_logits, dtype=torch.float32, device="cuda:0")
-    if torch.unique(token_ids).numel() != teacher.vocab_size:
-        raise RuntimeError("llama.cpp full-logit gate did not return a vocabulary permutation")
-    full_logits[token_ids] = values
-    buffers = teacher.distillation_buffers_for_tokens(
-        prompt_teacher_ids,
-        hidden_layer_numbers=(30,),
-    )
-    direct = teacher_logits_8k(buffers.final_hidden[0, -1:], selected_embedding)
-    mapping = torch.from_numpy(new_to_gemma.astype(np.int64, copy=False)).to("cuda:0")
-    gathered = full_logits.index_select(0, mapping).unsqueeze(0)
-    report = teacher_logit_parity(direct, gathered)
-    if report.max_abs_error > 0.5 or report.rmse > 0.05 or report.argmax_agreement != 1.0:
-        raise RuntimeError(f"teacher retained-logit parity failed: {report}")
-    return dataclasses.asdict(report)
-
-
 def run_cuda_integration_gates(config_path: Path, report_path: Path) -> dict[str, Any]:
-    """Run all numerical gates, including one full 131,072-position update."""
+    """Run the three CUDA gates in isolated child processes."""
     base = preflight_report(config_path)
-    config = load_student_config(config_path)
     report: dict[str, Any] = {**base, "status": "running"}
+    project_root = Path(__file__).resolve().parent
+    python = project_root / ".venv" / "bin" / "python"
+    integration = project_root / "tests" / "integration_project01_three_stage_cuda.py"
+    gate_root = project_root / "artifacts" / "project01" / "gate_workspaces"
+    gate_root.mkdir(parents=True, exist_ok=True)
     try:
-        sequences, new_to_gemma = _first_raw_sequences(config, count=2)
-        reasoning_stream = ReasoningTrainingStream(
-            config.paths.reasoning_corpus,
-            new_to_gemma,
-            required_eligible_positions=config.profile.reasoning_tokens,
-        )
-        full_batch = next(
-            iter_physical_batches(
-                reasoning_stream,
-                phase="reasoning",
-                eligible_budget=config.profile.reasoning_tokens,
-            )
-        )
-        if full_batch.student_ids.numel() < MIN_128K_GATE_TOKENS:
-            raise RuntimeError(
-                f"128K gate requires at least {MIN_128K_GATE_TOKENS} complete-trajectory "
-                "positions; got "
-                f"{full_batch.student_ids.numel()}"
-            )
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats(0)
-        student = build_student(config.architecture, device="cuda:0")
-        compiled = compile_student_strict(student)
-        report["student_parity"] = _short_compile_and_isolation_gate(
-            student,
-            compiled,
-            sequences,
-        )
-        optimizer = build_optimizer(student, config.optimizer)
-        scheduler = TokenCosineScheduler(
-            config.profile.total_tokens,
-            config.schedule.warmup_fraction,
-            config.optimizer.peak_lr,
-            config.schedule.final_lr_fraction,
-        )
-        pca_bases, pca_provenance = load_teacher_pca_bases(
-            config.paths.teacher_pca,
-            device="cuda:0",
-        )
-        selected_embedding = load_selected_teacher_embedding(
-            config.paths.teacher_gguf,
-            new_to_gemma,
-            device="cuda:0",
-        )
-        with LlamaCppGemma4Teacher(
-            config.paths.teacher_gguf,
-            n_ctx=PHYSICAL_BATCH_TOKENS,
-            n_batch=4096,
-            n_ubatch=512,
-            n_seq_max=1,
-        ) as teacher:
-            prompt = sequences[0].teacher_ids[:64]
-            report["teacher_logit_parity"] = _teacher_logit_gate(
-                teacher,
-                prompt,
-                selected_embedding,
-                new_to_gemma,
-            )
-            runtime = TrainingRuntime(
-                student=student,
-                compiled_student=compiled,
-                optimizer=optimizer,
-                scheduler=scheduler,
-                teacher=teacher,
-                pca_bases=pca_bases,
-                selected_teacher_embedding=selected_embedding,
-                grad_clip_norm=config.optimizer.grad_clip_norm,
-            )
-            started = time.monotonic()
-            losses, grad_norm, learning_rate = train_one_batch(
-                runtime,
-                full_batch.to("cuda:0"),
-                global_eligible_tokens=scheduler.warmup_tokens,
-            )
-            torch.cuda.synchronize(0)
-            report["full_128k_step"] = {
-                "physical_tokens": int(full_batch.student_ids.numel()),
-                "eligible_tokens": full_batch.eligible_positions,
-                "total_loss": float(losses.total.detach().item()),
-                "hidden_ce": float(losses.hidden.mean.detach().item()),
-                "output_kd": float(losses.output.loss.detach().item()),
-                "gradient_norm": grad_norm,
-                "learning_rate": learning_rate,
-                "elapsed_seconds": time.monotonic() - started,
-                "peak_allocated_mib": torch.cuda.max_memory_allocated(0) / 2**20,
-                "peak_reserved_mib": torch.cuda.max_memory_reserved(0) / 2**20,
-            }
-        report["pca_provenance_sha256"] = pca_provenance
+        with tempfile.TemporaryDirectory(prefix="three-stage-", dir=gate_root) as temporary:
+            workspace = Path(temporary)
+            for public_name, child_stage in (
+                ("short_distill", "short"),
+                ("materialize_long", "materialize"),
+                ("long_distill", "long"),
+            ):
+                child_report = workspace / f"{child_stage}.json"
+                command = [
+                    str(python),
+                    str(integration),
+                    "--stage",
+                    child_stage,
+                    "--profile",
+                    str(config_path),
+                    "--workspace",
+                    str(workspace),
+                    "--report",
+                    str(child_report),
+                ]
+                completed = subprocess.run(
+                    command,
+                    cwd=project_root,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                if completed.returncode != 0:
+                    details = completed.stderr.strip() or completed.stdout.strip()
+                    raise RuntimeError(
+                        f"CUDA gate {child_stage} exited {completed.returncode}: {details}"
+                    )
+                payload = json.loads(child_report.read_text(encoding="utf-8"))
+                if payload.get("status") != "passed":
+                    raise RuntimeError(f"CUDA gate {child_stage} did not report passed")
+                report[public_name] = payload
+                from run_project01_student_100m import _verify_gpu_released
+
+                _verify_gpu_released()
         report["status"] = "passed"
         _atomic_json(report_path, report)
         return report
@@ -974,255 +1630,19 @@ def _load_passing_gate(gate_report_path: Path, config_path: Path) -> dict[str, A
     expected_hash = _sha256_file(config_path)
     if report.get("config_sha256") != expected_hash:
         raise RuntimeError("CUDA gate report config SHA-256 does not match the selected profile")
-    full_step = report.get("full_128k_step")
-    if (
-        not isinstance(full_step, dict)
-        or not isinstance(full_step.get("physical_tokens"), int)
-        or full_step["physical_tokens"] < MIN_128K_GATE_TOKENS
-    ):
-        raise RuntimeError(
-            f"CUDA gate report lacks a passing >={MIN_128K_GATE_TOKENS}-position step"
-        )
+    for name in ("short_distill", "materialize_long", "long_distill"):
+        stage = report.get(name)
+        if not isinstance(stage, dict) or stage.get("status") != "passed":
+            raise RuntimeError(f"CUDA gate report lacks a passing {name} stage")
+    if report["short_distill"].get("physical_tokens") != 8_192:
+        raise RuntimeError("CUDA gate short-distill stage did not use exactly 8,192 tokens")
+    for name in ("materialize_long", "long_distill"):
+        physical_tokens = report[name].get("physical_tokens")
+        if not isinstance(physical_tokens, int) or physical_tokens < MIN_128K_GATE_TOKENS:
+            raise RuntimeError(
+                f"CUDA gate {name} lacks a >={MIN_128K_GATE_TOKENS}-position trajectory"
+            )
     return report
-
-
-def _probe_slices(model: Project01Student) -> dict[str, torch.Tensor]:
-    probes = {
-        "embedding": model.embedding.weight,
-        "attention": model.blocks[0].attention.q_proj.weight,
-        "ffn": model.blocks[0].ffn.gate.weight,
-        "rmsnorm": model.blocks[0].pre_attention_norm.weight,
-    }
-    return {
-        name: parameter.detach().flatten()[:4096].clone()
-        for name, parameter in probes.items()
-    }
-
-
-def _checkpoint_state(
-    runtime: TrainingRuntime,
-    config: Project01StudentConfig,
-    provenance: dict[str, str],
-    cursor: TrainingCursor,
-) -> CheckpointState:
-    return CheckpointState(
-        model_state=dict(runtime.student.state_dict()),
-        optimizer_state=runtime.optimizer.state_dict(),
-        scheduler_state={"global_eligible_tokens": cursor.global_eligible_tokens},
-        cursor=cursor,
-        profile_name=config.profile.name,
-        provenance=provenance,
-        software_versions={
-            "python": sys.version.split()[0],
-            "torch": torch.__version__,
-            "cuda": str(torch.version.cuda),
-        },
-    )
-
-
-def _write_phase_checkpoint(
-    path: Path,
-    runtime: TrainingRuntime,
-    config: Project01StudentConfig,
-    provenance: dict[str, str],
-    cursor: TrainingCursor,
-    *,
-    immutable: bool,
-) -> None:
-    if immutable and path.exists():
-        raise FileExistsError(f"refusing to overwrite immutable phase checkpoint: {path}")
-    save_checkpoint_atomic(path, _checkpoint_state(runtime, config, provenance, cursor))
-
-
-def run_formal_training(
-    config_path: Path,
-    gate_report_path: Path,
-    *,
-    output_dir: Path,
-) -> dict[str, Any]:
-    """Run raw then reasoning distillation after an independently passing CUDA gate."""
-    config_path = Path(config_path)
-    config = load_student_config(config_path)
-    _load_passing_gate(gate_report_path, config_path)
-    validate_runtime_inputs(config)
-    tokenizer, new_to_gemma, special_ids = _load_training_data_contracts(config)
-
-    raw_stream = RawTrainingStream(
-        tokenizer,
-        new_to_gemma,
-        special_student_ids=special_ids,
-        target_eligible_positions=config.profile.raw_tokens,
-        corpus_root=config.paths.raw_corpus,
-    )
-    reasoning_stream = ReasoningTrainingStream(
-        config.paths.reasoning_corpus,
-        new_to_gemma,
-        required_eligible_positions=config.profile.reasoning_tokens,
-    )
-    output_dir = Path(output_dir)
-    if output_dir.exists():
-        raise FileExistsError(f"refusing to overwrite formal training directory: {output_dir}")
-    output_dir.mkdir(parents=True, exist_ok=False)
-    checkpoints = output_dir / "checkpoints"
-    checkpoints.mkdir()
-
-    provenance = {
-        "config_sha256": _sha256_file(config_path),
-        "cuda_gate_sha256": _sha256_file(gate_report_path),
-        "pca_sha256": _sha256_file(config.paths.teacher_pca),
-        "mapping_sha256": _sha256_file(config.paths.tokenizer_dir / "new_to_gemma.npy"),
-        "reasoning_manifest_sha256": _sha256_file(config.paths.reasoning_corpus),
-    }
-    student = build_student(config.architecture, device="cuda:0")
-    compiled = compile_student_strict(student)
-    optimizer = build_optimizer(student, config.optimizer)
-    scheduler = TokenCosineScheduler(
-        config.profile.total_tokens,
-        config.schedule.warmup_fraction,
-        config.optimizer.peak_lr,
-        config.schedule.final_lr_fraction,
-    )
-    pca_bases, _ = load_teacher_pca_bases(config.paths.teacher_pca, device="cuda:0")
-    selected_embedding = load_selected_teacher_embedding(
-        config.paths.teacher_gguf,
-        new_to_gemma,
-        device="cuda:0",
-    )
-    metrics_path = output_dir / "metrics.jsonl"
-    stall_guard = UpdateStallGuard(max_zero_steps=3)
-    global_tokens = 0
-    step = 0
-    next_rolling = config.profile.rolling_checkpoint_tokens
-    raw_physical_row = -1
-    reasoning_physical_row = -1
-    started = time.monotonic()
-
-    with LlamaCppGemma4Teacher(
-        config.paths.teacher_gguf,
-        n_ctx=PHYSICAL_BATCH_TOKENS,
-        n_batch=4096,
-        n_ubatch=512,
-        n_seq_max=1,
-    ) as teacher, JsonlMetricWriter(metrics_path) as metric_writer:
-        runtime = TrainingRuntime(
-            student=student,
-            compiled_student=compiled,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            teacher=teacher,
-            pca_bases=pca_bases,
-            selected_teacher_embedding=selected_embedding,
-            grad_clip_norm=config.optimizer.grad_clip_norm,
-        )
-        phases = (
-            ("raw", raw_stream, config.profile.raw_tokens),
-            ("reasoning", reasoning_stream, config.profile.reasoning_tokens),
-        )
-        for phase, stream, phase_budget in phases:
-            phase_tokens = 0
-            for batch in iter_physical_batches(
-                stream,
-                phase=phase,
-                eligible_budget=phase_budget,
-            ):
-                before = _probe_slices(student)
-                cuda_batch = batch.to("cuda:0")
-                losses, grad_norm, learning_rate = train_one_batch(
-                    runtime,
-                    cuda_batch,
-                    global_eligible_tokens=global_tokens,
-                )
-                after = _probe_slices(student)
-                changes = {
-                    name: changed_fraction(before[name], after[name]) for name in before
-                }
-                stall_guard.observe(changes)
-                step += 1
-                global_tokens += batch.eligible_positions
-                phase_tokens += batch.eligible_positions
-                if phase == "raw":
-                    raw_physical_row = batch.physical_rows[-1]
-                else:
-                    reasoning_physical_row = batch.physical_rows[-1]
-                elapsed = time.monotonic() - started
-                metric_writer.write(
-                    {
-                        "step": step,
-                        "phase": phase,
-                        "global_eligible_tokens": global_tokens,
-                        "phase_eligible_tokens": phase_tokens,
-                        "physical_tokens": int(batch.student_ids.numel()),
-                        "sequence_count": len(batch.physical_rows),
-                        "total_loss": float(losses.total.detach().item()),
-                        "hidden_ce": float(losses.hidden.mean.detach().item()),
-                        "output_kd": float(losses.output.loss.detach().item()),
-                        "teacher_entropy": float(losses.output.teacher_entropy.item()),
-                        "student_entropy": float(losses.output.student_entropy.item()),
-                        "top1_agreement": float(losses.output.top1_agreement.item()),
-                        "learning_rate": learning_rate,
-                        "gradient_norm": grad_norm,
-                        "tokens_per_second": global_tokens / elapsed,
-                        "elapsed_seconds": elapsed,
-                        "gpu_memory_allocated_mib": torch.cuda.memory_allocated(0) / 2**20,
-                        "gpu_memory_reserved_mib": torch.cuda.memory_reserved(0) / 2**20,
-                        **{
-                            f"{name}_changed_fraction": value
-                            for name, value in changes.items()
-                        },
-                        **{
-                            f"hidden_layer_{layer}_ce": float(value.detach().item())
-                            for layer, value in enumerate(losses.hidden.per_layer, start=1)
-                        },
-                    }
-                )
-                cursor = TrainingCursor(
-                    phase=phase,
-                    global_eligible_tokens=global_tokens,
-                    phase_eligible_tokens=phase_tokens,
-                    raw_physical_row=raw_physical_row,
-                    reasoning_physical_row=reasoning_physical_row,
-                )
-                if global_tokens >= next_rolling:
-                    _write_phase_checkpoint(
-                        checkpoints / "rolling.pt",
-                        runtime,
-                        config,
-                        provenance,
-                        cursor,
-                        immutable=False,
-                    )
-                    while next_rolling <= global_tokens:
-                        next_rolling += config.profile.rolling_checkpoint_tokens
-                del cuda_batch, batch, losses, before, after
-            if phase_tokens != phase_budget:
-                raise RuntimeError(
-                    f"{phase} ended at {phase_tokens} eligible positions, expected {phase_budget}"
-                )
-            cursor = TrainingCursor(
-                phase="reasoning" if phase == "raw" else "complete",
-                global_eligible_tokens=global_tokens,
-                phase_eligible_tokens=phase_tokens,
-                raw_physical_row=raw_physical_row,
-                reasoning_physical_row=reasoning_physical_row,
-            )
-            _write_phase_checkpoint(
-                checkpoints / ("raw-end.pt" if phase == "raw" else "reasoning-end.pt"),
-                runtime,
-                config,
-                provenance,
-                cursor,
-                immutable=True,
-            )
-    result = {
-        "schema_version": 1,
-        "status": "complete",
-        "profile": config.profile.name,
-        "global_eligible_tokens": global_tokens,
-        "steps": step,
-        "elapsed_seconds": time.monotonic() - started,
-    }
-    _atomic_json(output_dir / "final_report.json", result)
-    return result
 
 
 def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
@@ -1230,7 +1650,10 @@ def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--profile", type=Path, required=True)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--gate-only", action="store_true")
-    action.add_argument("--train", action="store_true")
+    action.add_argument(
+        "--stage",
+        choices=("short-distill", "materialize-long", "long-distill"),
+    )
     parser.add_argument(
         "--gate-report",
         type=Path,
@@ -1249,12 +1672,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(report, indent=2, sort_keys=True), flush=True)
         return 0
     if args.output_dir is None:
-        raise ValueError("--train requires an explicit --output-dir")
-    report = run_formal_training(
-        args.profile,
-        args.gate_report,
-        output_dir=args.output_dir,
-    )
+        raise ValueError("a formal stage requires an explicit --output-dir")
+    if not args.output_dir.is_dir():
+        raise FileNotFoundError(f"controller output directory is missing: {args.output_dir}")
+    stage_functions = {
+        "short-distill": run_short_distill_stage,
+        "materialize-long": run_materialize_long_stage,
+        "long-distill": run_long_distill_stage,
+    }
+    report = stage_functions[args.stage](args.profile, args.gate_report, args.output_dir)
     print(json.dumps(report, indent=2, sort_keys=True), flush=True)
     return 0
 

@@ -10,6 +10,7 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from project01_student_config import StudentArchitecture
 
@@ -40,9 +41,11 @@ class VarlenAttentionMetadata:
         values = self.cu_seqlens.detach().cpu().tolist()
         if values[0] != 0 or values[-1] != token_count:
             raise ValueError("cu_seqlens must start at zero and end at token_count")
-        if any(right <= left for left, right in zip(values, values[1:])):
-            raise ValueError("cu_seqlens must be strictly increasing")
+        if any(right < left for left, right in zip(values, values[1:])):
+            raise ValueError("cu_seqlens must be nondecreasing")
         actual_max = max(right - left for left, right in zip(values, values[1:]))
+        if actual_max == 0:
+            raise ValueError("cu_seqlens must contain at least one positive-length sequence")
         if self.max_seqlen != actual_max:
             raise ValueError(f"max_seqlen must be {actual_max}, got {self.max_seqlen}")
 
@@ -281,7 +284,9 @@ class Project01Student(nn.Module):
             architecture.hidden_size,
             dtype=torch.bfloat16,
         )
-        pattern = ["sliding", "sliding", "full"] * 5
+        pattern = (["sliding", "sliding", "full"] * 5)[: architecture.layers]
+        if len(pattern) != architecture.layers:
+            raise ValueError("student architecture cannot exceed the 15-layer teacher pull-down")
         self.blocks = nn.ModuleList(
             Project01Block(
                 architecture,
@@ -324,6 +329,7 @@ class Project01Student(nn.Module):
         attention_metadata: VarlenAttentionMetadata,
         *,
         return_logits: bool = True,
+        activation_checkpointing: bool = False,
     ) -> StudentOutput:
         if input_ids.ndim != 1 or input_ids.dtype != torch.long:
             raise TypeError("input_ids must be one-dimensional int64")
@@ -333,7 +339,15 @@ class Project01Student(nn.Module):
         x = self.embedding(input_ids) * math.sqrt(self.architecture.hidden_size)
         layer_hidden: dict[int, torch.Tensor] = {}
         for layer_number, block in enumerate(self.blocks, start=1):
-            x = block(x, attention_metadata)
+            if activation_checkpointing and torch.is_grad_enabled():
+                x = checkpoint(
+                    block,
+                    x,
+                    attention_metadata,
+                    use_reentrant=False,
+                )
+            else:
+                x = block(x, attention_metadata)
             if layer_number < self.architecture.layers:
                 layer_hidden[layer_number] = x
         x = self.final_norm(x)

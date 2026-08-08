@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Explicit process-isolated CUDA gates for Project01 three-stage distillation."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import sys
+import time
+from pathlib import Path
+from typing import Sequence
+
+import torch
+
+from llama_cpp_gemma4_teacher import LlamaCppGemma4Teacher
+from project01_student_config import load_student_config, validate_runtime_inputs
+from project01_student_data import (
+    LogicalSequence,
+    RawTrainingStream,
+    ReasoningTrainingStream,
+    apply_sequence_budget,
+    pack_static_student_bucket,
+    pack_student_batch,
+)
+from project01_student_loss import chunked_project01_distillation_loss
+from project01_student_model import build_student
+from project01_teacher_logits import load_selected_teacher_embedding
+from project01_teacher_target_parquet import (
+    LongTeacherTargetRecord,
+    TeacherTargetShardMetadata,
+    read_teacher_target_shard_strict,
+    write_teacher_target_shard_atomic,
+)
+from train_project01_student import (
+    MIN_128K_GATE_TOKENS,
+    TokenCosineScheduler,
+    TokenWeightedGradientAccumulator,
+    _atomic_json,
+    _load_training_data_contracts,
+    _sha256_file,
+    assert_bf16_optimizer_moments,
+    build_optimizer,
+    collect_teacher_targets,
+    compile_student_buckets_strict,
+    iter_static_short_batches,
+    load_teacher_pca_bases,
+)
+
+
+def _base(config_path: Path, stage: str) -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "status": "running",
+        "stage": stage,
+        "config_sha256": _sha256_file(config_path),
+    }
+
+
+def _memory() -> dict[str, float]:
+    return {
+        "peak_allocated_mib": torch.cuda.max_memory_allocated() / 2**20,
+        "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2**20,
+    }
+
+
+def _student_backward(
+    config,
+    student,
+    compiled,
+    batch,
+    teacher_hidden,
+    teacher_logits,
+    valid_mask,
+    eligible_positions: int,
+):
+    optimizer = build_optimizer(student, config.optimizer)
+    scheduler = TokenCosineScheduler(
+        config.profile.total_tokens,
+        config.schedule.warmup_fraction,
+        config.optimizer.peak_lr,
+        config.schedule.final_lr_fraction,
+    )
+    accumulator = TokenWeightedGradientAccumulator(
+        parameters=tuple(student.parameters()),
+        optimizer=optimizer,
+        scheduler=scheduler,
+        grad_clip_norm=config.optimizer.grad_clip_norm,
+        global_eligible_tokens=scheduler.warmup_tokens,
+    )
+    output = compiled(batch)
+    if output.logits is not None:
+        raise RuntimeError("CUDA gate student constructed forbidden full logits")
+    real_tokens = valid_mask.numel()
+    loss = chunked_project01_distillation_loss(
+        teacher_hidden,
+        {layer: value[:real_tokens] for layer, value in output.layer_hidden.items()},
+        teacher_logits,
+        output.final_hidden[:real_tokens],
+        student.embedding.weight,
+        valid_mask,
+        chunk_size=2_048,
+        checkpoint_chunks=True,
+    )
+    step = accumulator.backward(
+        loss.total,
+        valid_positions=int(valid_mask.sum().item()),
+        eligible_positions=eligible_positions,
+    )
+    if step is None:
+        step = accumulator.force_partial_step()
+    if step is None:
+        raise RuntimeError("CUDA gate did not execute an optimizer step")
+    assert_bf16_optimizer_moments(optimizer)
+    torch.cuda.synchronize()
+    return loss, step
+
+
+def run_short(config_path: Path, workspace: Path) -> dict[str, object]:
+    config = load_student_config(config_path)
+    validate_runtime_inputs(config)
+    tokenizer, new_to_gemma, special_ids = _load_training_data_contracts(config)
+    raw = RawTrainingStream(
+        tokenizer,
+        new_to_gemma,
+        special_student_ids=special_ids,
+        target_eligible_positions=config.profile.raw_tokens,
+        corpus_root=config.paths.raw_corpus,
+    )
+    batch = next(
+        iter_static_short_batches(
+            raw,
+            phase="raw",
+            dummy_student_id=int(tokenizer.bos_id()),
+            dummy_teacher_id=int(new_to_gemma[int(tokenizer.bos_id())]),
+        )
+    )
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    student = build_student(config.architecture, device="cuda:0")
+    compiled = compile_student_buckets_strict(student)
+    pca_bases, _ = load_teacher_pca_bases(config.paths.teacher_pca, device="cuda:0")
+    selected_embedding = load_selected_teacher_embedding(
+        config.paths.teacher_gguf, new_to_gemma, device="cuda:0"
+    )
+    started = time.monotonic()
+    with LlamaCppGemma4Teacher(
+        config.paths.teacher_gguf,
+        n_ctx=8_192,
+        n_batch=4_096,
+        n_ubatch=512,
+        n_seq_max=1,
+    ) as teacher:
+        cuda_batch = batch.to("cuda:0")
+        targets = collect_teacher_targets(
+            teacher, cuda_batch, pca_bases, selected_embedding
+        )
+        loss, step = _student_backward(
+            config,
+            student,
+            compiled,
+            cuda_batch,
+            targets.projected_hidden,
+            targets.logits_8k,
+            cuda_batch.valid_loss_mask,
+            batch.eligible_positions,
+        )
+    return {
+        **_base(config_path, "short-distill"),
+        "status": "passed",
+        "physical_tokens": batch.student_ids.numel(),
+        "valid_positions": batch.valid_positions,
+        "total_loss": float(loss.total.detach().item()),
+        "gradient_norm": step.gradient_norm,
+        "elapsed_seconds": time.monotonic() - started,
+        **_memory(),
+    }
+
+
+def _near_128k_sequence(config, new_to_gemma) -> LogicalSequence:
+    stream = ReasoningTrainingStream(
+        config.paths.reasoning_corpus,
+        new_to_gemma,
+        required_eligible_positions=config.profile.reasoning_tokens,
+    )
+    remaining = config.profile.reasoning_tokens
+    for sequence in stream:
+        routed, taken = apply_sequence_budget(
+            sequence, remaining_eligible_budget=remaining
+        )
+        remaining -= taken
+        if len(routed.student_ids) >= MIN_128K_GATE_TOKENS:
+            return routed
+        if remaining == 0:
+            break
+    raise RuntimeError(
+        f"reasoning reservoir contains no complete trajectory with at least "
+        f"{MIN_128K_GATE_TOKENS} tokens"
+    )
+
+
+def run_materialize(config_path: Path, workspace: Path) -> dict[str, object]:
+    config = load_student_config(config_path)
+    validate_runtime_inputs(config)
+    _tokenizer, new_to_gemma, _special_ids = _load_training_data_contracts(config)
+    sequence = _near_128k_sequence(config, new_to_gemma)
+    batch = pack_student_batch(
+        [sequence],
+        phase="reasoning",
+        max_tokens=131_072,
+        remaining_eligible_budget=sequence.eligible_count,
+    )
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    pca_bases, _ = load_teacher_pca_bases(config.paths.teacher_pca, device="cuda:0")
+    selected_embedding = load_selected_teacher_embedding(
+        config.paths.teacher_gguf, new_to_gemma, device="cuda:0"
+    )
+    started = time.monotonic()
+    with LlamaCppGemma4Teacher(
+        config.paths.teacher_gguf,
+        n_ctx=131_072,
+        n_batch=4_096,
+        n_ubatch=512,
+        n_seq_max=1,
+    ) as teacher:
+        cuda_batch = batch.to("cuda:0")
+        targets = collect_teacher_targets(
+            teacher, cuda_batch, pca_bases, selected_embedding
+        )
+        record = LongTeacherTargetRecord(
+            physical_row_index=sequence.physical_row or 0,
+            student_ids=cuda_batch.student_ids.to(torch.int32),
+            teacher_ids=cuda_batch.teacher_ids.to(torch.int32),
+            valid_loss_mask=cuda_batch.valid_loss_mask,
+            eligible_mask=cuda_batch.eligible_mask,
+            projected_hidden=targets.projected_hidden,
+            logits_8k=targets.logits_8k,
+        )
+        metadata = write_teacher_target_shard_atomic(
+            workspace / "near-128k.parquet", record
+        )
+        peak = _memory()
+    result = {
+        **_base(config_path, "materialize-long"),
+        "status": "passed",
+        "physical_row_index": record.physical_row_index,
+        "physical_tokens": record.token_count,
+        "eligible_positions": record.eligible_count,
+        "target_metadata": dataclasses.asdict(metadata),
+        "elapsed_seconds": time.monotonic() - started,
+        **peak,
+    }
+    _atomic_json(workspace / "target_metadata.json", result)
+    return result
+
+
+def run_long(config_path: Path, workspace: Path) -> dict[str, object]:
+    config = load_student_config(config_path)
+    validate_runtime_inputs(config)
+    tokenizer, new_to_gemma, _special_ids = _load_training_data_contracts(config)
+    materialize = json.loads((workspace / "target_metadata.json").read_text())
+    metadata = TeacherTargetShardMetadata(**materialize["target_metadata"])
+    record = read_teacher_target_shard_strict(
+        workspace / metadata.filename, expected_metadata=metadata
+    )
+    sequence = LogicalSequence(
+        student_ids=tuple(record.student_ids.tolist()),
+        teacher_ids=tuple(record.teacher_ids.tolist()),
+        eligible_mask=tuple(record.eligible_mask.tolist()),
+        valid_loss_mask=tuple(record.valid_loss_mask.tolist()),
+        physical_row=record.physical_row_index,
+    )
+    batch = pack_static_student_bucket(
+        [sequence],
+        phase="reasoning",
+        remaining_eligible_budget=record.eligible_count,
+        dummy_student_id=int(tokenizer.bos_id()),
+        dummy_teacher_id=int(new_to_gemma[int(tokenizer.bos_id())]),
+    )
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    student = build_student(config.architecture, device="cuda:0")
+    compiled = compile_student_buckets_strict(student)
+    started = time.monotonic()
+    loss, step = _student_backward(
+        config,
+        student,
+        compiled,
+        batch.to("cuda:0"),
+        dict(record.projected_hidden),
+        record.logits_8k,
+        record.valid_loss_mask,
+        record.eligible_count,
+    )
+    return {
+        **_base(config_path, "long-distill"),
+        "status": "passed",
+        "physical_tokens": record.token_count,
+        "valid_positions": int(record.valid_loss_mask.sum().item()),
+        "total_loss": float(loss.total.detach().item()),
+        "gradient_norm": step.gradient_norm,
+        "elapsed_seconds": time.monotonic() - started,
+        **_memory(),
+    }
+
+
+def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", choices=("short", "materialize", "long"), required=True)
+    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--workspace", type=Path, required=True)
+    parser.add_argument("--report", type=Path, required=True)
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_cli(sys.argv[1:] if argv is None else argv)
+    args.workspace.mkdir(parents=True, exist_ok=True)
+    functions = {"short": run_short, "materialize": run_materialize, "long": run_long}
+    report = _base(args.profile, args.stage)
+    try:
+        report = functions[args.stage](args.profile, args.workspace)
+        _atomic_json(args.report, report)
+        print(json.dumps(report, sort_keys=True), flush=True)
+        return 0
+    except BaseException as error:
+        report.update(
+            status="failed",
+            error_type=type(error).__name__,
+            error=str(error),
+        )
+        _atomic_json(args.report, report)
+        raise
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

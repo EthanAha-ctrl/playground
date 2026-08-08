@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import torch
 
 from project01_teacher_target_fp8 import (
     ScaledFP8Tensor,
+    _validate_fp8_values_finite_chunked,
     quantize_teacher_target_fp8,
 )
 
 
 class TeacherTargetFP8Tests(unittest.TestCase):
+    def test_fp8_finite_validation_is_chunked_and_detects_sentinel(self) -> None:
+        raw = torch.zeros(10, dtype=torch.uint8)
+        with mock.patch("torch.any", wraps=torch.any) as any_call:
+            _validate_fp8_values_finite_chunked(raw, chunk_elements=3)
+        self.assertEqual(any_call.call_count, 4)
+        self.assertTrue(all(call.args[0].numel() <= 3 for call in any_call.call_args_list))
+
+        raw[7] = 0x7F
+        with self.assertRaisesRegex(FloatingPointError, "non-finite"):
+            _validate_fp8_values_finite_chunked(raw, chunk_elements=3)
+
     def test_quantize_uses_fp8_values_and_one_bf16_scale_per_row(self) -> None:
         source = torch.tensor(
             [[-3.0, -0.5, 0.0, 2.0], [0.125, 1.0, 4.0, 9.0]],

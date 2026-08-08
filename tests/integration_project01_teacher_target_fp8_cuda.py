@@ -106,6 +106,8 @@ class TeacherTargetFP8CudaIntegration(unittest.TestCase):
             self.assertIsInstance(target, ScaledFP8Tensor)
             self.assertEqual(target.values.dtype, FP8_DTYPE)
             self.assertEqual(target.scales.dtype, torch.bfloat16)
+            self.assertFalse(target.values.is_inference())
+            self.assertFalse(target.scales.is_inference())
         storage_bytes = sum(
             target.values.numel() * target.values.element_size()
             + target.scales.numel() * target.scales.element_size()
