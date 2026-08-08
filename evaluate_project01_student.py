@@ -53,17 +53,18 @@ REQUIRED_METRIC_FIELDS = frozenset(
         "phase",
         "global_eligible_tokens",
         "total_loss",
-        "hidden_ce",
         "output_kd",
+        "teacher_entropy",
+        "student_entropy",
         "learning_rate",
         "gradient_norm",
         "top1_agreement",
         "tokens_per_second",
         "gpu_memory_reserved_mib",
-        "embedding_changed_fraction",
     }
-    | {f"hidden_layer_{layer}_ce" for layer in range(1, 16)}
 )
+RAW_MSE_OBJECTIVE = "raw_projected_hidden_mse_v1"
+CHANNEL_CE_BASELINE_OBJECTIVE = "hidden_channel_ce_v1"
 
 
 def _finite_mean(values: Sequence[float], label: str) -> float:
@@ -77,7 +78,8 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
         raise ValueError("evaluation records must not be empty")
     required = {
         "prompt_id",
-        "layer_hidden_ce",
+        "objective",
+        "layer_hidden_mse",
         "output_kd",
         "teacher_entropy",
         "student_entropy",
@@ -95,7 +97,11 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
         missing = required - set(record)
         if missing:
             raise ValueError(f"evaluation record {record_index} misses {sorted(missing)}")
-        layers = record["layer_hidden_ce"]
+        if record["objective"] != RAW_MSE_OBJECTIVE:
+            raise ValueError(
+                f"evaluation record {record_index} objective must be {RAW_MSE_OBJECTIVE!r}"
+            )
+        layers = record["layer_hidden_mse"]
         if not isinstance(layers, dict) or set(layers) != set(layer_values):
             raise ValueError(f"evaluation record {record_index} has an invalid layer map")
         for layer in layer_values:
@@ -115,14 +121,15 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
         )
     return {
         "schema_version": 1,
+        "objective": RAW_MSE_OBJECTIVE,
         "prompt_count": len(records),
-        "layer_hidden_ce": {
-            layer: _finite_mean(values, f"layer {layer} hidden CE")
+        "layer_hidden_mse": {
+            layer: _finite_mean(values, f"layer {layer} hidden MSE")
             for layer, values in layer_values.items()
         },
-        "mean_hidden_ce": _finite_mean(
+        "mean_hidden_mse": _finite_mean(
             [value for values in layer_values.values() for value in values],
-            "mean hidden CE",
+            "mean hidden MSE",
         ),
         "output_kd": _finite_mean([float(record["output_kd"]) for record in records], "output KD"),
         "teacher_entropy": _finite_mean(
@@ -169,6 +176,16 @@ def _read_metrics(path: Path) -> list[dict[str, Any]]:
         missing = REQUIRED_METRIC_FIELDS - set(row)
         if missing:
             raise RuntimeError(f"metrics row {index} misses fixed fields: {sorted(missing)}")
+    objectives = []
+    for index, row in enumerate(rows):
+        if row.get("objective") == RAW_MSE_OBJECTIVE and "hidden_mse" in row:
+            objectives.append(RAW_MSE_OBJECTIVE)
+        elif "objective" not in row and "hidden_ce" in row:
+            objectives.append(CHANNEL_CE_BASELINE_OBJECTIVE)
+        else:
+            raise RuntimeError(f"metrics row {index} has an invalid hidden objective schema")
+    if len(set(objectives)) != 1:
+        raise RuntimeError(f"mixed metric objectives are forbidden: {sorted(set(objectives))}")
     return rows
 
 
@@ -178,16 +195,29 @@ def render_summary_png(
     output_path: Path,
 ) -> None:
     rows = _read_metrics(metrics_path)
+    objective = (
+        RAW_MSE_OBJECTIVE if rows[0].get("objective") == RAW_MSE_OBJECTIVE
+        else CHANNEL_CE_BASELINE_OBJECTIVE
+    )
+    hidden_field = "hidden_mse" if objective == RAW_MSE_OBJECTIVE else "hidden_ce"
+    if evaluation_report.get("objective") != RAW_MSE_OBJECTIVE:
+        raise ValueError("evaluation report must declare the raw projected-hidden MSE objective")
+    if objective != RAW_MSE_OBJECTIVE:
+        raise RuntimeError("channel-CE baseline metrics require their frozen baseline evaluator")
     tokens = np.asarray([row["global_eligible_tokens"] for row in rows], dtype=np.float64)
     phase_boundary = next(
-        (tokens[index] for index, row in enumerate(rows) if row["phase"] == "reasoning"),
+        (
+            tokens[index]
+            for index, row in enumerate(rows)
+            if row["phase"] in {"short_reasoning", "long_reasoning", "reasoning"}
+        ),
         None,
     )
     fig, axes = plt.subplots(3, 3, figsize=(18, 13), constrained_layout=True)
     panels = (
-        ("Losses", ("total_loss", "hidden_ce", "output_kd")),
+        ("Losses", ("total_loss", hidden_field, "output_kd")),
         ("Learning rate", ("learning_rate",)),
-        ("Gradient / BF16 update", ("gradient_norm", "embedding_changed_fraction")),
+        ("Gradient norm", ("gradient_norm",)),
         ("Top-1 agreement", ("top1_agreement",)),
         ("Throughput", ("tokens_per_second",)),
         ("Reserved VRAM MiB", ("gpu_memory_reserved_mib",)),
@@ -201,12 +231,13 @@ def render_summary_png(
         axis.set_xlabel("eligible tokens")
         axis.grid(alpha=0.25)
         axis.legend(fontsize=8)
-    layer_axis = axes.flat[6]
-    for layer in range(1, 16):
-        layer_axis.plot(tokens, [row[f"hidden_layer_{layer}_ce"] for row in rows], linewidth=0.8)
-    layer_axis.set_title("15 hidden-channel CE curves")
-    layer_axis.set_xlabel("eligible tokens")
-    layer_axis.grid(alpha=0.25)
+    entropy_axis = axes.flat[6]
+    entropy_axis.plot(tokens, [row["teacher_entropy"] for row in rows], label="teacher_entropy")
+    entropy_axis.plot(tokens, [row["student_entropy"] for row in rows], label="student_entropy")
+    entropy_axis.set_title("Output entropy")
+    entropy_axis.set_xlabel("eligible tokens")
+    entropy_axis.grid(alpha=0.25)
+    entropy_axis.legend(fontsize=8)
 
     evaluation_axis = axes.flat[7]
     evaluation_axis.bar(
@@ -220,9 +251,9 @@ def render_summary_png(
     evaluation_axis.set_ylim(0, 1)
     evaluation_axis.set_title("Generation / output alignment")
     hidden_axis = axes.flat[8]
-    layer_report = evaluation_report["layer_hidden_ce"]
+    layer_report = evaluation_report["layer_hidden_mse"]
     hidden_axis.bar(range(1, 16), [layer_report[str(layer)] for layer in range(1, 16)])
-    hidden_axis.set_title("100-prompt hidden CE by layer")
+    hidden_axis.set_title("100-prompt raw hidden MSE by layer")
     hidden_axis.set_xlabel("student layer")
     output_path = Path(output_path)
     if output_path.exists():
@@ -403,7 +434,8 @@ def run_evaluation(
             records.append(
                 {
                     "prompt_id": prompt["id"],
-                    "layer_hidden_ce": {
+                    "objective": config.hidden_objective,
+                    "layer_hidden_mse": {
                         str(layer): float(value.detach().item())
                         for layer, value in enumerate(losses.hidden.per_layer, start=1)
                     },

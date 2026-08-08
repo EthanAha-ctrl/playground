@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping
 
 import torch
+from torch.utils.tensorboard import SummaryWriter
 
 
 CHECKPOINT_SCHEMA_VERSION = 2
@@ -21,12 +22,13 @@ METRIC_FIELDS = frozenset(
     {
         "step",
         "phase",
+        "objective",
         "global_eligible_tokens",
         "phase_eligible_tokens",
         "physical_tokens",
         "sequence_count",
         "total_loss",
-        "hidden_ce",
+        "hidden_mse",
         "output_kd",
         "teacher_entropy",
         "student_entropy",
@@ -42,8 +44,23 @@ METRIC_FIELDS = frozenset(
         "ffn_changed_fraction",
         "rmsnorm_changed_fraction",
     }
-    | {f"hidden_layer_{layer}_ce" for layer in range(1, 16)}
+    | {f"hidden_layer_{layer}_mse" for layer in range(1, 16)}
 )
+HIDDEN_OBJECTIVE = "raw_projected_hidden_mse_v1"
+TENSORBOARD_SCALARS = {
+    "loss/total": "total_loss",
+    "loss/hidden_mse": "hidden_mse",
+    "loss/output_kd": "output_kd",
+    "output/teacher_entropy": "teacher_entropy",
+    "output/student_entropy": "student_entropy",
+    "output/top1_agreement": "top1_agreement",
+    "optimization/learning_rate": "learning_rate",
+    "optimization/gradient_norm": "gradient_norm",
+    "performance/tokens_per_second": "tokens_per_second",
+    "memory/allocated_mib": "gpu_memory_allocated_mib",
+    "memory/reserved_mib": "gpu_memory_reserved_mib",
+    "progress/optimizer_step": "step",
+}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -311,14 +328,7 @@ class JsonlMetricWriter:
     def write(self, metrics: Mapping[str, Any]) -> None:
         if self._handle.closed:
             raise RuntimeError("metrics writer is closed")
-        unknown = set(metrics) - METRIC_FIELDS
-        if unknown:
-            raise ValueError(f"metrics contain unknown fields: {sorted(unknown)}")
-        for key, value in metrics.items():
-            if isinstance(value, float) and not math.isfinite(value):
-                raise FloatingPointError(f"metric {key!r} is non-finite: {value}")
-            if not isinstance(value, (str, int, float)) or isinstance(value, bool):
-                raise TypeError(f"metric {key!r} has unsupported value {value!r}")
+        _validate_metrics(metrics)
         self._handle.write(
             json.dumps(dict(metrics), sort_keys=True, separators=(",", ":")) + "\n"
         )
@@ -330,6 +340,62 @@ class JsonlMetricWriter:
             self._handle.close()
 
     def __enter__(self) -> "JsonlMetricWriter":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+def _validate_metrics(metrics: Mapping[str, Any]) -> None:
+    unknown = set(metrics) - METRIC_FIELDS
+    if unknown:
+        raise ValueError(f"metrics contain unknown fields: {sorted(unknown)}")
+    for key, value in metrics.items():
+        if isinstance(value, float) and not math.isfinite(value):
+            raise FloatingPointError(f"metric {key!r} is non-finite: {value}")
+        if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+            raise TypeError(f"metric {key!r} has unsupported value {value!r}")
+    if "objective" in metrics and metrics["objective"] != HIDDEN_OBJECTIVE:
+        raise ValueError(
+            f"metric objective must be {HIDDEN_OBJECTIVE!r}, got {metrics['objective']!r}"
+        )
+
+
+class TensorBoardMetricWriter:
+    def __init__(self, log_dir: Path) -> None:
+        self.log_dir = Path(log_dir)
+        self._writer = SummaryWriter(log_dir=str(self.log_dir), max_queue=1)
+        self._closed = False
+
+    def write(self, metrics: Mapping[str, Any]) -> None:
+        if self._closed:
+            raise RuntimeError("TensorBoard writer is closed")
+        _validate_metrics(metrics)
+        required = {"objective", "global_eligible_tokens"} | set(
+            TENSORBOARD_SCALARS.values()
+        )
+        missing = required - set(metrics)
+        if missing:
+            raise ValueError(f"TensorBoard metrics are missing fields: {sorted(missing)}")
+        if metrics["objective"] != HIDDEN_OBJECTIVE:
+            raise ValueError(
+                f"TensorBoard objective must be {HIDDEN_OBJECTIVE!r}, "
+                f"got {metrics['objective']!r}"
+            )
+        global_step = metrics["global_eligible_tokens"]
+        if not isinstance(global_step, int) or isinstance(global_step, bool) or global_step < 0:
+            raise TypeError("TensorBoard global_eligible_tokens must be a nonnegative integer")
+        for tag, field in TENSORBOARD_SCALARS.items():
+            self._writer.add_scalar(tag, metrics[field], global_step)
+        self._writer.flush()
+
+    def close(self) -> None:
+        if not self._closed:
+            self._writer.flush()
+            self._writer.close()
+            self._closed = True
+
+    def __enter__(self) -> "TensorBoardMetricWriter":
         return self
 
     def __exit__(self, *args: object) -> None:

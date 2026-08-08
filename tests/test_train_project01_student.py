@@ -20,6 +20,7 @@ from project01_student_data import (
     pack_static_student_bucket,
 )
 from train_project01_student import (
+    _write_optimizer_metric,
     _prepare_teacher_cpu_inputs,
     _split_teacher_cpu_sequences,
     _validate_compile_gate_metrics,
@@ -32,7 +33,9 @@ from train_project01_student import (
     load_teacher_pca_bases,
     TeacherTargets,
     TokenWeightedGradientAccumulator,
+    GradientStepResult,
 )
+from project01_student_loss import DistillationLossOutput, HiddenLossOutput, OutputKDLoss
 from project01_teacher_target_fp8 import quantize_teacher_target_fp8
 
 
@@ -49,6 +52,58 @@ class SchedulerTests(unittest.TestCase):
         self.assertLess(abs(after - before), 1e-10)
         self.assertEqual(scheduler.lr_at(0), 0.0)
         self.assertAlmostEqual(scheduler.lr_at(100_000_000), 3e-5)
+
+    def test_optimizer_metric_writes_identical_jsonl_and_tensorboard_payloads(self) -> None:
+        class CaptureWriter:
+            def __init__(self) -> None:
+                self.rows = []
+
+            def write(self, metrics) -> None:
+                self.rows.append(dict(metrics))
+
+        jsonl_writer = CaptureWriter()
+        tensorboard_writer = CaptureWriter()
+        loss = DistillationLossOutput(
+            total=torch.tensor(1.25),
+            hidden=HiddenLossOutput(
+                mean=torch.tensor(0.75),
+                per_layer=tuple(torch.tensor(0.75) for _ in range(15)),
+            ),
+            output=OutputKDLoss(
+                loss=torch.tensor(5.75),
+                teacher_entropy=torch.tensor(0.5),
+                student_entropy=torch.tensor(4.5),
+                top1_agreement=torch.tensor(0.25),
+            ),
+        )
+        step = GradientStepResult(
+            valid_positions=131_072,
+            eligible_positions=129_000,
+            learning_rate=3e-4,
+            gradient_norm=1.5,
+        )
+        with mock.patch("train_project01_student.time.monotonic", return_value=12.0), mock.patch(
+            "train_project01_student.torch.cuda.memory_allocated", return_value=800 * 2**20
+        ), mock.patch(
+            "train_project01_student.torch.cuda.memory_reserved", return_value=2400 * 2**20
+        ):
+            _write_optimizer_metric(
+                jsonl_writer,
+                tensorboard_writer,
+                objective="raw_projected_hidden_mse_v1",
+                step_number=7,
+                phase="short_raw",
+                step=step,
+                global_eligible_tokens=917_504,
+                loss=loss,
+                phase_eligible_tokens=917_504,
+                started=2.0,
+            )
+
+        self.assertEqual(jsonl_writer.rows, tensorboard_writer.rows)
+        self.assertEqual(jsonl_writer.rows[0]["objective"], "raw_projected_hidden_mse_v1")
+        self.assertEqual(jsonl_writer.rows[0]["hidden_mse"], 0.75)
+        self.assertNotIn("hidden_ce", jsonl_writer.rows[0])
 
     def test_scheduler_rejects_out_of_range_progress(self) -> None:
         scheduler = TokenCosineScheduler(100, 0.02, 3e-4, 0.1)

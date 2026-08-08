@@ -1,7 +1,9 @@
 # Project01 Student Distillation Design
 
-Date: 2026-08-06; two-pass revision approved 2026-08-07
-Status: approved three-process design; implementation in progress
+Date: 2026-08-06; two-pass revision approved 2026-08-07; raw-hidden-MSE and native-TensorBoard
+revision approved 2026-08-08
+Status: three-process runtime, raw projected-hidden MSE, and native TensorBoard implemented;
+replacement `local_100m` Phase 1 running from 2026-08-08
 
 ## Goal
 
@@ -120,17 +122,20 @@ For every layer and every real token position:
 
 ```python
 teacher_target = teacher_hidden_fp32 @ frozen_basis_fp32
-teacher_prob = softmax(teacher_target, dim=-1)
-student_log_prob = log_softmax(student_hidden.float(), dim=-1)
-layer_hidden_ce = mean(-sum(teacher_prob * student_log_prob, dim=-1))
-hidden_ce = mean(layer_hidden_ce for all 15 layers)
+layer_hidden_mse = mean(
+    (student_hidden.float() - teacher_target.float()) ** 2
+)
+hidden_mse = mean(layer_hidden_mse for all 15 layers)
 ```
 
-No mean subtraction, whitening, normalization, or temperature is applied to hidden targets.
+The mean covers valid token positions and all 768 projected channels. The 15 mapped layers have
+equal weight. No hidden-channel softmax, mean subtraction, whitening, normalization, temperature,
+cosine term, or auxiliary hidden loss is applied. This directly supervises the signed PCA
+coordinates, their scale, and the geometry consumed by the student's tied `E.T` output projection.
 
 Special tokens were excluded from PCA covariance fitting so that they did not influence the
 learned basis. Distillation is a separate operation: BOS, CONTROL, USER_DEFINED, channel, turn,
-and EOG positions all participate in hidden CE. Applying a frozen basis is a per-position linear
+and EOG positions all participate in hidden MSE. Applying a frozen basis is a per-position linear
 projection and does not refit PCA or mix token positions. Only padding/invalid positions are
 excluded.
 
@@ -172,7 +177,7 @@ positions. No ground-truth next-token CE, teacher argmax label, or full-vocabula
 The fixed total objective is:
 
 ```python
-total_loss = 0.9 * hidden_ce + 0.1 * output_kd
+total_loss = 0.9 * hidden_mse + 0.1 * output_kd
 ```
 
 The weights are constant across profiles and across the raw-to-reasoning phase transition.
@@ -247,9 +252,9 @@ decay to 10% of peak LR at completion. The phase transition is transparent to th
 Student parameters, gradients, Adam first moment, and Adam second moment are BF16. There are no
 FP32 master weights or GradScaler. Teacher hidden projection and direct 8K logit matmul use FP32.
 Detached teacher targets use per-row scaled FP8 E4M3FN for CUDA residency, host transport, and
-Parquet storage; scales use BF16. Only the active loss chunk is decoded to FP32. Teacher/student
-softmax/log-softmax, loss reduction, gradient-norm scalars, and diagnostics use FP32. No dtype
-fallback is allowed.
+Parquet storage; scales use BF16. Only the active loss chunk is decoded to FP32. Hidden
+subtraction, squaring, and reduction use FP32. Teacher/student output softmax/log-softmax,
+output-KD reduction, gradient-norm scalars, and diagnostics use FP32. No dtype fallback is allowed.
 
 The student owns one separately compiled callable for each fixed physical token bucket
 `8192,16384,32768,65536,131072`:
@@ -307,11 +312,51 @@ trajectory may overshoot. Missing scales, non-finite data, schema drift, checksu
 incomplete shards terminate immediately. The project explicitly accepts FP8 target quantization
 without a real-teacher FP32 numerical parity experiment.
 
+## Objective compatibility boundary
+
+The `local_100m` run launched from commit `e307ce133198d7874547b06ef0659283441ccba4`
+uses the previous hidden-channel-CE objective and writes the metric key `hidden_ce`. It continues
+unchanged as the baseline and must finish under the code already loaded by its running process.
+
+The active implementation uses the fixed objective identifier
+`raw_projected_hidden_mse_v1`, writes `hidden_mse`, changes the configuration/provenance hash, and
+requires new CPU/CUDA loss gates. It must refuse every channel-CE checkpoint for training resume.
+Evaluation may read both schemas only when it labels them as different objectives and never joins
+their loss curves as one run.
+
 ## Checkpoints, observability, and acceptance
 
 Every optimizer step emits JSONL containing phase, cumulative eligible tokens, total loss, hidden
-CE, output KD, teacher/student output entropy, 8K top-1 agreement, LR, gradient norm, throughput,
-and allocated/reserved VRAM.
+MSE, output KD, teacher/student output entropy, 8K top-1 agreement, LR, gradient norm, throughput,
+and allocated/reserved VRAM. JSONL remains the exact machine-readable record.
+
+Every formal training process also owns a native PyTorch `SummaryWriter`. No sidecar, JSONL tailer,
+environment-variable toggle, or disabled fallback exists. Event files live at the fixed path
+`<output-dir>/tensorboard/`; Stage 1 and Stage 3 may create separate event files in that directory
+and use cumulative eligible tokens as TensorBoard `global_step`, preserving one continuous token
+axis across process boundaries. Stage 2 has no optimizer metrics and writes no training events.
+
+Required TensorBoard scalar tags are:
+
+```text
+loss/total
+loss/hidden_mse
+loss/output_kd
+output/teacher_entropy
+output/student_entropy
+output/top1_agreement
+optimization/learning_rate
+optimization/gradient_norm
+performance/tokens_per_second
+memory/allocated_mib
+memory/reserved_mib
+progress/optimizer_step
+```
+
+The formal trainer imports TensorBoard support before allocating the model and opens the writer
+before entering the training loop. Missing support, an unwritable event directory, a non-finite
+scalar, or any event write/flush/close failure terminates the process. Each optimizer step flushes
+its scalars. Gate-only commands do not create TensorBoard files.
 
 Atomic stage checkpoints contain the model, BF16 Adam moments, scheduler, global counters, phase,
 exact data cursor, and provenance hashes. `short-raw`, `short-complete`, and `long-complete`
@@ -331,13 +376,15 @@ Repository validation and the process-isolated pre-training gate cover:
   backward/AdamW child process;
 - BF16 parameter updates.
 
-Latest passing gate: `reports/project01_student_three_stage_cuda_gate.json`, config SHA-256
+The channel-CE baseline's latest passing gate is
+`reports/project01_student_three_stage_cuda_gate.json`, config SHA-256
 `c0669e2cd51768e7a449ccb9cba5c225f9477feb88b5f5e5b62a0d192e66d5de`. It verified 8,192-token
 short distillation and a 130,236-token complete long trajectory in both teacher-only and
 teacher-free processes.
 
-After the local 100M run, the fixed 100 prompts measure layerwise hidden CE, output KD, entropy,
-top-k overlap, and termination. The student also performs autoregressive generation with its 8K
+After the local 100M baseline run, the fixed 100 prompts measure layerwise hidden loss under its
+declared objective, output KD, entropy, top-k overlap, and termination. The student also performs
+autoregressive generation with its 8K
 tokenizer. Generated reasoning/channel/turn/EOG structure and text are saved for manual review.
 The server profile never starts automatically. Unusable or garbled generation fails the local
 acceptance decision even when hidden loss is low.

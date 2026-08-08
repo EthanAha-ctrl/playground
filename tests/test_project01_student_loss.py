@@ -7,10 +7,10 @@ from unittest import mock
 
 import torch
 
+import project01_student_loss
 from project01_student_loss import (
     chunked_project01_distillation_loss,
     combine_losses,
-    hidden_channel_ce,
     output_logit_kd,
     project01_distillation_loss,
 )
@@ -117,9 +117,42 @@ class StudentLossTests(unittest.TestCase):
         mask = torch.tensor([True, True, False])
         teacher = {2 * i: torch.randn(3, 7) for i in range(1, 16)}
         student = {i: torch.randn(3, 7, requires_grad=True) for i in range(1, 16)}
-        result = hidden_channel_ce(teacher, student, mask)
+        result = project01_student_loss.hidden_projected_mse(teacher, student, mask)
         torch.testing.assert_close(result.mean, torch.stack(result.per_layer).mean())
         self.assertEqual(len(result.per_layer), 15)
+
+    def test_hidden_projected_mse_matches_literal_valid_position_mean(self) -> None:
+        mask = torch.tensor([True, False, True])
+        teacher_layer = torch.tensor(
+            [[1.0, 2.0], [100.0, 100.0], [-1.0, 3.0]],
+            dtype=torch.float32,
+        )
+        student_layer = torch.tensor(
+            [[2.0, 4.0], [-100.0, -100.0], [1.0, 2.0]],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        teacher = {2 * layer: teacher_layer.clone() for layer in range(1, 16)}
+        student = {layer: student_layer.clone() for layer in range(1, 16)}
+
+        result = project01_student_loss.hidden_projected_mse(teacher, student, mask)
+
+        # Valid-token squared errors are [1, 4] and [4, 1]: mean = 2.5.
+        torch.testing.assert_close(result.mean, torch.tensor(2.5))
+        for layer_loss in result.per_layer:
+            torch.testing.assert_close(layer_loss, torch.tensor(2.5))
+
+    def test_hidden_projected_mse_penalizes_common_channel_shift(self) -> None:
+        mask = torch.tensor([True])
+        teacher = {2 * layer: torch.zeros(1, 4) for layer in range(1, 16)}
+        student = {
+            layer: torch.full((1, 4), 3.0, requires_grad=True)
+            for layer in range(1, 16)
+        }
+
+        result = project01_student_loss.hidden_projected_mse(teacher, student, mask)
+
+        torch.testing.assert_close(result.mean, torch.tensor(9.0))
 
     def test_output_kd_matches_manual_soft_target_ce_and_backpropagates(self) -> None:
         teacher = torch.tensor([[2.0, 0.0, -1.0], [0.0, 1.0, 2.0]])
@@ -166,7 +199,7 @@ class StudentLossTests(unittest.TestCase):
             requires_grad=True,
         )
         mask = torch.tensor([True, True])
-        baseline_hidden = hidden_channel_ce(
+        baseline_hidden = project01_student_loss.hidden_projected_mse(
             teacher_hidden_fp32,
             student_hidden_fp32,
             mask,
@@ -190,7 +223,11 @@ class StudentLossTests(unittest.TestCase):
             for layer, value in teacher_hidden_fp32.items()
         }
         encoded_logits = quantize_teacher_target_fp8(teacher_logits_fp32)
-        fp8_hidden = hidden_channel_ce(encoded_hidden, student_hidden_fp8, mask).mean
+        fp8_hidden = project01_student_loss.hidden_projected_mse(
+            encoded_hidden,
+            student_hidden_fp8,
+            mask,
+        ).mean
         fp8_output = output_logit_kd(encoded_logits, student_logits_fp8, mask).loss
         fp8_total = combine_losses(fp8_hidden, fp8_output)
         fp8_total.backward()

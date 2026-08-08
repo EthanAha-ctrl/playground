@@ -77,6 +77,7 @@ class Project01StudentConfig:
     schedule: ScheduleConfig
     precision: PrecisionConfig
     paths: PathConfig
+    hidden_objective: str
     hidden_loss_weight: float
     output_kd_weight: float
     output_temperature: float
@@ -125,6 +126,21 @@ def load_student_config(path: Path) -> Project01StudentConfig:
     precision_payload = _mapping(payload["precision"], "precision")
     paths_payload = _mapping(payload["paths"], "paths")
     loss_payload = _mapping(payload["loss"], "loss")
+    _reject_unknown(
+        loss_payload,
+        frozenset({"hidden_objective", "hidden_weight", "output_kd_weight", "temperature"}),
+        "loss",
+    )
+    if set(loss_payload) != {
+        "hidden_objective",
+        "hidden_weight",
+        "output_kd_weight",
+        "temperature",
+    }:
+        raise ValueError(
+            "loss keys must be exactly "
+            "['hidden_objective', 'hidden_weight', 'output_kd_weight', 'temperature']"
+        )
 
     profile = TrainingProfile(**profile_payload)
     expected_budget = _PROFILE_BUDGETS.get(profile.name)
@@ -163,6 +179,12 @@ def load_student_config(path: Path) -> Project01StudentConfig:
         "precision",
     )
     paths = PathConfig(**{key: Path(value) for key, value in paths_payload.items()})
+    hidden_objective = str(loss_payload["hidden_objective"])
+    _require_exact(
+        hidden_objective,
+        "raw_projected_hidden_mse_v1",
+        "loss.hidden_objective",
+    )
     hidden_weight = float(loss_payload["hidden_weight"])
     output_weight = float(loss_payload["output_kd_weight"])
     temperature = float(loss_payload["temperature"])
@@ -174,6 +196,7 @@ def load_student_config(path: Path) -> Project01StudentConfig:
         schedule=schedule,
         precision=precision,
         paths=paths,
+        hidden_objective=hidden_objective,
         hidden_loss_weight=hidden_weight,
         output_kd_weight=output_weight,
         output_temperature=temperature,

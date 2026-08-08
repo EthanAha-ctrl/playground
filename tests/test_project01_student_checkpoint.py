@@ -11,6 +11,7 @@ import torch
 from project01_student_checkpoint import (
     CheckpointState,
     JsonlMetricWriter,
+    TensorBoardMetricWriter,
     TrainingCursor,
     UpdateStallGuard,
     changed_fraction,
@@ -166,9 +167,10 @@ class UpdateAndMetricsTests(unittest.TestCase):
                     {
                         "step": 1,
                         "phase": "raw",
+                        "objective": "raw_projected_hidden_mse_v1",
                         "global_eligible_tokens": 10,
                         "total_loss": 2.0,
-                        "hidden_ce": 2.1,
+                        "hidden_mse": 2.1,
                         "output_kd": 1.1,
                         "learning_rate": 3e-4,
                         "gradient_norm": 0.5,
@@ -179,6 +181,73 @@ class UpdateAndMetricsTests(unittest.TestCase):
                 with self.assertRaisesRegex(FloatingPointError, "non-finite"):
                     writer.write({"step": 2, "total_loss": float("nan")})
             self.assertEqual(len(path.read_text().splitlines()), 1)
+
+    def test_tensorboard_writer_emits_required_scalars_at_token_step(self) -> None:
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+        metrics = {
+            "step": 7,
+            "phase": "short_raw",
+            "objective": "raw_projected_hidden_mse_v1",
+            "global_eligible_tokens": 917_504,
+            "phase_eligible_tokens": 917_504,
+            "physical_tokens": 131_072,
+            "total_loss": 1.25,
+            "hidden_mse": 0.75,
+            "output_kd": 5.75,
+            "teacher_entropy": 0.5,
+            "student_entropy": 4.5,
+            "top1_agreement": 0.25,
+            "learning_rate": 3e-4,
+            "gradient_norm": 1.5,
+            "tokens_per_second": 2_000.0,
+            "elapsed_seconds": 10.0,
+            "gpu_memory_allocated_mib": 800.0,
+            "gpu_memory_reserved_mib": 2_400.0,
+        }
+        expected = {
+            "loss/total": 1.25,
+            "loss/hidden_mse": 0.75,
+            "loss/output_kd": 5.75,
+            "output/teacher_entropy": 0.5,
+            "output/student_entropy": 4.5,
+            "output/top1_agreement": 0.25,
+            "optimization/learning_rate": 3e-4,
+            "optimization/gradient_norm": 1.5,
+            "performance/tokens_per_second": 2_000.0,
+            "memory/allocated_mib": 800.0,
+            "memory/reserved_mib": 2_400.0,
+            "progress/optimizer_step": 7.0,
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            log_dir = Path(temporary) / "tensorboard"
+            with TensorBoardMetricWriter(log_dir) as writer:
+                writer.write(metrics)
+            accumulator = EventAccumulator(str(log_dir)).Reload()
+            self.assertEqual(set(accumulator.Tags()["scalars"]), set(expected))
+            for tag, expected_value in expected.items():
+                events = accumulator.Scalars(tag)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0].step, 917_504)
+                self.assertAlmostEqual(events[0].value, expected_value, places=6)
+
+    def test_tensorboard_writer_rejects_nonfinite_and_unwritable_log_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            invalid_path = root / "already-a-file"
+            invalid_path.write_text("x", encoding="utf-8")
+            with self.assertRaises(Exception):
+                TensorBoardMetricWriter(invalid_path)
+
+            with TensorBoardMetricWriter(root / "events") as writer:
+                with self.assertRaisesRegex(FloatingPointError, "non-finite"):
+                    writer.write(
+                        {
+                            "step": 1,
+                            "global_eligible_tokens": 10,
+                            "total_loss": float("nan"),
+                        }
+                    )
 
 
 if __name__ == "__main__":

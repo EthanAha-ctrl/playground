@@ -78,6 +78,7 @@ from preflight_project01_teacher_reasoning_prompts import load_special_student_i
 from project01_student_checkpoint import (
     CheckpointState,
     JsonlMetricWriter,
+    TensorBoardMetricWriter,
     TrainingCursor,
     load_checkpoint_strict,
     save_checkpoint_atomic,
@@ -818,8 +819,10 @@ def _save_stage_checkpoint(
 
 
 def _write_optimizer_metric(
-    writer: JsonlMetricWriter,
+    jsonl_writer: JsonlMetricWriter,
+    tensorboard_writer: TensorBoardMetricWriter,
     *,
+    objective: str,
     step_number: int,
     phase: str,
     step: GradientStepResult,
@@ -829,27 +832,28 @@ def _write_optimizer_metric(
     started: float,
 ) -> None:
     elapsed = time.monotonic() - started
-    writer.write(
-        {
-            "step": step_number,
-            "phase": phase,
-            "global_eligible_tokens": global_eligible_tokens,
-            "phase_eligible_tokens": phase_eligible_tokens,
-            "physical_tokens": step.valid_positions,
-            "total_loss": float(loss.total.detach().item()),
-            "hidden_ce": float(loss.hidden.mean.detach().item()),
-            "output_kd": float(loss.output.loss.detach().item()),
-            "teacher_entropy": float(loss.output.teacher_entropy.item()),
-            "student_entropy": float(loss.output.student_entropy.item()),
-            "top1_agreement": float(loss.output.top1_agreement.item()),
-            "learning_rate": step.learning_rate,
-            "gradient_norm": step.gradient_norm,
-            "tokens_per_second": global_eligible_tokens / max(elapsed, 1e-9),
-            "elapsed_seconds": elapsed,
-            "gpu_memory_allocated_mib": torch.cuda.memory_allocated() / 2**20,
-            "gpu_memory_reserved_mib": torch.cuda.memory_reserved() / 2**20,
-        }
-    )
+    metrics = {
+        "step": step_number,
+        "phase": phase,
+        "objective": objective,
+        "global_eligible_tokens": global_eligible_tokens,
+        "phase_eligible_tokens": phase_eligible_tokens,
+        "physical_tokens": step.valid_positions,
+        "total_loss": float(loss.total.detach().item()),
+        "hidden_mse": float(loss.hidden.mean.detach().item()),
+        "output_kd": float(loss.output.loss.detach().item()),
+        "teacher_entropy": float(loss.output.teacher_entropy.item()),
+        "student_entropy": float(loss.output.student_entropy.item()),
+        "top1_agreement": float(loss.output.top1_agreement.item()),
+        "learning_rate": step.learning_rate,
+        "gradient_norm": step.gradient_norm,
+        "tokens_per_second": global_eligible_tokens / max(elapsed, 1e-9),
+        "elapsed_seconds": elapsed,
+        "gpu_memory_allocated_mib": torch.cuda.memory_allocated() / 2**20,
+        "gpu_memory_reserved_mib": torch.cuda.memory_reserved() / 2**20,
+    }
+    jsonl_writer.write(metrics)
+    tensorboard_writer.write(metrics)
 
 
 def _train_short_batch(
@@ -960,7 +964,9 @@ def run_short_distill_stage(
         n_batch=4_096,
         n_ubatch=512,
         n_seq_max=1,
-    ) as teacher, JsonlMetricWriter(metrics_path) as metric_writer:
+    ) as teacher, JsonlMetricWriter(metrics_path) as metric_writer, TensorBoardMetricWriter(
+        output_dir / "tensorboard"
+    ) as tensorboard_writer:
         for batch in iter_static_short_batches(
             raw_stream,
             phase="raw",
@@ -983,6 +989,8 @@ def run_short_distill_stage(
                 assert_bf16_optimizer_moments(optimizer)
                 _write_optimizer_metric(
                     metric_writer,
+                    tensorboard_writer,
+                    objective=config.hidden_objective,
                     step_number=optimizer_steps,
                     phase="short_raw",
                     step=step,
@@ -999,6 +1007,8 @@ def run_short_distill_stage(
             assert_bf16_optimizer_moments(optimizer)
             _write_optimizer_metric(
                 metric_writer,
+                tensorboard_writer,
+                objective=config.hidden_objective,
                 step_number=optimizer_steps,
                 phase="short_raw",
                 step=partial,
@@ -1057,6 +1067,8 @@ def run_short_distill_stage(
                 assert_bf16_optimizer_moments(optimizer)
                 _write_optimizer_metric(
                     metric_writer,
+                    tensorboard_writer,
+                    objective=config.hidden_objective,
                     step_number=optimizer_steps,
                     phase="short_reasoning",
                     step=step,
@@ -1098,6 +1110,8 @@ def run_short_distill_stage(
             assert_bf16_optimizer_moments(optimizer)
             _write_optimizer_metric(
                 metric_writer,
+                tensorboard_writer,
+                objective=config.hidden_objective,
                 step_number=optimizer_steps,
                 phase="short_reasoning",
                 step=partial,
@@ -1392,7 +1406,9 @@ def run_long_distill_stage(
     started = time.monotonic()
     last_loss: DistillationLossOutput | None = None
     last_physical_row = state.cursor.reasoning_physical_row
-    with JsonlMetricWriter(metrics_path, resume=True) as metric_writer:
+    with JsonlMetricWriter(metrics_path, resume=True) as metric_writer, TensorBoardMetricWriter(
+        output_dir / "tensorboard"
+    ) as tensorboard_writer:
         for shard in targets.shards:
             record = read_teacher_target_shard_strict(
                 target_dir / shard.filename,
@@ -1443,6 +1459,8 @@ def run_long_distill_stage(
                 assert_bf16_optimizer_moments(optimizer)
                 _write_optimizer_metric(
                     metric_writer,
+                    tensorboard_writer,
+                    objective=config.hidden_objective,
                     step_number=optimizer_steps,
                     phase="long_reasoning",
                     step=step,
@@ -1461,6 +1479,8 @@ def run_long_distill_stage(
             assert_bf16_optimizer_moments(optimizer)
             _write_optimizer_metric(
                 metric_writer,
+                tensorboard_writer,
+                objective=config.hidden_objective,
                 step_number=optimizer_steps,
                 phase="long_reasoning",
                 step=partial,

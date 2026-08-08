@@ -18,7 +18,8 @@ def fake_records() -> list[dict[str, object]]:
     return [
         {
             "prompt_id": index,
-            "layer_hidden_ce": {str(layer): 1.0 + layer / 100 for layer in range(1, 16)},
+            "objective": "raw_projected_hidden_mse_v1",
+            "layer_hidden_mse": {str(layer): 1.0 + layer / 100 for layer in range(1, 16)},
             "output_kd": 2.0,
             "teacher_entropy": 1.5,
             "student_entropy": 1.7,
@@ -38,7 +39,8 @@ class EvaluationReportTests(unittest.TestCase):
         report = build_evaluation_report(fake_records())
         self.assertTrue(
             {
-                "layer_hidden_ce",
+                "objective",
+                "layer_hidden_mse",
                 "output_kd",
                 "teacher_entropy",
                 "student_entropy",
@@ -68,23 +70,60 @@ class EvaluationReportTests(unittest.TestCase):
                 row = {
                     "step": step,
                     "phase": phase,
+                    "objective": "raw_projected_hidden_mse_v1",
                     "global_eligible_tokens": step * 10,
                     "total_loss": 2.0,
-                    "hidden_ce": 2.1,
+                    "hidden_mse": 2.1,
                     "output_kd": 1.1,
+                    "teacher_entropy": 0.5,
+                    "student_entropy": 4.5,
                     "learning_rate": 3e-4,
                     "gradient_norm": 0.5,
                     "top1_agreement": 0.2,
                     "tokens_per_second": 100.0,
                     "gpu_memory_reserved_mib": 1000.0,
-                    "embedding_changed_fraction": 0.1,
                 }
-                row.update({f"hidden_layer_{layer}_ce": 2.0 for layer in range(1, 16)})
+                row.update({f"hidden_layer_{layer}_mse": 2.0 for layer in range(1, 16)})
                 rows.append(row)
             metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
             output = root / "summary.png"
             render_summary_png(metrics, build_evaluation_report(fake_records()), output)
             self.assertGreater(output.stat().st_size, 1000)
+
+    def test_summary_png_rejects_mixed_hidden_objectives(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            metrics = root / "metrics.jsonl"
+            common = {
+                "step": 1,
+                "phase": "short_raw",
+                "global_eligible_tokens": 10,
+                "total_loss": 2.0,
+                "output_kd": 1.1,
+                "teacher_entropy": 0.5,
+                "student_entropy": 4.5,
+                "learning_rate": 3e-4,
+                "gradient_norm": 0.5,
+                "top1_agreement": 0.2,
+                "tokens_per_second": 100.0,
+                "gpu_memory_reserved_mib": 1000.0,
+            }
+            rows = [
+                {
+                    **common,
+                    "objective": "raw_projected_hidden_mse_v1",
+                    "hidden_mse": 2.1,
+                    **{f"hidden_layer_{layer}_mse": 2.0 for layer in range(1, 16)},
+                },
+                {**common, "step": 2, "hidden_ce": 2.1},
+            ]
+            metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with self.assertRaisesRegex(RuntimeError, "mixed metric objectives"):
+                render_summary_png(
+                    metrics,
+                    build_evaluation_report(fake_records()),
+                    root / "summary.png",
+                )
 
 
 if __name__ == "__main__":

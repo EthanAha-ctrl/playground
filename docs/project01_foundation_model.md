@@ -152,12 +152,13 @@ pretrain_seq_len: 2048
 - `num_attention_heads=12` and `num_key_value_heads=6` preserve the Gemma-style `2:1` GQA ratio.
 
 ```text
-sanity run:     350,000,000 student tokens
+local sanity run:  100,000,000 student tokens
+server run:        350,000,000 student tokens
 full first run: 10,000,000,000 student tokens
-objective:      prefill hidden-sequence channel CE
+objective:       prefill raw projected-hidden MSE + retained-vocabulary output KD
 ```
 
-两个训练规模使用相同的 prefill distillation objective。训练 token budget 在 fixed-block packing
+三个训练规模使用相同的 prefill distillation objective。训练 token budget 在 fixed-block packing
 之后按有效 student token positions 计数。
 
 ## 5. Distillation Plan
@@ -171,7 +172,7 @@ GGUF QAT Q4_0 weights
 -> llama.cpp CUDA teacher runtime on RTX 6000 Ada
 -> Project01 wrapper exposes teacher hidden buffers on CUDA
 -> frozen teacher PCA projects 2816 -> 768 on CUDA
--> per-token channel CE compares teacher and student hidden sequences
+-> per-token raw MSE compares projected teacher and student hidden sequences
 -> PyTorch W4A32 / WFP16A32 / W4ABF16 references guard numeric drift
 -> student loss consumes CUDA tensors directly
 ```
@@ -344,7 +345,8 @@ Student tokenizer 是 Gemma tokenizer 的 `8k` 英文子集，并保留 `student
 teacher_input_ids = new_to_gemma[student_input_ids]
 ```
 
-Gemma hidden size 是 `2816`，student hidden size 是 `768`，不能直接做 MSE。
+Gemma raw hidden size 是 `2816`，student hidden size 是 `768`，两者不能在原始空间直接做 MSE。
+Frozen PCA 将 teacher hidden 投影到 `768` 维后，两边处于同一坐标宽度，可以直接计算 raw MSE。
 `teacher_pca` 是离线预计算并冻结的。当前 aggressive PCA population 固定分为两个按实际
 eligible count 合并的 strata：
 
@@ -447,7 +449,7 @@ rank collapse、NaN/Inf 或 conditioning 问题。
 的 `lambda_1 / lambda_768` 范围为 `179` 至 `14,420`。这些 covariance condition numbers 描述
 hidden variance 的动态范围；它们不会改变正交 basis 的 condition number。当前 frozen transform
 保持 `hidden @ basis`，不做 whitening，因此 768 个 projected channels 的 variance 仍然不均匀。
-后续 per-token channel CE 必须显式监控高方差方向是否支配 loss；不得静默加入 whitening、
+后续 per-token raw hidden MSE 必须显式监控高方差方向是否支配 loss；不得静默加入 whitening、
 temperature 或 channel normalization。
 
 top-768 explained variance 随 layer 明显下降：
@@ -476,26 +478,24 @@ reasoning-only 或 300M/50M PCA checkpoint 都不兼容，禁止 resume 或合�
 
 蒸馏使用相同 input sequence 的 teacher/student manifold transformation。对应层固定为
 `teacher layer 2i -> student layer i`。teacher hidden 经过 frozen PCA basis 投影到 768 维，
-每层计算 per-token channel soft-target CE，15 层等权平均：
+每层直接计算 projected coordinate MSE，15 层等权平均：
 
 ```python
 teacher_h_768 = teacher_h_2816 @ teacher_pca[layer]
-teacher_prob = softmax(teacher_h_768.float(), dim=-1)
-student_log_prob = log_softmax(student_h_768.float(), dim=-1)
-loss_per_token = -(teacher_prob * student_log_prob).sum(dim=-1)
-loss_layer = masked_mean(loss_per_token, valid_loss_mask)
-hidden_ce = mean(loss_layer for each of the 15 mapped layers)
+difference = student_h_768.float() - teacher_h_768.float()
+loss_layer = masked_mean(difference.square().mean(dim=-1), valid_loss_mask)
+hidden_mse = mean(loss_layer for each of the 15 mapped layers)
 ```
 
 PCA covariance fitting 使用保存的 per-layer mean 做中心化统计。蒸馏 forward 固定直接计算
 `teacher_hidden @ teacher_pca`，不减去该 mean。PCA artifact 保存 FP64 mean、eigenvalues 和
 basis；训练时 frozen basis 显式转换为 CUDA FP32。PCA 拟合时排除 special tokens；蒸馏时 BOS、
-channel、turn、EOG 等所有真实 special-token positions 都参与 hidden CE 和 output KD。
+channel、turn、EOG 等所有真实 special-token positions 都参与 hidden MSE 和 output KD。
 
 ```text
-CE axis: 768 hidden channels
-normalization before softmax: none
-temperature: 1.0
+MSE axis: 768 projected hidden coordinates
+hidden softmax: none
+hidden normalization/whitening/centering: none
 teacher gradient: detached
 valid positions: every real position before the exact budget cutoff
 ```
@@ -507,7 +507,7 @@ tokenizer mapping 提供精确的 `new_to_gemma[8000]`。teacher output head 只
 teacher_logits_8k = teacher_final_hidden @ teacher_embedding[new_to_gemma].T
 teacher_logits_8k = tanh(teacher_logits_8k / 30.0) * 30.0
 output_kd = soft_target_cross_entropy(teacher_logits_8k, student_logits_8k)
-total_loss = 0.9 * hidden_ce + 0.1 * output_kd
+total_loss = 0.9 * hidden_mse + 0.1 * output_kd
 ```
 
 该 direct 8K 结果必须通过 full 262K logits 后 gather 的数值等价 gate。训练不添加 next-token
@@ -542,10 +542,11 @@ packing，`cu_seqlens` 阻止跨文档 attention，每条 logical sequence 的 p
    不使用 detached KV，不重置 optimizer，不重新 warmup。
 
 Teacher projection 和 direct 8K logit matmul 保持 FP32。它们产生的常驻、host 和磁盘
-teacher targets 统一使用 per-row scaled FP8 E4M3FN，scale 使用 BF16。计算 hidden CE
-和 output KD 时只将当前 loss chunk 解码为 FP32；softmax、log-softmax 和 reduction
-保持 FP32。项目明确接受 scaled-FP8 target quantization，不执行真实 teacher-target FP32
-numerical parity experiment；non-finite data、scale、schema 或 checksum 不匹配立即终止。
+teacher targets 统一使用 per-row scaled FP8 E4M3FN，scale 使用 BF16。计算 hidden MSE
+和 output KD 时只将当前 loss chunk 解码为 FP32；hidden subtraction/square/reduction 以及
+output softmax/log-softmax/reduction 保持 FP32。项目明确接受 scaled-FP8 target quantization，
+不执行真实 teacher-target FP32 numerical parity experiment；non-finite data、scale、schema 或
+checksum 不匹配立即终止。
 
 固定 profiles：
 
@@ -575,11 +576,37 @@ CUDA gate: .venv/bin/python train_project01_student.py --profile <config> --gate
 formal controller: .venv/bin/python run_project01_student_100m.py --profile <config> --gate-report <json> --output-dir <new-dir>
 ```
 
-当前 runtime 已实现并验证上述 three-process 合约。Passing gate 位于
+当前 runtime 已实现并验证 three-process 合约。Commit
+`e307ce133198d7874547b06ef0659283441ccba4` 启动的旧 `local_100m` 使用
+hidden-channel-CE objective 和 `hidden_ce` metrics key；该进程已停止，artifact 原样保留为
+baseline。当前 raw projected-hidden MSE objective 固定标识为
+`raw_projected_hidden_mse_v1`，使用 `hidden_mse` metrics key，拥有独立的
+config/provenance hash，并拒绝从任何 channel-CE checkpoint 续训。
+
+现有 channel-CE baseline 的 passing gate 位于
 `reports/project01_student_three_stage_cuda_gate.json`：8K short child 通过；130,236-token
 teacher-only scaled-FP8 Parquet child 通过；teacher 进程退出并释放 GPU 后，matching
 130,236-token student-only activation-checkpointed backward/AdamW child 通过。Parent controller
 对任何 nonzero child、OOM、artifact mismatch 或 GPU 未释放状态立即终止。
+
+当前 formal trainer 在训练进程内部原生创建 PyTorch `SummaryWriter`；禁止 sidecar、JSONL
+tailer、环境变量开关和 disabled fallback。Event files 固定写入
+`<output-dir>/tensorboard/`，以 cumulative eligible tokens 作为 TensorBoard `global_step`。
+Stage 1 与 Stage 3 在同一目录中分别写 event file，Stage 2 不产生 optimizer metrics。
+JSONL 继续作为精确 machine-readable record。每个 optimizer step 同时记录并 flush：
+
+```text
+loss/total, loss/hidden_mse, loss/output_kd
+output/teacher_entropy, output/student_entropy, output/top1_agreement
+optimization/learning_rate, optimization/gradient_norm
+performance/tokens_per_second
+memory/allocated_mib, memory/reserved_mib
+progress/optimizer_step
+```
+
+TensorBoard dependency 缺失、event directory 不可写、scalar 非有限，或 event
+write/flush/close 失败时立即终止。Gate-only 不创建 events。已停止的 `e307ce1`
+baseline 没有 TensorBoard，只保留 `metrics.jsonl`。
 
 不蒸馏 teacher router 或 expert activation；backbone 只有 `1` 个普通 FFN expert。
 
@@ -900,7 +927,7 @@ runtime configuration: fixed source constants; environment overrides and CPU fal
 生成自然结束的完整 trajectory。trajectory 通过 student tokenizer 重放，再经 `new_to_gemma`
 构造位置完全对齐的 teacher IDs。
 
-对每条 teacher trajectory 记录 15 层 hidden-channel CE、8K output KD、teacher/student entropy、
+对每条 teacher trajectory 记录 15 层 raw projected-hidden MSE、8K output KD、teacher/student entropy、
 top-5 overlap 和 non-finite count。所有真实 positions 均参与，包括 special tokens。Student 另做
 greedy generation，记录 token IDs、decoded text、reasoning/channel/turn markers、自然终止状态和
 长度；乱码或无法结束不能由良好的 hidden loss 掩盖。

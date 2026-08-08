@@ -33,6 +33,10 @@ class StudentConfigTests(unittest.TestCase):
                 self.assertEqual(config.hidden_loss_weight, 0.9)
                 self.assertEqual(config.output_kd_weight, 0.1)
                 self.assertEqual(config.output_temperature, 1.0)
+                self.assertEqual(
+                    config.hidden_objective,
+                    "raw_projected_hidden_mse_v1",
+                )
                 self.assertEqual(config.optimizer.name, "AdamW")
                 self.assertEqual(config.precision.parameter_dtype, "bfloat16")
 
@@ -41,9 +45,32 @@ class StudentConfigTests(unittest.TestCase):
         cases = (
             ("unknown root key", {**payload, "mystery": 1}, "unknown keys"),
             (
+                "missing hidden objective",
+                {
+                    **payload,
+                    "loss": {
+                        key: value
+                        for key, value in payload["loss"].items()
+                        if key != "hidden_objective"
+                    },
+                },
+                "loss keys must be exactly",
+            ),
+            (
                 "wrong optimizer",
                 {**payload, "optimizer": {**payload["optimizer"], "name": "Muon"}},
                 "optimizer.name must be AdamW",
+            ),
+            (
+                "stale hidden objective",
+                {
+                    **payload,
+                    "loss": {
+                        **payload["loss"],
+                        "hidden_objective": "hidden_channel_ce_v1",
+                    },
+                },
+                "loss.hidden_objective must be 'raw_projected_hidden_mse_v1'",
             ),
         )
         for label, invalid, message in cases:

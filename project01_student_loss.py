@@ -55,7 +55,7 @@ def _teacher_target_fp32(
     return materialized
 
 
-def hidden_channel_ce(
+def hidden_projected_mse(
     teacher_hidden: dict[int, torch.Tensor | ScaledFP8Tensor],
     student_hidden: dict[int, torch.Tensor],
     valid_mask: torch.Tensor,
@@ -83,9 +83,7 @@ def hidden_channel_ce(
                 f"{tuple(teacher.shape)} != {tuple(student.shape)}"
             )
         _validate_finite(f"student_hidden[{student_layer}]", student)
-        teacher_prob = torch.softmax(teacher.float(), dim=-1)
-        student_log_prob = torch.log_softmax(student.float(), dim=-1)
-        per_position = -(teacher_prob * student_log_prob).sum(dim=-1)
+        per_position = (student.float() - teacher).square().mean(dim=-1)
         losses.append(per_position[valid_mask].mean())
     per_layer = tuple(losses)
     return HiddenLossOutput(mean=torch.stack(per_layer).mean(), per_layer=per_layer)
@@ -123,8 +121,8 @@ def output_logit_kd(
     )
 
 
-def combine_losses(hidden_ce: torch.Tensor, output_kd: torch.Tensor) -> torch.Tensor:
-    return hidden_ce.mul(0.9).add(output_kd, alpha=0.1)
+def combine_losses(hidden_mse: torch.Tensor, output_kd: torch.Tensor) -> torch.Tensor:
+    return hidden_mse.mul(0.9).add(output_kd, alpha=0.1)
 
 
 def project01_distillation_loss(
@@ -134,7 +132,7 @@ def project01_distillation_loss(
     student_logits: torch.Tensor,
     valid_mask: torch.Tensor,
 ) -> DistillationLossOutput:
-    hidden = hidden_channel_ce(teacher_hidden, student_hidden, valid_mask)
+    hidden = hidden_projected_mse(teacher_hidden, student_hidden, valid_mask)
     output = output_logit_kd(teacher_logits, student_logits, valid_mask)
     total = combine_losses(hidden.mean, output.loss)
     _validate_finite("total_loss", total)
@@ -173,9 +171,8 @@ def _hidden_chunk_numerator(
     teacher = _decode_target_parts(teacher_values, teacher_scales)
     if teacher.shape != student_hidden.shape:
         raise ValueError("chunked hidden teacher/student shapes differ")
-    teacher_prob = torch.softmax(teacher, dim=-1)
-    student_log_prob = torch.log_softmax(student_hidden.float(), dim=-1)
-    return (-(teacher_prob * student_log_prob).sum(dim=-1))[valid_mask].sum()
+    per_position = (student_hidden.float() - teacher).square().mean(dim=-1)
+    return per_position[valid_mask].sum()
 
 
 def _output_chunk_terms(

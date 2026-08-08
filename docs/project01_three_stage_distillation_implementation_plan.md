@@ -29,6 +29,19 @@ SHA-256 `c0669e2cd51768e7a449ccb9cba5c225f9477feb88b5f5e5b62a0d192e66d5de`.
 - The parent observed child exit and GPU release after every stage. No context, batch, trajectory,
   dtype, or chunk fallback was used.
 
+## Post-launch objective revision
+
+This file records the implementation and gates for commit
+`e307ce133198d7874547b06ef0659283441ccba4`. Its stopped `local_100m` run uses hidden-channel CE
+and JSONL-only observability and remains the immutable baseline artifact.
+
+The approved 2026-08-08 revision replaces hidden-channel CE with equal-layer raw projected-hidden
+MSE and adds a native in-process TensorBoard writer. Its implementation plan, tests, new
+config/provenance hash, and CUDA gates are complete, and the replacement `local_100m` Phase 1
+starts from a new output directory without resuming the baseline checkpoint. The three-process
+architecture, FP8 target format, output KD, context limits, compile buckets, optimizer, and phase
+ordering remain unchanged.
+
 ## Global constraints
 
 - No real FP32-versus-FP8 soft-target parity experiment is required.
