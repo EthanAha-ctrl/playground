@@ -19,6 +19,7 @@ env/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.torchinductor/
 .coverage
 htmlcov/
 
@@ -43,6 +44,9 @@ reports/*.md
 checkpoints/
 cache/
 artifacts/project01/teacher_pca_smoke/
+artifacts/project01/student_training/
+artifacts/project01/student_evaluation/
+runs/project01_student/
 
 # Data
 data/

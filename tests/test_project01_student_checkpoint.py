@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import torch
+
+from project01_student_checkpoint import (
+    CheckpointState,
+    JsonlMetricWriter,
+    TrainingCursor,
+    UpdateStallGuard,
+    changed_fraction,
+    load_checkpoint_strict,
+    save_checkpoint_atomic,
+)
+
+
+def fixture_state() -> CheckpointState:
+    return CheckpointState(
+        model_state={"weight": torch.ones(2, 3, dtype=torch.bfloat16)},
+        optimizer_state={
+            "state": {
+                0: {
+                    "step": torch.tensor(1.0, dtype=torch.bfloat16),
+                    "exp_avg": torch.ones(2, 3, dtype=torch.bfloat16),
+                    "exp_avg_sq": torch.ones(2, 3, dtype=torch.bfloat16),
+                }
+            },
+            "param_groups": [{"params": [0], "lr": 3e-4}],
+        },
+        scheduler_state={"global_eligible_tokens": 12},
+        cursor=TrainingCursor(
+            phase="raw",
+            global_eligible_tokens=12,
+            phase_eligible_tokens=12,
+            raw_physical_row=7,
+            reasoning_physical_row=-1,
+        ),
+        profile_name="local_100m",
+        provenance={"config_sha256": "a" * 64, "pca_sha256": "b" * 64},
+        software_versions={"torch": torch.__version__},
+    )
+
+
+class CheckpointTests(unittest.TestCase):
+    def test_round_trip_preserves_bf16_adam_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "step.pt"
+            state = fixture_state()
+            save_checkpoint_atomic(path, state)
+            loaded = load_checkpoint_strict(path, state.provenance)
+            self.assertEqual(loaded.cursor.global_eligible_tokens, 12)
+            self.assertTrue(
+                all(tensor.dtype == torch.bfloat16 for tensor in loaded.optimizer_tensors())
+            )
+
+    def test_stale_temporary_checkpoint_is_fatal(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "step.pt"
+            path.with_suffix(".pt.tmp").write_bytes(b"partial")
+            with self.assertRaisesRegex(FileExistsError, "stale checkpoint temporary"):
+                save_checkpoint_atomic(path, fixture_state())
+
+    def test_provenance_mismatch_is_fatal(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "step.pt"
+            save_checkpoint_atomic(path, fixture_state())
+            with self.assertRaisesRegex(RuntimeError, "provenance"):
+                load_checkpoint_strict(path, {"config_sha256": "c" * 64})
+
+
+class UpdateAndMetricsTests(unittest.TestCase):
+    def test_changed_fraction_requires_bf16(self) -> None:
+        before = torch.tensor([1, 2, 3], dtype=torch.bfloat16)
+        after = torch.tensor([1, 4, 3], dtype=torch.bfloat16)
+        self.assertAlmostEqual(changed_fraction(before, after), 1 / 3)
+        with self.assertRaises(TypeError):
+            changed_fraction(before.float(), after.float())
+
+    def test_three_zero_update_steps_are_fatal(self) -> None:
+        guard = UpdateStallGuard(max_zero_steps=3)
+        guard.observe({"embedding": 0.0, "attention": 0.0})
+        guard.observe({"embedding": 0.0, "attention": 0.0})
+        with self.assertRaisesRegex(RuntimeError, "three consecutive"):
+            guard.observe({"embedding": 0.0, "attention": 0.0})
+
+    def test_metric_writer_rejects_unknown_and_nonfinite_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "metrics.jsonl"
+            with JsonlMetricWriter(path) as writer:
+                writer.write(
+                    {
+                        "step": 1,
+                        "phase": "raw",
+                        "global_eligible_tokens": 10,
+                        "total_loss": 2.0,
+                        "hidden_ce": 2.1,
+                        "output_kd": 1.1,
+                        "learning_rate": 3e-4,
+                        "gradient_norm": 0.5,
+                    }
+                )
+                with self.assertRaisesRegex(ValueError, "unknown"):
+                    writer.write({"step": 2, "mystery": 1})
+                with self.assertRaisesRegex(FloatingPointError, "non-finite"):
+                    writer.write({"step": 2, "total_loss": float("nan")})
+            self.assertEqual(len(path.read_text().splitlines()), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

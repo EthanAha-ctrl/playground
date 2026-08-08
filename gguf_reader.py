@@ -262,6 +262,61 @@ class GGUFReader:
         flat = decode_payload(payload, info, dtype=dtype)
         return flat.reshape(info.logical_shape)
 
+    def read_tensor_rows(
+        self,
+        name: str,
+        row_indices: list[int] | tuple[int, ...] | np.ndarray,
+        *,
+        dtype: np.dtype = np.float16,
+    ) -> np.ndarray:
+        """Read selected rows from a row-major 2-D GGUF tensor.
+
+        The returned rows preserve the caller's order and duplicates.  Reading is
+        row-local, so a vocabulary subset does not require decoding the full
+        embedding tensor.
+        """
+        info = self.tensor_map[name]
+        if len(info.logical_shape) != 2:
+            raise ValueError(
+                f"{name}: row reads require a 2-D tensor, got {info.logical_shape}"
+            )
+        rows, columns = info.logical_shape
+        indices = np.asarray(row_indices)
+        if indices.ndim != 1:
+            raise ValueError(f"{name}: row_indices must be one-dimensional")
+        if not np.issubdtype(indices.dtype, np.integer):
+            raise TypeError(f"{name}: row_indices must contain integers")
+        indices = indices.astype(np.int64, copy=False)
+        if np.any(indices < 0) or np.any(indices >= rows):
+            bad = indices[(indices < 0) | (indices >= rows)][0]
+            raise IndexError(f"{name}: row index {int(bad)} is outside [0, {rows})")
+        if info.payload_nbytes % rows != 0:
+            raise ValueError(
+                f"{name}: payload size {info.payload_nbytes} cannot be split into {rows} rows"
+            )
+        row_nbytes = info.payload_nbytes // rows
+        row_info = TensorInfo(
+            name=f"{name}[row]",
+            shape=(columns,),
+            type_id=info.type_id,
+            type_name=info.type_name,
+            offset=0,
+        )
+        if row_info.payload_nbytes != row_nbytes:
+            raise ValueError(
+                f"{name}: row encoding crosses row boundaries; expected {row_nbytes} bytes, "
+                f"decoder requires {row_info.payload_nbytes}"
+            )
+
+        output = np.empty((indices.size, columns), dtype=dtype)
+        with self.path.open("rb") as handle:
+            tensor_start = self.data_start + info.offset
+            for output_row, source_row in enumerate(indices):
+                handle.seek(tensor_start + int(source_row) * row_nbytes)
+                payload = read_exact(handle, row_nbytes)
+                output[output_row] = decode_payload(payload, row_info, dtype=dtype)
+        return output
+
 
 def decode_payload(payload: bytes, info: TensorInfo, *, dtype: np.dtype) -> np.ndarray:
     if info.type_name == "F32":

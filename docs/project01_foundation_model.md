@@ -474,38 +474,82 @@ drift `1.173e-03`；maximum held-out projected-energy drift `1.693e-04`。因此
 PCA artifacts 完成之前，training path 必须直接报错退出。此前任何 raw SmolLM2 prefill、
 reasoning-only 或 300M/50M PCA checkpoint 都不兼容，禁止 resume 或合并；两个 strata 全部重新采集。
 
-蒸馏阶段仍执行 prefill。相同的 input token sequence 分别经过 teacher 和 student transformer；
-对应层为 `teacher layer 2i -> student layer i`。teacher hidden 投影到 768 维后，直接使用
-raw hidden channels 做 soft-target cross entropy：
+蒸馏使用相同 input sequence 的 teacher/student manifold transformation。对应层固定为
+`teacher layer 2i -> student layer i`。teacher hidden 经过 frozen PCA basis 投影到 768 维，
+每层计算 per-token channel soft-target CE，15 层等权平均：
 
 ```python
 teacher_h_768 = teacher_h_2816 @ teacher_pca[layer]
 teacher_prob = softmax(teacher_h_768.float(), dim=-1)
 student_log_prob = log_softmax(student_h_768.float(), dim=-1)
 loss_per_token = -(teacher_prob * student_log_prob).sum(dim=-1)
-pca_loss_mask = loss_mask & ~special_token_mask
-loss_layer = masked_mean(loss_per_token, pca_loss_mask)
-loss = mean(loss_layer for each of the 15 mapped layers)
+loss_layer = masked_mean(loss_per_token, valid_loss_mask)
+hidden_ce = mean(loss_layer for each of the 15 mapped layers)
 ```
 
 PCA covariance fitting 使用保存的 per-layer mean 做中心化统计。蒸馏 forward 固定直接计算
-`teacher_hidden @ teacher_pca`，不减去该 mean。student forward/backward 使用 BF16；optimizer
-state 和 gradient accumulation 使用 FP32。PCA artifact 保存 FP64 mean、eigenvalues 和 basis，
-训练加载时必须显式转换 frozen basis dtype。
+`teacher_hidden @ teacher_pca`，不减去该 mean。PCA artifact 保存 FP64 mean、eigenvalues 和
+basis；训练时 frozen basis 显式转换为 CUDA FP32。PCA 拟合时排除 special tokens；蒸馏时 BOS、
+channel、turn、EOG 等所有真实 special-token positions 都参与 hidden CE 和 output KD。
 
 ```text
 CE axis: 768 hidden channels
 normalization before softmax: none
 temperature: 1.0
 teacher gradient: detached
-valid positions: loss_mask == true and special_token_mask == false
+valid positions: every real position before the exact budget cutoff
 ```
 
-训练 objective 不包含 next-token prediction、teacher argmax hard labels、teacher/student logits
-KL、full-vocab KL 或 subset-vocab KL。这里的 CE 专指对应 teacher/student hidden sequence 在
-每个 PCA-eligible token position 上的 768-channel soft-target cross entropy。特殊 token 本身不计算
-该 loss；当它们出现在 distillation input 中时仍保留在 sequence，并可通过后续普通 token 的
-causal hidden loss 接收梯度。
+tokenizer mapping 提供精确的 `new_to_gemma[8000]`。teacher output head 只读取 GGUF
+`token_embd.weight` 中对应的 8,000 行，然后直接计算 retained-vocabulary logits：
+
+```python
+teacher_logits_8k = teacher_final_hidden @ teacher_embedding[new_to_gemma].T
+teacher_logits_8k = tanh(teacher_logits_8k / 30.0) * 30.0
+output_kd = soft_target_cross_entropy(teacher_logits_8k, student_logits_8k)
+total_loss = 0.9 * hidden_ce + 0.1 * output_kd
+```
+
+该 direct 8K 结果必须通过 full 262K logits 后 gather 的数值等价 gate。训练不添加 next-token
+ground-truth CE、teacher argmax hard labels或 full-vocabulary KL。
+
+Student 固定为 15 layers、hidden 768、12 Q heads、6 KV heads、head dim 64、FFN 2048、
+vocab 8,000。attention pattern 为 `[sliding, sliding, full] x 5`，sliding window 1,024；RoPE、
+Q/K/V norm、residual、layer output scale、final RMSNorm 与 logit softcap 沿用 teacher 语义。
+单块 trainable `E[8000,768]` 同时用于 input embedding 和 `E.T` LM head。router 当前不实例化，
+checkpoint metadata 固定记录 `router_status: deferred`。每层一个 gated GELU-tanh shared FFN
+承接 teacher dense/shared + routed-MoE transformation。
+
+Raw logical sequence 固定为 `[BOS] + student_tokenize(text)[:2047]`；最多 64 条独立文档通过
+FA2 varlen packing 组成 131,072-position physical batch。Reasoning 使用完整 trajectory，单条上限
+131,072 positions，多条短 trajectory 可共享一个 physical varlen batch。`cu_seqlens` 阻止跨文档
+attention，所有 logical sequence 的 position 从 0 重启。
+
+固定 profiles：
+
+```text
+local_100m:   50,000,000 raw + 50,000,000 reasoning
+server_350m: 300,000,000 raw + 50,000,000 reasoning
+full_10b:  8,571,428,571 raw + 1,428,571,429 reasoning
+```
+
+Raw 完成后保存 immutable checkpoint，再连续进入 reasoning。AdamW state、global token counter、
+warmup/cosine schedule 全部延续；不 reset optimizer，不重新 warmup，不交错两个 phase。student
+parameters、gradients、Adam `exp_avg` 和 `exp_avg_sq` 固定 BF16；teacher targets、PCA projection、
+softmax/log-softmax 和 loss reduction 使用 FP32。optimizer 为 vanilla AdamW：peak LR `3e-4`、
+betas `(0.9,0.95)`、epsilon `1e-8`、weight decay `0.01`、global grad clip `1.0`。
+
+实现入口与完整合约：
+
+```text
+design: docs/project01_student_distillation_design.md
+implementation plan: docs/project01_student_distillation_implementation_plan.md
+profiles: configs/project01_student_100m.json, project01_student_350m.json, project01_student_10b.json
+trainer: train_project01_student.py
+evaluation: evaluate_project01_student.py
+CUDA gate: .venv/bin/python train_project01_student.py --profile <config> --gate-only
+formal training: .venv/bin/python train_project01_student.py --profile <config> --train --gate-report <json> --output-dir <new-dir>
+```
 
 不蒸馏 teacher router 或 expert activation；backbone 只有 `1` 个普通 FFN expert。
 
@@ -703,7 +747,7 @@ llama.cpp teacher extraction backend:
 
 ```text
 purpose: Project01 distillation hidden extraction from Gemma4 QAT Q4 GGUF
-training scope: batch size 1, prefill hidden states, CUDA-to-CUDA output only
+training scope: chunked varlen prefill hidden states, CUDA-to-CUDA output only
 gate-only scope: raw logits and deterministic CUDA generation
 Python facade: llama_cpp_gemma4_teacher.py::LlamaCppGemma4Teacher
 C ABI wrapper: llama_cpp_gemma4_teacher.cpp
@@ -819,52 +863,33 @@ PCA statistics: raw_prefill count=15,000,000 and complete_reasoning count=2,500,
 runtime configuration: fixed source constants; environment overrides and CPU fallback are forbidden
 ```
 
-## 8. Student Hidden Evaluation
+## 8. Student 100-Prompt Evaluation
 
-Student evaluation happens after the corresponding 350M or 10B distillation run. The fixed 100-prompt
-set is used for reasoning-trajectory hidden evaluation：
+每个完成的 profile 使用 `prompts/gemma4_26b_a4b_100.jsonl` 的固定 100 条 prompt。teacher 采用
+与 reasoning materialization 相同的 GGUF chat template、unlimited reasoning budget 和 sampler，
+生成自然结束的完整 trajectory。trajectory 通过 student tokenizer 重放，再经 `new_to_gemma`
+构造位置完全对齐的 teacher IDs。
 
-1. 固定一份 `prompts/gemma4_26b_a4b_100.jsonl`，包含 100 条英文 prompt。
-   覆盖事实问答、续写、摘要、数学、代码、指令跟随、长上下文、格式化输出、边界 token 等场景。
-2. teacher 使用与 PCA trajectory materialization 完全相同的 GGUF chat template、reasoning=on、
-   reasoning-budget=-1 和固定 sampler 生成完整 trajectory；未自然结束的样本直接使 evaluation
-   失败。
-3. 完整 conversation 使用 student 8k tokenizer 重新序列化，再通过 `new_to_gemma` 生成完全
-   对齐的 teacher input ids。特殊 token positions 保留在 sequence 中，但不计入 hidden CE。
-4. teacher 固定为 llama.cpp CUDA Gemma 4 26B A4B QAT Q4 runtime；candidate 固定为当前
-   100M student checkpoint。
-5. teacher 与 candidate 对固定 trajectory IDs 做 prefill replay。对 15 组 mapped layers 记录：
+对每条 teacher trajectory 记录 15 层 hidden-channel CE、8K output KD、teacher/student entropy、
+top-5 overlap 和 non-finite count。所有真实 positions 均参与，包括 special tokens。Student 另做
+greedy generation，记录 token IDs、decoded text、reasoning/channel/turn markers、自然终止状态和
+长度；乱码或无法结束不能由良好的 hidden loss 掩盖。
+
+Evaluation 输出目录包含：
 
 ```text
-PCA-eligible token count
-special token count
-per-layer raw-hidden channel CE
-mean raw-hidden channel CE across 15 mapped layers
-non-finite value count
+report.json                  aggregated hidden/output/generation metrics
+generation_records.jsonl    per-prompt student token IDs and decoded text
+summary.png                  raw/reasoning loss、LR、gradient、BF16 update、throughput、VRAM 与 evaluation
 ```
 
-6. 输出固定为：
+命令固定使用 `.venv` 中的 Python，缺 checkpoint、metrics、FA2、CUDA、teacher/PCA/tokenizer artifact
+或任何数值异常都会直接退出：
 
 ```text
-reports/project01_student_reasoning_hidden_ce_100.json
-```
-
-该 evaluation 衡量当前训练 objective 在 reasoning-mode runtime sequence 上的 hidden alignment。
-Project01 没有 next-token objective，因此 student generated-text exact match、sampling quality 和
-perplexity 不作为 acceptance criteria。teacher generation 只负责构造固定 evaluation trajectory，
-不计入 candidate 指标。
-
-报告至少记录：
-
-```json
-{
-  "teacher_runtime": "llama.cpp-cuda-q4",
-  "student_checkpoint": "...",
-  "prompt_count": 100,
-  "pca_eligible_token_count": 0,
-  "special_token_count": 0,
-  "layer_channel_ce": {},
-  "mean_channel_ce": 0.0,
-  "non_finite_value_count": 0
-}
+.venv/bin/python evaluate_project01_student.py \
+  --profile configs/project01_student_100m.json \
+  --checkpoint <reasoning-end.pt> \
+  --metrics <metrics.jsonl> \
+  --output-dir <new-evaluation-dir>
 ```

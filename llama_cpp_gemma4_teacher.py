@@ -31,8 +31,9 @@ FIXED_CUDA_TOOLKIT = Path("/usr/local/cuda-13.1")
 DEFAULT_N_BATCH_LIMIT = 4096
 DEFAULT_N_UBATCH_LIMIT = 512
 DISTILLATION_BACKEND_ERROR = (
-    "Project01 teacher distillation exposes hidden states only. Logits, host tensors, "
-    "NumPy hidden buffers, and CPU fallback are forbidden."
+    "Project01 teacher distillation exposes CUDA hidden states. Arbitrary full-vocabulary "
+    "logits, host tensors, NumPy hidden buffers, and CPU fallback are forbidden; retained "
+    "8K logits are derived directly from the final CUDA hidden state."
 )
 
 
@@ -120,6 +121,15 @@ class LlamaCppDistillationBuffers:
     """CUDA-resident teacher hidden states keyed by one-based layer number."""
 
     hidden_states: dict[int, torch.Tensor]
+
+    @property
+    def final_hidden(self) -> torch.Tensor:
+        try:
+            return self.hidden_states[NUM_LAYERS]
+        except KeyError as error:
+            raise KeyError(
+                f"final hidden state is absent; request teacher layer {NUM_LAYERS}"
+            ) from error
 
 
 @dataclasses.dataclass(frozen=True)
@@ -814,8 +824,8 @@ def _normalize_packed_hidden_metadata(
     normalized_sequence_ids = _normalize_int32_vector("sequence_ids", sequence_ids)
     eligible = _normalize_eligible_mask(eligible_mask, token_count=token_ids.shape[0])
     token_count = int(token_ids.shape[0])
-    if token_count > int(n_batch):
-        raise ValueError(f"packed token count {token_count} exceeds n_batch {n_batch}")
+    if token_count > int(n_ctx):
+        raise ValueError(f"packed token count {token_count} exceeds n_ctx {n_ctx}")
     if normalized_positions.shape[0] != token_count or normalized_sequence_ids.shape[0] != token_count:
         raise ValueError("tokens, positions, and sequence_ids must have equal lengths")
     if n_ctx <= 0 or n_batch <= 0 or n_seq_max <= 0:
@@ -1161,6 +1171,50 @@ class LlamaCppGemma4Teacher:
             torch.cuda.synchronize(accumulator.device)
             del buffers, chunk_mask
         return int(eligible.sum(dtype=np.int64))
+
+    def distillation_chunks_for_packed_batch(
+        self,
+        tokens: torch.Tensor | np.ndarray | list[int],
+        positions: torch.Tensor | np.ndarray | list[int],
+        sequence_ids: torch.Tensor | np.ndarray | list[int],
+        *,
+        hidden_layer_numbers: tuple[int, ...] | list[int],
+        chunk_size: int = DEFAULT_N_UBATCH_LIMIT,
+    ):
+        """Yield CUDA hidden chunks while retaining isolated per-sequence KV state."""
+        token_ids, normalized_positions, normalized_sequence_ids, _ = (
+            _normalize_packed_hidden_metadata(
+                tokens,
+                positions,
+                sequence_ids,
+                np.ones(len(tokens), dtype=np.bool_),
+                n_ctx=self.n_ctx,
+                n_batch=self.n_batch,
+                n_seq_max=self.n_seq_max,
+            )
+        )
+        chunk_size = int(chunk_size)
+        if chunk_size <= 0 or chunk_size > self.n_ubatch:
+            raise ValueError(f"chunk_size must be in [1, {self.n_ubatch}], got {chunk_size}")
+        for start in range(0, token_ids.shape[0], chunk_size):
+            end = min(start + chunk_size, token_ids.shape[0])
+            chunk_sequences = normalized_sequence_ids[start:end]
+            chunk_positions = normalized_positions[start:end]
+            try:
+                buffers = self._hidden_batch_chunk_cuda(
+                    token_ids[start:end],
+                    chunk_positions,
+                    chunk_sequences,
+                    clear_kv=start == 0,
+                    hidden_layer_numbers=hidden_layer_numbers,
+                )
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"teacher packed hidden chunk {start}:{end} failed; "
+                    f"sequences {int(chunk_sequences.min())}:{int(chunk_sequences.max())}, "
+                    f"positions {int(chunk_positions.min())}:{int(chunk_positions.max())}: {exc}"
+                ) from exc
+            yield start, end, buffers
 
     def distillation_buffers_for_tokens(
         self,

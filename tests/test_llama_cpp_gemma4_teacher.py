@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
 
 from llama_cpp_gemma4_teacher import (
     CudaHiddenPCAAccumulator,
+    LlamaCppGemma4Teacher,
     LlamaCppGenerationResult,
     NUM_LAYERS,
     _merge_mean_m2,
@@ -94,6 +96,25 @@ class HiddenChunkContractTests(unittest.TestCase):
 
 
 class MultiSequenceHiddenContractTests(unittest.TestCase):
+    def test_distillation_chunk_error_reports_exact_range(self) -> None:
+        teacher = object.__new__(LlamaCppGemma4Teacher)
+        teacher.n_ctx = 16
+        teacher.n_batch = 16
+        teacher.n_ubatch = 4
+        teacher.n_seq_max = 2
+        teacher._hidden_batch_chunk_cuda = mock.Mock(
+            side_effect=RuntimeError("hidden prefill llama_decode failed with code 1")
+        )
+        chunks = teacher.distillation_chunks_for_packed_batch(
+            [10, 11, 12, 13],
+            [0, 1, 0, 1],
+            [0, 0, 1, 1],
+            hidden_layer_numbers=[2],
+            chunk_size=4,
+        )
+        with self.assertRaisesRegex(RuntimeError, "chunk 0:4.*sequences 0:1"):
+            next(chunks)
+
     def test_llama_equal_sequence_callback_order_is_explicit(self) -> None:
         self.assertEqual(
             _llama_split_equal_output_order(
