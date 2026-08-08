@@ -1,5 +1,14 @@
 # Project01 Student Distillation Implementation Plan
 
+> **Hold notice (2026-08-07):** The trainer produced by this historical plan remains a same-batch
+> runtime. A later focused increment changed its detached in-memory teacher targets from FP32 to
+> chunk-immediate scaled FP8. Formal training is forbidden. The approved active design in
+> `docs/project01_student_distillation_design.md` still requires an 8K first pass, scaled-FP8
+> Parquet materialization for trajectories longer than 8K, complete teacher unload, and a
+> teacher-free 128K second pass. Do not implement or execute that training flow until teacher
+> memory is remeasured, the real-target FP32 parity gate passes, and a replacement implementation
+> plan has been approved.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build and gate a deterministic approximately 100M-parameter Project01 student trainer with 15-layer hidden-state distillation and direct 8K teacher-logit knowledge distillation.

@@ -42,6 +42,11 @@ from project01_teacher_logits import (
     teacher_logit_parity,
     teacher_logits_8k,
 )
+from project01_teacher_target_fp8 import (
+    FP8_DTYPE,
+    ScaledFP8Tensor,
+    quantize_teacher_target_fp8,
+)
 from preflight_project01_teacher_reasoning_prompts import load_special_student_ids
 from project01_student_checkpoint import (
     CheckpointState,
@@ -192,8 +197,24 @@ def load_teacher_pca_bases(
 
 @dataclasses.dataclass(frozen=True)
 class TeacherTargets:
-    projected_hidden: dict[int, torch.Tensor]
-    logits_8k: torch.Tensor
+    projected_hidden: dict[int, ScaledFP8Tensor]
+    logits_8k: ScaledFP8Tensor
+
+    def __post_init__(self) -> None:
+        if set(self.projected_hidden) != set(TEACHER_LAYERS):
+            raise ValueError(f"teacher targets must contain exactly layers {TEACHER_LAYERS}")
+        if not isinstance(self.logits_8k, ScaledFP8Tensor):
+            raise TypeError("teacher logits target must use scaled FP8 storage")
+        token_count = self.logits_8k.shape[0]
+        device = self.logits_8k.device
+        for layer in TEACHER_LAYERS:
+            target = self.projected_hidden[layer]
+            if not isinstance(target, ScaledFP8Tensor):
+                raise TypeError(f"teacher layer {layer} target must use scaled FP8 storage")
+            if target.shape[0] != token_count:
+                raise ValueError(f"teacher layer {layer} target token count does not match logits")
+            if target.device != device:
+                raise ValueError("all teacher targets must share one device")
 
 
 def _prepare_teacher_cpu_inputs(
@@ -293,8 +314,25 @@ def collect_teacher_targets(
         batch.cu_seqlens,
     )
 
-    projected_chunks = {layer: [] for layer in TEACHER_LAYERS}
-    logit_chunks: list[torch.Tensor] = []
+    token_count = batch.teacher_ids.numel()
+    projected_values = {
+        layer: torch.empty(
+            (token_count, pca_bases[layer].shape[1]),
+            dtype=FP8_DTYPE,
+            device=device,
+        )
+        for layer in TEACHER_LAYERS
+    }
+    projected_scales = {
+        layer: torch.empty((token_count, 1), dtype=torch.bfloat16, device=device)
+        for layer in TEACHER_LAYERS
+    }
+    logit_values = torch.empty(
+        (token_count, selected_embedding.shape[0]),
+        dtype=FP8_DTYPE,
+        device=device,
+    )
+    logit_scales = torch.empty((token_count, 1), dtype=torch.bfloat16, device=device)
     expected_start = 0
     for physical_sequence, (sequence_tokens, sequence_positions, local_sequence_ids) in enumerate(
         teacher_sequences
@@ -325,13 +363,18 @@ def collect_teacher_targets(
                 if hidden.dtype != torch.float32 or hidden.device != device:
                     raise TypeError("teacher hidden chunks must remain FP32 CUDA tensors")
                 projected = hidden.squeeze(0) @ pca_bases[layer]
-                projected_chunks[layer].append(projected.detach())
-            logit_chunks.append(
-                teacher_logits_8k(
-                    buffers.hidden_states[30].squeeze(0),
-                    selected_embedding,
-                ).detach()
+                encoded = quantize_teacher_target_fp8(projected)
+                projected_values[layer][global_start:global_end].copy_(encoded.values)
+                projected_scales[layer][global_start:global_end].copy_(encoded.scales)
+                del projected, encoded
+            logits_fp32 = teacher_logits_8k(
+                buffers.hidden_states[30].squeeze(0),
+                selected_embedding,
             )
+            encoded_logits = quantize_teacher_target_fp8(logits_fp32)
+            logit_values[global_start:global_end].copy_(encoded_logits.values)
+            logit_scales[global_start:global_end].copy_(encoded_logits.scales)
+            del logits_fp32, encoded_logits
             expected_start = global_end
         if expected_start != sequence_global_start + sequence_tokens.numel():
             raise RuntimeError(
@@ -342,9 +385,13 @@ def collect_teacher_targets(
             f"teacher returned {expected_start} positions for {batch.teacher_ids.numel()} inputs"
         )
     projected_hidden = {
-        layer: torch.cat(projected_chunks[layer], dim=0) for layer in TEACHER_LAYERS
+        layer: ScaledFP8Tensor(
+            values=projected_values[layer],
+            scales=projected_scales[layer],
+        )
+        for layer in TEACHER_LAYERS
     }
-    logits = torch.cat(logit_chunks, dim=0)
+    logits = ScaledFP8Tensor(values=logit_values, scales=logit_scales)
     return TeacherTargets(projected_hidden=projected_hidden, logits_8k=logits)
 
 

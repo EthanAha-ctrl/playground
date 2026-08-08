@@ -1,7 +1,7 @@
 # Project01 Student Distillation Design
 
-Date: 2026-08-06
-Status: approved design
+Date: 2026-08-06; two-pass revision approved 2026-08-07
+Status: approved design; in-memory FP8 targets implemented; two-pass implementation paused
 
 ## Goal
 
@@ -196,18 +196,18 @@ Each raw logical sequence is:
 [BOS] + student_tokenize(text)[:2047]
 ```
 
-The document tail is discarded. Up to 64 independent raw sequences are packed into a physical
-batch of at most 131,072 tokens. FA2 varlen attention with `cu_seqlens` enforces document-isolated
-causal attention. Position numbering restarts at zero for every logical sequence.
+The document tail is discarded. During the first distillation pass, independent raw sequences are
+packed into an FA2 varlen student microbatch containing at most 8,192 aligned positions. FA2
+`cu_seqlens` enforces document-isolated causal attention. Position numbering restarts at zero for
+every logical sequence.
 
 Reasoning uses complete materialized trajectories. Each trajectory is an independent causal
-sequence, remains unsplit logically, and is limited to 131,072 tokens. Multiple complete
-trajectories may share one 131,072-token physical varlen batch. Short trajectories keep their
-actual lengths. Cross-conversation attention is forbidden.
+sequence, remains unsplit logically, and is limited to 131,072 aligned positions. Complete short
+trajectories may share one 8,192-position first-pass student microbatch. Cross-conversation
+attention is forbidden.
 
 The teacher receives `teacher_input_ids = new_to_gemma[student_input_ids]`. Teacher reasoning
-replay remains one complete trajectory at a time with retained KV context. The student may pack
-multiple completed teacher targets into one FA2 varlen batch.
+replay remains one complete trajectory at a time with retained KV context.
 
 ## Fixed training profiles
 
@@ -236,16 +236,19 @@ betas:               (0.9, 0.95)
 epsilon:             1e-8
 weight decay:        0.01
 global grad clip:    1.0
-physical tokens:     <= 131072
-gradient accumulation: 1
+first-pass student microbatch: <= 8192 aligned positions
+second-pass trajectory:       >8192 and <=131072 aligned positions
+gradient accumulation:        deferred until the teacher optimization measurement is available
 ```
 
 The LR schedule uses global eligible-token progress: linear warmup for the first 2%, then cosine
 decay to 10% of peak LR at completion. The phase transition is transparent to the scheduler.
 
 Student parameters, gradients, Adam first moment, and Adam second moment are BF16. There are no
-FP32 master weights or GradScaler. Teacher hidden targets, teacher projection, teacher/student
-softmax/log-softmax, loss reduction, gradient-norm scalars, and diagnostics may use FP32. No dtype
+FP32 master weights or GradScaler. Teacher hidden projection and direct 8K logit matmul use FP32.
+Detached teacher targets use per-row scaled FP8 E4M3FN for CUDA residency, host transport, and
+Parquet storage; scales use BF16. Only the active loss chunk is decoded to FP32. Teacher/student
+softmax/log-softmax, loss reduction, gradient-norm scalars, and diagnostics use FP32. No dtype
 fallback is allowed.
 
 The student is compiled from the first formal step:
@@ -263,21 +266,42 @@ torch.compile(
 Attention uses FA2 `flash_attn_varlen_func`. Missing FA2, graph breaks, recompile storms, and eager
 fallback are fatal.
 
-## One-batch runtime flow
+## Approved two-pass runtime flow
 
-1. Build one deterministic varlen physical batch.
-2. Run the frozen llama.cpp CUDA teacher on mapped teacher IDs.
-3. Keep the 15 FP32 projected hidden targets and direct 8K teacher logits on CUDA.
-4. Run the compiled BF16 student on the identical logical sequences.
-5. Compute 15-layer hidden CE and output KD in FP32.
-6. Compute `0.9 * hidden_ce + 0.1 * output_kd`, backward once, clip once, and perform one AdamW
-   update.
+### Pass 1: 8K distillation and long-target materialization
 
-The first implementation keeps teacher targets on CUDA and uses the direct PyTorch loss. It does
-not add CPU offload, disk target materialization, compressed targets, custom chunked autograd, or
-automatic context/batch reduction. A full 128K forward/backward/optimizer VRAM gate runs before
-training. OOM is a fatal result with peak allocation and failure location reported; subsequent
-design changes require an explicit decision.
+Traverse the fixed raw-then-reasoning stream deterministically while the frozen teacher remains
+resident.
+
+1. For a sample with at most 8,192 aligned positions, produce scaled-FP8 projected hidden targets
+   and 8K logits, run the BF16 student in an at-most-8K FA2 varlen microbatch, decode only active
+   loss chunks to FP32, and train immediately.
+2. For a trajectory with more than 8,192 aligned positions, run the teacher over the complete
+   trajectory and atomically write all 15 projected hidden targets, direct 8K logits, scales,
+   token IDs, positions, masks, row index, and provenance to resumable Parquet shards.
+3. Do not run the student for that long trajectory during pass 1. Do not advance trained-token LR
+   progress for a target that has only been materialized.
+4. At pass-1 completion, save the complete student, BF16 AdamW, scheduler, counters, source cursor,
+   and long-target manifest state.
+
+### Pass 2: teacher-free long-context distillation
+
+1. Fully unload the teacher and verify that its CUDA allocations have been released.
+2. Read the materialized trajectories in original row-index order.
+3. Train the student on each complete context, above 8K and up to 128K, using per-block activation
+   checkpointing and chunked hidden/output losses. Trajectories are never cut, and detached KV is
+   forbidden.
+4. Continue the same AdamW and scheduler state. Do not restart warmup or reset counters.
+
+The long trajectories therefore train after all pass-1 short samples. This ordering is deliberate.
+The exact gradient-accumulation and optimizer-step token grouping for both passes remains frozen
+until the separate teacher optimization and FP8 target producer report measured memory. No code
+may infer a value, silently reduce context, or begin formal training before that decision.
+
+The FP8 target codec requires a held-out FP32 parity gate covering hidden/output loss error,
+teacher-distribution KL, retained-vocabulary top-1 agreement, and student-gradient agreement.
+Missing scales, non-finite data, schema drift, checksum mismatch, incomplete shards, or a parity
+failure terminates immediately.
 
 ## Checkpoints, observability, and acceptance
 
@@ -302,7 +326,9 @@ Pre-training gates cover:
 - direct 8K teacher logits versus llama.cpp full-logit gather;
 - short eager versus compiled outputs, both losses, and gradients;
 - FA2 logical-sequence isolation;
-- one complete 128K teacher/student/backward/AdamW step;
+- one complete 8K teacher/student/backward path with the measured optimized teacher residency;
+- one complete 128K teacher-only FP8 Parquet materialization;
+- complete teacher unload followed by one 128K student-only checkpointed backward path;
 - BF16 parameter updates.
 
 After the local 100M run, the fixed 100 prompts measure layerwise hidden CE, output KD, entropy,

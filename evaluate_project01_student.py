@@ -384,7 +384,7 @@ def run_evaluation(
                 student_output.logits,
                 replay_batch.valid_loss_mask,
             )
-            teacher_top = targets.logits_8k.topk(5, dim=-1).indices
+            teacher_top = targets.logits_8k.to_fp32().topk(5, dim=-1).indices
             student_top = student_output.logits.topk(5, dim=-1).indices
             top_overlap = float(
                 (teacher_top[:, :, None] == student_top[:, None, :])

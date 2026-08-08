@@ -24,7 +24,9 @@ from train_project01_student import (
     compile_student_strict,
     iter_physical_batches,
     load_teacher_pca_bases,
+    TeacherTargets,
 )
+from project01_teacher_target_fp8 import quantize_teacher_target_fp8
 
 
 class SchedulerTests(unittest.TestCase):
@@ -112,6 +114,21 @@ class CompileMetricTests(unittest.TestCase):
 
 
 class TeacherBoundaryTests(unittest.TestCase):
+    def test_teacher_targets_reject_fp32_storage(self) -> None:
+        fp32 = torch.ones(2, 3, dtype=torch.float32)
+        with self.assertRaisesRegex(TypeError, "scaled FP8"):
+            TeacherTargets(
+                projected_hidden={layer: fp32 for layer in range(2, 31, 2)},
+                logits_8k=fp32,
+            )
+
+        encoded = quantize_teacher_target_fp8(fp32)
+        targets = TeacherTargets(
+            projected_hidden={layer: encoded for layer in range(2, 31, 2)},
+            logits_8k=encoded,
+        )
+        self.assertEqual(targets.logits_8k.values.dtype, torch.float8_e4m3fn)
+
     def test_teacher_metadata_is_explicit_contiguous_cpu_int32(self) -> None:
         teacher_ids, positions, sequence_ids = _prepare_teacher_cpu_inputs(
             torch.tensor([10, 11, 12], dtype=torch.long),

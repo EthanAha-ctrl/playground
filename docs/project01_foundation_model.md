@@ -520,10 +520,29 @@ Q/K/V norm、residual、layer output scale、final RMSNorm 与 logit softcap 沿
 checkpoint metadata 固定记录 `router_status: deferred`。每层一个 gated GELU-tanh shared FFN
 承接 teacher dense/shared + routed-MoE transformation。
 
-Raw logical sequence 固定为 `[BOS] + student_tokenize(text)[:2047]`；最多 64 条独立文档通过
-FA2 varlen packing 组成 131,072-position physical batch。Reasoning 使用完整 trajectory，单条上限
-131,072 positions，多条短 trajectory 可共享一个 physical varlen batch。`cu_seqlens` 阻止跨文档
-attention，所有 logical sequence 的 position 从 0 重启。
+Raw logical sequence 固定为 `[BOS] + student_tokenize(text)[:2047]`。第一遍蒸馏的 student
+physical microbatch 上限为 8,192 个对齐位置；多篇 raw document 使用 FA2 varlen
+packing，`cu_seqlens` 阻止跨文档 attention，每条 logical sequence 的 position 从 0
+重启。Reasoning trajectory 始终保持完整，最高 131,072 个对齐位置。
+
+蒸馏采用已批准的 two-pass runtime：
+
+1. 第一遍保留 teacher。不超过 8,192 个对齐位置的样本立即进行 teacher/student
+   蒸馏；多条完整短 trajectory 可 packing 到同一 8K varlen microbatch。遇到超过
+   8,192 个对齐位置的 trajectory 时，teacher 完整处理该 trajectory，将全部 15 层
+   projected hidden targets、direct 8K logits、FP8 scales、token/position/mask 和 provenance
+   写入可恢复的 Parquet shards；该样本在第一遍不运行 student，不推进 trained-token
+   scheduler。
+2. 第一遍完成后保存 student、AdamW 和 scheduler 的完整状态，然后完全卸载 teacher。
+   第二遍按原始 row index 读取所有落盘的长 trajectory，用完整上下文训练
+   student，上限 131,072 positions。不切断 trajectory，不使用 detached KV，不重置
+   optimizer，不重新 warmup。
+
+Teacher projection 和 direct 8K logit matmul 保持 FP32。它们产生的常驻、host 和磁盘
+teacher targets 统一使用 per-row scaled FP8 E4M3FN，scale 使用 BF16。计算 hidden CE
+和 output KD 时只将当前 loss chunk 解码为 FP32；softmax、log-softmax 和 reduction
+保持 FP32。FP8 producer/consumer 必须通过 FP32 parity gate；精度、scale、schema 或 checksum
+不匹配立即终止。
 
 固定 profiles：
 
@@ -535,9 +554,10 @@ full_10b:  8,571,428,571 raw + 1,428,571,429 reasoning
 
 Raw 完成后保存 immutable checkpoint，再连续进入 reasoning。AdamW state、global token counter、
 warmup/cosine schedule 全部延续；不 reset optimizer，不重新 warmup，不交错两个 phase。student
-parameters、gradients、Adam `exp_avg` 和 `exp_avg_sq` 固定 BF16；teacher targets、PCA projection、
-softmax/log-softmax 和 loss reduction 使用 FP32。optimizer 为 vanilla AdamW：peak LR `3e-4`、
-betas `(0.9,0.95)`、epsilon `1e-8`、weight decay `0.01`、global grad clip `1.0`。
+parameters、gradients、Adam `exp_avg` 和 `exp_avg_sq` 固定 BF16。optimizer 为 vanilla AdamW：
+peak LR `3e-4`、betas `(0.9,0.95)`、epsilon `1e-8`、weight decay `0.01`、global grad clip
+`1.0`。两遍各自的 gradient-accumulation 和 optimizer-step token grouping 等 teacher 显存优化与
+FP8 target interface 完成后再根据实测锁定；任何实现不得自行选择或自动缩小。
 
 实现入口与完整合约：
 
@@ -550,6 +570,11 @@ evaluation: evaluate_project01_student.py
 CUDA gate: .venv/bin/python train_project01_student.py --profile <config> --gate-only
 formal training: .venv/bin/python train_project01_student.py --profile <config> --train --gate-report <json> --output-dir <new-dir>
 ```
+
+当前 trainer 已实现 chunk-immediate scaled-FP8 in-memory targets，仍是同驻 one-batch
+implementation，不满足上述 two-pass 合约。在 teacher 显存重测、真实 teacher-target FP32
+parity gate、Parquet materialization 和后续 two-pass implementation plan 全部完成前，禁止运行
+formal training。
 
 不蒸馏 teacher router 或 expert activation；backbone 只有 `1` 个普通 FFN expert。
 

@@ -11,6 +11,7 @@ from project01_student_loss import (
     hidden_channel_ce,
     output_logit_kd,
 )
+from project01_teacher_target_fp8 import quantize_teacher_target_fp8
 
 
 class StudentLossTests(unittest.TestCase):
@@ -40,6 +41,69 @@ class StudentLossTests(unittest.TestCase):
         torch.testing.assert_close(
             combine_losses(torch.tensor(4.0), torch.tensor(2.0)),
             torch.tensor(3.8),
+        )
+
+    def test_scaled_fp8_teacher_targets_preserve_loss_and_student_gradient(self) -> None:
+        teacher_hidden_fp32 = {
+            2 * layer: torch.tensor(
+                [[-3.0, -0.5, 0.0, 2.0], [0.125, 1.0, 4.0, 9.0]],
+                dtype=torch.float32,
+            )
+            for layer in range(1, 16)
+        }
+        teacher_logits_fp32 = torch.tensor(
+            [[-4.0, -1.0, 0.5, 3.0], [0.0, 1.0, 2.0, 4.0]],
+            dtype=torch.float32,
+        )
+        student_hidden_fp32 = {
+            layer: torch.tensor(
+                [[-2.0, 0.0, 1.0, 2.5], [0.5, 1.5, 2.5, 3.5]],
+                dtype=torch.float32,
+                requires_grad=True,
+            )
+            for layer in range(1, 16)
+        }
+        student_logits_fp32 = torch.tensor(
+            [[-3.0, -0.5, 0.0, 2.0], [0.5, 1.0, 1.5, 3.0]],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        mask = torch.tensor([True, True])
+        baseline_hidden = hidden_channel_ce(
+            teacher_hidden_fp32,
+            student_hidden_fp32,
+            mask,
+        ).mean
+        baseline_output = output_logit_kd(
+            teacher_logits_fp32,
+            student_logits_fp32,
+            mask,
+        ).loss
+        baseline_total = combine_losses(baseline_hidden, baseline_output)
+        baseline_total.backward()
+        baseline_logit_gradient = student_logits_fp32.grad.detach().clone()
+
+        student_hidden_fp8 = {
+            layer: value.detach().clone().requires_grad_(True)
+            for layer, value in student_hidden_fp32.items()
+        }
+        student_logits_fp8 = student_logits_fp32.detach().clone().requires_grad_(True)
+        encoded_hidden = {
+            layer: quantize_teacher_target_fp8(value)
+            for layer, value in teacher_hidden_fp32.items()
+        }
+        encoded_logits = quantize_teacher_target_fp8(teacher_logits_fp32)
+        fp8_hidden = hidden_channel_ce(encoded_hidden, student_hidden_fp8, mask).mean
+        fp8_output = output_logit_kd(encoded_logits, student_logits_fp8, mask).loss
+        fp8_total = combine_losses(fp8_hidden, fp8_output)
+        fp8_total.backward()
+
+        torch.testing.assert_close(fp8_total, baseline_total, rtol=0.02, atol=0.02)
+        torch.testing.assert_close(
+            student_logits_fp8.grad,
+            baseline_logit_gradient,
+            rtol=0.08,
+            atol=0.01,
         )
 
     def test_empty_mask_and_nonfinite_targets_fail_loudly(self) -> None:
