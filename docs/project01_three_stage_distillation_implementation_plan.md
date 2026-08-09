@@ -1,7 +1,13 @@
 # Project01 Three-Stage Distillation Implementation Plan
 
 Date: 2026-08-07
-Status: implemented and process-isolated CUDA gates passed
+Status: historical implementation plan; superseded for the next run on 2026-08-09
+
+> This file documents the implemented 8K-tokenizer/PCA/output-KD runtime and its completed CUDA
+> gates. It is retained as implementation history. It must not be executed or treated as the
+> active objective. The approved replacement design is
+> `docs/project01_student_distillation_design.md`; its new implementation plan has not yet been
+> written.
 
 **Goal:** Replace the same-process 128K trainer with a fail-loud three-process runtime, verify all
 three stages on CUDA, then launch the `local_100m` controller without waiting for the full run to
