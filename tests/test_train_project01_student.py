@@ -165,6 +165,21 @@ class GateBatchTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            with self.assertRaisesRegex(RuntimeError, "parallel pipeline"):
+                _load_passing_gate(report, config)
+            payload = json.loads(report.read_text())
+            payload["materialize_long"].update(
+                target_device="cpu",
+                input_workers=4,
+                writer_workers=4,
+                max_inflight_targets=4,
+            )
+            payload["long_distill"].update(
+                verification_workers=4,
+                reader_workers=4,
+                max_prefetched_records=4,
+            )
+            report.write_text(json.dumps(payload), encoding="utf-8")
             loaded = _load_passing_gate(report, config)
             self.assertEqual(loaded["long_distill"]["physical_tokens"], 129_963)
 

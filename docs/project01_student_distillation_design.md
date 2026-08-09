@@ -278,6 +278,32 @@ process. Attention uses FA2
 
 ## Approved two-pass training / three-process runtime
 
+The long-target runtime uses the fixed checked-in parallel pipeline:
+
+```text
+Phase 2 input workers:          4
+Phase 2 writer workers:         4
+Phase 2 max in-flight targets:  4
+Phase 3 verification workers:   4
+Phase 3 reader workers:         4
+Phase 3 max prefetched records: 4
+```
+
+Phase 2 keeps one CUDA teacher. Each complete scaled-FP8 target is synchronously copied to an
+independent CPU DRAM record, all per-target CUDA tensors are released, and four workers serialize
+temporary Parquet shards. The four-target bound includes active writes and completed targets waiting
+for ordered publication. When all four slots are occupied, the next teacher forward waits. A slot is
+released only after ordered atomic rename and manifest publication.
+
+Phase 3 verifies every shard digest once with four workers, then reads and decodes at most four
+records ahead with four workers. GPU consumption remains in manifest order. The read path retains
+all stat, schema, codec, scalar, byte-length, dtype, finite-value, mask, token-count, and row-identity
+checks without repeating the already completed SHA-256 scan.
+
+Worker failure, stale temporary files, ordering drift, queue-bound drift, CUDA failure, and OOM are
+fatal. There is no retry, reduced-worker mode, synchronous fallback, or environment-variable
+override.
+
 ### Process 1: 8K short distillation
 
 Traverse the fixed raw-then-reasoning stream deterministically while the frozen teacher remains

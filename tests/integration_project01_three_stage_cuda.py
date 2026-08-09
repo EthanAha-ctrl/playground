@@ -29,6 +29,7 @@ from project01_teacher_logits import load_selected_teacher_embedding
 from project01_teacher_target_parquet import (
     LongTeacherTargetRecord,
     TeacherTargetShardMetadata,
+    offload_teacher_target_record_to_cpu,
     read_teacher_target_shard_strict,
     write_teacher_target_shard_atomic,
 )
@@ -287,7 +288,7 @@ def run_materialize(config_path: Path, workspace: Path) -> dict[str, object]:
         targets = collect_teacher_targets(
             teacher, cuda_batch, pca_bases, selected_embedding
         )
-        record = LongTeacherTargetRecord(
+        cuda_record = LongTeacherTargetRecord(
             physical_row_index=sequence.physical_row or 0,
             student_ids=cuda_batch.student_ids.to(torch.int32),
             teacher_ids=cuda_batch.teacher_ids.to(torch.int32),
@@ -296,6 +297,19 @@ def run_materialize(config_path: Path, workspace: Path) -> dict[str, object]:
             projected_hidden=targets.projected_hidden,
             logits_8k=targets.logits_8k,
         )
+        record = offload_teacher_target_record_to_cpu(cuda_record)
+        record_devices = {
+            record.student_ids.device.type,
+            record.teacher_ids.device.type,
+            record.valid_loss_mask.device.type,
+            record.eligible_mask.device.type,
+            record.logits_8k.values.device.type,
+            *(target.values.device.type for target in record.projected_hidden.values()),
+        }
+        if record_devices != {"cpu"}:
+            raise RuntimeError(f"CUDA gate target offload left devices {record_devices}")
+        del cuda_record, targets, cuda_batch, batch
+        torch.cuda.empty_cache()
         metadata = write_teacher_target_shard_atomic(
             workspace / "near-128k.parquet", record
         )
@@ -307,6 +321,10 @@ def run_materialize(config_path: Path, workspace: Path) -> dict[str, object]:
         "physical_tokens": record.token_count,
         "eligible_positions": record.eligible_count,
         "target_metadata": dataclasses.asdict(metadata),
+        "target_device": "cpu",
+        "input_workers": config.pipeline.phase2_input_workers,
+        "writer_workers": config.pipeline.phase2_writer_workers,
+        "max_inflight_targets": config.pipeline.phase2_max_inflight_targets,
         "elapsed_seconds": time.monotonic() - started,
         **peak,
     }
@@ -359,6 +377,9 @@ def run_long(config_path: Path, workspace: Path) -> dict[str, object]:
         "valid_positions": int(record.valid_loss_mask.sum().item()),
         "total_loss": float(loss.total.detach().item()),
         "gradient_norm": step.gradient_norm,
+        "verification_workers": config.pipeline.phase3_verification_workers,
+        "reader_workers": config.pipeline.phase3_reader_workers,
+        "max_prefetched_records": config.pipeline.phase3_max_prefetched_records,
         "elapsed_seconds": time.monotonic() - started,
         **_memory(),
     }

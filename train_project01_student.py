@@ -1877,6 +1877,31 @@ def _load_passing_gate(gate_report_path: Path, config_path: Path) -> dict[str, A
             raise RuntimeError(
                 f"CUDA gate {name} lacks a >={MIN_128K_GATE_TOKENS}-position trajectory"
             )
+    expected_pipeline = {
+        "materialize_long": {
+            "target_device": "cpu",
+            "input_workers": 4,
+            "writer_workers": 4,
+            "max_inflight_targets": 4,
+        },
+        "long_distill": {
+            "verification_workers": 4,
+            "reader_workers": 4,
+            "max_prefetched_records": 4,
+        },
+    }
+    for stage_name, expected_fields in expected_pipeline.items():
+        stage = report[stage_name]
+        mismatches = {
+            field: {"expected": expected, "actual": stage.get(field)}
+            for field, expected in expected_fields.items()
+            if stage.get(field) != expected
+        }
+        if mismatches:
+            raise RuntimeError(
+                f"CUDA gate parallel pipeline contract mismatch in {stage_name}: "
+                f"{mismatches}"
+            )
     return report
 
 

@@ -301,6 +301,42 @@ class TeacherTargetParquetTests(unittest.TestCase):
                     expected_deferred_manifest_sha256="a" * 64,
                 )
 
+    def test_manifest_resume_rejects_unlisted_final_or_temporary_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            listed = write_teacher_target_shard_atomic(
+                root / "row-17.parquet", fixture_record()
+            )
+            manifest_path = root / "targets.json"
+            manifest = TeacherTargetManifest(
+                status="in_progress",
+                profile_name="local_100m",
+                deferred_manifest_sha256="a" * 64,
+                shards=(listed,),
+            )
+            write_teacher_target_manifest_atomic(manifest_path, manifest)
+            write_teacher_target_shard_atomic(
+                root / "row-23.parquet",
+                dataclasses.replace(fixture_record(), physical_row_index=23),
+            )
+            with self.assertRaisesRegex(RuntimeError, "unlisted"):
+                load_teacher_target_manifest_strict(
+                    manifest_path,
+                    target_dir=root,
+                    expected_profile_name="local_100m",
+                    expected_deferred_manifest_sha256="a" * 64,
+                )
+
+            (root / "row-23.parquet").unlink()
+            (root / "row-23.parquet.tmp").write_bytes(b"partial")
+            with self.assertRaisesRegex(FileExistsError, "temporary"):
+                load_teacher_target_manifest_strict(
+                    manifest_path,
+                    target_dir=root,
+                    expected_profile_name="local_100m",
+                    expected_deferred_manifest_sha256="a" * 64,
+                )
+
     def test_manifest_rejects_reordered_shards_and_stale_temporary(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

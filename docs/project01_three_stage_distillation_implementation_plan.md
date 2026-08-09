@@ -143,6 +143,21 @@ actual nondecreasing `cu_seqlens`, local positions, fixed 65-entry shape, and ex
 before entering the compiled graph. This removes the Python-int `max_seqlen` guard while retaining
 document isolation.
 
+## Parallel long-target pipeline
+
+Both profiles explicitly configure four reasoning input workers, four Phase 2 writers, a total
+four-target Phase 2 in-flight bound, four Phase 3 digest workers, four Phase 3 readers, and a total
+four-record Phase 3 prefetch bound. These values are checked-in and exact.
+
+Phase 2 acquires target capacity before teacher inference. It offloads the complete FP8 target to an
+owned CPU record, releases CUDA target buffers, and submits the record to a temporary-file writer.
+Temporary writes may finish out of order; rename and manifest publication remain ordered. Writer
+overflow pauses teacher inference, and a worker exception wakes a blocked producer.
+
+Phase 3 performs one parallel full-digest audit and then skips duplicate per-read digests. Ordered
+reader prefetch overlaps Parquet decode with GPU training while preserving manifest, optimizer, and
+scheduler order.
+
 ## Chunked loss contract
 
 - Loss chunk size: exactly 2,048 physical positions.

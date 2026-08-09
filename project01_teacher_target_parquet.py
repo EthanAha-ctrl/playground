@@ -348,6 +348,26 @@ def load_teacher_target_manifest_strict(
         shards=tuple(TeacherTargetShardMetadata(**item) for item in shards_payload),
     )
     manifest.validate()
+    stale_temporaries = sorted(path.name for path in target_dir.glob("*.parquet.tmp"))
+    if stale_temporaries:
+        raise FileExistsError(
+            "stale teacher-target shard temporary files exist: "
+            f"{stale_temporaries}"
+        )
+    expected_filenames = {shard.filename for shard in manifest.shards}
+    actual_filenames = {path.name for path in target_dir.glob("*.parquet")}
+    unlisted_filenames = sorted(actual_filenames - expected_filenames)
+    if unlisted_filenames:
+        raise RuntimeError(
+            "teacher-target directory contains unlisted published shards: "
+            f"{unlisted_filenames}"
+        )
+    missing_filenames = sorted(expected_filenames - actual_filenames)
+    if missing_filenames:
+        raise FileNotFoundError(
+            "teacher-target manifest lists missing shards: "
+            f"{missing_filenames}"
+        )
     if require_complete and manifest.status != "complete":
         raise RuntimeError("teacher-target manifest is not complete")
     if type(verification_workers) is not int or verification_workers <= 0:
