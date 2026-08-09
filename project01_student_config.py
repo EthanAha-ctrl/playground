@@ -61,6 +61,16 @@ class PrecisionConfig:
 
 
 @dataclasses.dataclass(frozen=True)
+class PipelineConfig:
+    phase2_input_workers: int
+    phase2_writer_workers: int
+    phase2_max_inflight_targets: int
+    phase3_verification_workers: int
+    phase3_reader_workers: int
+    phase3_max_prefetched_records: int
+
+
+@dataclasses.dataclass(frozen=True)
 class PathConfig:
     teacher_gguf: Path
     tokenizer_dir: Path
@@ -76,6 +86,7 @@ class Project01StudentConfig:
     optimizer: OptimizerConfig
     schedule: ScheduleConfig
     precision: PrecisionConfig
+    pipeline: PipelineConfig
     paths: PathConfig
     hidden_objective: str
     hidden_loss_weight: float
@@ -84,8 +95,19 @@ class Project01StudentConfig:
 
 
 _ROOT_KEYS = frozenset(
-    {"profile", "architecture", "optimizer", "schedule", "precision", "paths", "loss"}
+    {
+        "profile",
+        "architecture",
+        "optimizer",
+        "schedule",
+        "precision",
+        "pipeline",
+        "paths",
+        "loss",
+    }
 )
+_PIPELINE_KEYS = frozenset(field.name for field in dataclasses.fields(PipelineConfig))
+_FIXED_PIPELINE = PipelineConfig(4, 4, 4, 4, 4, 4)
 _PROFILE_BUDGETS = {
     "local_100m": (50_000_000, 50_000_000, 10_000_000),
     "server_350m": (300_000_000, 50_000_000, 25_000_000),
@@ -124,6 +146,7 @@ def load_student_config(path: Path) -> Project01StudentConfig:
     optimizer_payload = _mapping(payload["optimizer"], "optimizer")
     schedule_payload = _mapping(payload["schedule"], "schedule")
     precision_payload = _mapping(payload["precision"], "precision")
+    pipeline_payload = _mapping(payload["pipeline"], "pipeline")
     paths_payload = _mapping(payload["paths"], "paths")
     loss_payload = _mapping(payload["loss"], "loss")
     _reject_unknown(
@@ -178,6 +201,18 @@ def load_student_config(path: Path) -> Project01StudentConfig:
         PrecisionConfig("bfloat16", "bfloat16", "bfloat16", "float32"),
         "precision",
     )
+    _reject_unknown(pipeline_payload, _PIPELINE_KEYS, "pipeline")
+    if set(pipeline_payload) != _PIPELINE_KEYS:
+        raise ValueError(f"pipeline keys must be exactly {sorted(_PIPELINE_KEYS)}")
+    for name, value in pipeline_payload.items():
+        if type(value) is not int or value <= 0:
+            raise TypeError(f"pipeline.{name} must be a positive integer")
+    pipeline = PipelineConfig(**pipeline_payload)
+    if pipeline.phase2_writer_workers > pipeline.phase2_max_inflight_targets:
+        raise ValueError("pipeline Phase 2 writers exceed the in-flight target bound")
+    if pipeline.phase3_reader_workers > pipeline.phase3_max_prefetched_records:
+        raise ValueError("pipeline Phase 3 readers exceed the prefetch bound")
+    _require_exact(pipeline, _FIXED_PIPELINE, "pipeline")
     paths = PathConfig(**{key: Path(value) for key, value in paths_payload.items()})
     hidden_objective = str(loss_payload["hidden_objective"])
     _require_exact(
@@ -195,6 +230,7 @@ def load_student_config(path: Path) -> Project01StudentConfig:
         optimizer=optimizer,
         schedule=schedule,
         precision=precision,
+        pipeline=pipeline,
         paths=paths,
         hidden_objective=hidden_objective,
         hidden_loss_weight=hidden_weight,

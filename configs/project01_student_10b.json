@@ -3,6 +3,7 @@
   "loss": {"hidden_objective": "raw_projected_hidden_mse_v1", "hidden_weight": 0.9, "output_kd_weight": 0.1, "temperature": 1.0},
   "optimizer": {"name": "AdamW", "peak_lr": 0.0003, "betas": [0.9, 0.95], "eps": 1e-8, "weight_decay": 0.01, "grad_clip_norm": 1.0},
   "paths": {"teacher_gguf": "/mnt/s8t/lm_studio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf", "tokenizer_dir": "artifacts/project01/tokenizer", "teacher_pca": "artifacts/project01/teacher_pca/teacher_pca.pt", "raw_corpus": "/mnt/s8t/dataset-corpus/EleutherAI/SmolLM2-135M-10B", "reasoning_corpus": "reports/project01_teacher_reasoning_trajectory_manifest_128k_1428571429.json"},
+  "pipeline": {"phase2_input_workers": 4, "phase2_writer_workers": 4, "phase2_max_inflight_targets": 4, "phase3_verification_workers": 4, "phase3_reader_workers": 4, "phase3_max_prefetched_records": 4},
   "precision": {"parameter_dtype": "bfloat16", "gradient_dtype": "bfloat16", "optimizer_moment_dtype": "bfloat16", "loss_dtype": "float32"},
   "profile": {"name": "full_10b", "raw_tokens": 8571428571, "reasoning_tokens": 1428571429, "rolling_checkpoint_tokens": 100000000},
   "schedule": {"warmup_fraction": 0.02, "final_lr_fraction": 0.1}

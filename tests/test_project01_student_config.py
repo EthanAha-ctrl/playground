@@ -39,6 +39,17 @@ class StudentConfigTests(unittest.TestCase):
                 )
                 self.assertEqual(config.optimizer.name, "AdamW")
                 self.assertEqual(config.precision.parameter_dtype, "bfloat16")
+                self.assertEqual(
+                    (
+                        config.pipeline.phase2_input_workers,
+                        config.pipeline.phase2_writer_workers,
+                        config.pipeline.phase2_max_inflight_targets,
+                        config.pipeline.phase3_verification_workers,
+                        config.pipeline.phase3_reader_workers,
+                        config.pipeline.phase3_max_prefetched_records,
+                    ),
+                    (4, 4, 4, 4, 4, 4),
+                )
 
     def test_unknown_keys_and_wrong_optimizer_fail_loudly(self) -> None:
         payload = json.loads(Path("configs/project01_student_100m.json").read_text())
@@ -78,6 +89,41 @@ class StudentConfigTests(unittest.TestCase):
                 path = Path(directory) / "bad.json"
                 path.write_text(json.dumps(invalid), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, message):
+                    load_student_config(path)
+
+    def test_pipeline_rejects_noninteger_and_invalid_worker_bounds(self) -> None:
+        payload = json.loads(Path("configs/project01_student_100m.json").read_text())
+        cases = (
+            (
+                "noninteger worker",
+                {**payload["pipeline"], "phase2_input_workers": 4.0},
+                TypeError,
+                "positive integer",
+            ),
+            (
+                "writer bound",
+                {
+                    **payload["pipeline"],
+                    "phase2_max_inflight_targets": 3,
+                },
+                ValueError,
+                "writers exceed",
+            ),
+            (
+                "reader bound",
+                {
+                    **payload["pipeline"],
+                    "phase3_max_prefetched_records": 3,
+                },
+                ValueError,
+                "readers exceed",
+            ),
+        )
+        for label, pipeline, error_type, message in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "bad.json"
+                path.write_text(json.dumps({**payload, "pipeline": pipeline}), encoding="utf-8")
+                with self.assertRaisesRegex(error_type, message):
                     load_student_config(path)
 
 
