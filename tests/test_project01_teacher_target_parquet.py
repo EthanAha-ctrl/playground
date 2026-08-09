@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import dataclasses
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pyarrow.parquet as pq
 import torch
+
+import project01_teacher_target_parquet as target_parquet
 
 from project01_teacher_target_fp8 import quantize_teacher_target_fp8
 from project01_teacher_target_parquet import (
@@ -51,6 +56,121 @@ def fixture_record() -> LongTeacherTargetRecord:
 
 
 class TeacherTargetParquetTests(unittest.TestCase):
+    def test_parallel_manifest_verification_hashes_each_shard_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shards = tuple(
+                write_teacher_target_shard_atomic(
+                    root / f"row-{row}.parquet",
+                    dataclasses.replace(fixture_record(), physical_row_index=row),
+                )
+                for row in (17, 23, 29, 31)
+            )
+            manifest_path = root / "targets.json"
+            expected = TeacherTargetManifest(
+                status="complete",
+                profile_name="local_100m",
+                deferred_manifest_sha256="a" * 64,
+                shards=shards,
+            )
+            write_teacher_target_manifest_atomic(manifest_path, expected)
+            original = target_parquet._sha256_file
+            counts: dict[str, int] = {}
+            lock = threading.Lock()
+
+            def counting_sha(path):
+                with lock:
+                    counts[Path(path).name] = counts.get(Path(path).name, 0) + 1
+                return original(path)
+
+            with mock.patch(
+                "project01_teacher_target_parquet._sha256_file",
+                side_effect=counting_sha,
+            ):
+                actual = load_teacher_target_manifest_strict(
+                    manifest_path,
+                    target_dir=root,
+                    expected_profile_name="local_100m",
+                    expected_deferred_manifest_sha256="a" * 64,
+                    require_complete=True,
+                    verification_workers=4,
+                )
+
+            self.assertEqual(actual, expected)
+            self.assertEqual(counts, {shard.filename: 1 for shard in shards})
+
+    def test_prefetched_records_complete_out_of_order_and_yield_in_manifest_order(self) -> None:
+        shards = tuple(
+            target_parquet.TeacherTargetShardMetadata(
+                filename=f"row-{row}.parquet",
+                physical_row_index=row,
+                token_count=3,
+                eligible_count=1,
+                size_bytes=100,
+                sha256=f"{row:064x}",
+            )
+            for row in (1, 2, 3, 4)
+        )
+        manifest = TeacherTargetManifest(
+            status="complete",
+            profile_name="local_100m",
+            deferred_manifest_sha256="a" * 64,
+            shards=shards,
+        )
+        completion_order: list[int] = []
+        active = 0
+        maximum_active = 0
+        lock = threading.Lock()
+
+        def delayed_read(path, *, expected_metadata, verify_digest):
+            nonlocal active, maximum_active
+            self.assertFalse(verify_digest)
+            row = expected_metadata.physical_row_index
+            with lock:
+                active += 1
+                maximum_active = max(maximum_active, active)
+            time.sleep(0.01 * (5 - row))
+            with lock:
+                active -= 1
+                completion_order.append(row)
+            return dataclasses.replace(fixture_record(), physical_row_index=row)
+
+        stats = target_parquet.TeacherTargetPrefetchStats()
+        with tempfile.TemporaryDirectory() as temporary, mock.patch(
+            "project01_teacher_target_parquet.read_teacher_target_shard_strict",
+            side_effect=delayed_read,
+        ):
+            records = list(
+                target_parquet.iter_teacher_target_shards_prefetched(
+                    manifest,
+                    target_dir=Path(temporary),
+                    reader_workers=4,
+                    max_prefetched_records=4,
+                    stats=stats,
+                )
+            )
+
+        self.assertGreaterEqual(maximum_active, 2)
+        self.assertNotEqual(completion_order, [1, 2, 3, 4])
+        self.assertEqual([record.physical_row_index for record in records], [1, 2, 3, 4])
+        self.assertEqual(stats.maximum_inflight_records, 4)
+
+    def test_temporary_shard_is_invisible_until_explicit_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "row-000000017.parquet"
+            metadata = target_parquet.write_teacher_target_shard_temporary(
+                path, fixture_record()
+            )
+            temporary_path = path.with_suffix(".parquet.tmp")
+            self.assertFalse(path.exists())
+            self.assertTrue(temporary_path.is_file())
+
+            target_parquet.publish_teacher_target_shard_temporary(path, metadata)
+
+            self.assertTrue(path.is_file())
+            self.assertFalse(temporary_path.exists())
+            target_parquet.verify_teacher_target_shard_metadata(path, metadata)
+
     def test_round_trip_preserves_raw_fp8_bf16_ids_and_masks(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "row-000000017.parquet"

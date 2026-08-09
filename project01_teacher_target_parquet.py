@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import dataclasses
+import concurrent.futures
 import hashlib
 import json
 import os
 import re
+from collections import deque
 from pathlib import Path
 from typing import Mapping
 
@@ -215,6 +217,15 @@ def verify_teacher_target_shard_metadata(
     path: Path,
     metadata: TeacherTargetShardMetadata,
 ) -> None:
+    verify_teacher_target_shard_stat(path, metadata)
+    if _sha256_file(path) != metadata.sha256:
+        raise RuntimeError("teacher-target shard SHA-256 mismatch")
+
+
+def verify_teacher_target_shard_stat(
+    path: Path,
+    metadata: TeacherTargetShardMetadata,
+) -> None:
     path = Path(path)
     metadata.validate()
     temporary = _temporary_path(path)
@@ -226,8 +237,6 @@ def verify_teacher_target_shard_metadata(
         raise RuntimeError("teacher-target shard filename mismatch")
     if path.stat().st_size != metadata.size_bytes:
         raise RuntimeError("teacher-target shard size mismatch")
-    if _sha256_file(path) != metadata.sha256:
-        raise RuntimeError("teacher-target shard SHA-256 mismatch")
 
 
 def write_teacher_target_manifest_atomic(
@@ -269,6 +278,7 @@ def load_teacher_target_manifest_strict(
     expected_profile_name: str,
     expected_deferred_manifest_sha256: str,
     require_complete: bool = False,
+    verification_workers: int = 1,
 ) -> TeacherTargetManifest:
     path = Path(path)
     temporary = _temporary_path(path)
@@ -310,12 +320,47 @@ def load_teacher_target_manifest_strict(
     manifest.validate()
     if require_complete and manifest.status != "complete":
         raise RuntimeError("teacher-target manifest is not complete")
-    for shard in manifest.shards:
-        verify_teacher_target_shard_metadata(target_dir / shard.filename, shard)
+    if type(verification_workers) is not int or verification_workers <= 0:
+        raise ValueError("verification_workers must be a positive integer")
+    shard_iterator = iter(manifest.shards)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=verification_workers)
+    pending: set[concurrent.futures.Future] = set()
+
+    def submit_one() -> bool:
+        try:
+            shard = next(shard_iterator)
+        except StopIteration:
+            return False
+        pending.add(
+            executor.submit(
+                verify_teacher_target_shard_metadata,
+                target_dir / shard.filename,
+                shard,
+            )
+        )
+        return True
+
+    try:
+        for _ in range(verification_workers):
+            if not submit_one():
+                break
+        while pending:
+            completed, _ = concurrent.futures.wait(
+                pending,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for future in completed:
+                pending.remove(future)
+                future.result()
+                submit_one()
+    finally:
+        for future in pending:
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
     return manifest
 
 
-def write_teacher_target_shard_atomic(
+def write_teacher_target_shard_temporary(
     path: Path,
     record: LongTeacherTargetRecord,
 ) -> TeacherTargetShardMetadata:
@@ -340,21 +385,47 @@ def write_teacher_target_shard_atomic(
         os.fsync(file_descriptor)
     finally:
         os.close(file_descriptor)
+    metadata = TeacherTargetShardMetadata(
+        filename=path.name,
+        physical_row_index=record.physical_row_index,
+        token_count=record.token_count,
+        eligible_count=record.eligible_count,
+        size_bytes=temporary.stat().st_size,
+        sha256=_sha256_file(temporary),
+    )
+    metadata.validate()
+    return metadata
+
+
+def publish_teacher_target_shard_temporary(
+    path: Path,
+    metadata: TeacherTargetShardMetadata,
+) -> None:
+    path = Path(path)
+    temporary = _temporary_path(path)
+    metadata.validate()
+    if path.exists():
+        raise FileExistsError(f"refusing to overwrite teacher-target shard: {path}")
+    if not temporary.is_file():
+        raise FileNotFoundError(f"teacher-target temporary shard is missing: {temporary}")
+    if path.name != metadata.filename:
+        raise RuntimeError("teacher-target temporary filename mismatch")
+    if temporary.stat().st_size != metadata.size_bytes:
+        raise RuntimeError("teacher-target temporary size mismatch")
     os.replace(temporary, path)
     directory_fd = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(directory_fd)
     finally:
         os.close(directory_fd)
-    metadata = TeacherTargetShardMetadata(
-        filename=path.name,
-        physical_row_index=record.physical_row_index,
-        token_count=record.token_count,
-        eligible_count=record.eligible_count,
-        size_bytes=path.stat().st_size,
-        sha256=_sha256_file(path),
-    )
-    metadata.validate()
+
+
+def write_teacher_target_shard_atomic(
+    path: Path,
+    record: LongTeacherTargetRecord,
+) -> TeacherTargetShardMetadata:
+    metadata = write_teacher_target_shard_temporary(path, record)
+    publish_teacher_target_shard_temporary(path, metadata)
     return metadata
 
 
@@ -393,6 +464,7 @@ def read_teacher_target_shard_strict(
     path: Path,
     *,
     expected_metadata: TeacherTargetShardMetadata | None = None,
+    verify_digest: bool = True,
 ) -> LongTeacherTargetRecord:
     path = Path(path)
     temporary = _temporary_path(path)
@@ -401,7 +473,10 @@ def read_teacher_target_shard_strict(
     if not path.is_file():
         raise FileNotFoundError(f"teacher-target shard is missing: {path}")
     if expected_metadata is not None:
-        verify_teacher_target_shard_metadata(path, expected_metadata)
+        if verify_digest:
+            verify_teacher_target_shard_metadata(path, expected_metadata)
+        else:
+            verify_teacher_target_shard_stat(path, expected_metadata)
 
     parquet = pq.ParquetFile(path)
     if parquet.schema_arrow != _schema():
@@ -450,3 +525,69 @@ def read_teacher_target_shard_strict(
     ):
         raise RuntimeError("teacher-target shard scalar metadata mismatch")
     return record
+
+
+@dataclasses.dataclass
+class TeacherTargetPrefetchStats:
+    maximum_inflight_records: int = 0
+
+
+def iter_teacher_target_shards_prefetched(
+    manifest: TeacherTargetManifest,
+    *,
+    target_dir: Path,
+    reader_workers: int,
+    max_prefetched_records: int,
+    stats: TeacherTargetPrefetchStats,
+):
+    manifest.validate()
+    if type(reader_workers) is not int or reader_workers <= 0:
+        raise ValueError("reader_workers must be a positive integer")
+    if type(max_prefetched_records) is not int or max_prefetched_records <= 0:
+        raise ValueError("max_prefetched_records must be a positive integer")
+    if reader_workers > max_prefetched_records:
+        raise ValueError("reader workers exceed the prefetch bound")
+    if not isinstance(stats, TeacherTargetPrefetchStats):
+        raise TypeError("stats must be a TeacherTargetPrefetchStats")
+    target_dir = Path(target_dir)
+    shard_iterator = iter(manifest.shards)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=reader_workers)
+    pending: deque[concurrent.futures.Future] = deque()
+
+    def submit_one() -> bool:
+        try:
+            shard = next(shard_iterator)
+        except StopIteration:
+            return False
+        pending.append(
+            executor.submit(
+                read_teacher_target_shard_strict,
+                target_dir / shard.filename,
+                expected_metadata=shard,
+                verify_digest=False,
+            )
+        )
+        stats.maximum_inflight_records = max(
+            stats.maximum_inflight_records,
+            len(pending),
+        )
+        return True
+
+    try:
+        for _ in range(max_prefetched_records):
+            if not submit_one():
+                break
+        while pending:
+            for future in pending:
+                if future.done() and future.exception() is not None:
+                    raise future.exception()
+            record = pending.popleft().result()
+            for future in pending:
+                if future.done() and future.exception() is not None:
+                    raise future.exception()
+            submit_one()
+            yield record
+    finally:
+        for future in pending:
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
