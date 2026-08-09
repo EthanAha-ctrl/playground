@@ -7,6 +7,8 @@ import tempfile
 import unittest
 import hashlib
 import json
+import threading
+import time
 from pathlib import Path
 from unittest import mock
 
@@ -39,6 +41,7 @@ from train_project01_student import (
 )
 from project01_student_loss import DistillationLossOutput, HiddenLossOutput, OutputKDLoss
 from project01_teacher_target_fp8 import quantize_teacher_target_fp8
+from project01_teacher_target_parquet import TeacherTargetShardMetadata
 
 
 class SchedulerTests(unittest.TestCase):
@@ -419,6 +422,106 @@ class OptimizerTests(unittest.TestCase):
         malformed = dataclasses.replace(batch, cu_seqlens=batch.cu_seqlens[:-1])
         with self.assertRaisesRegex(ValueError, "65"):
             compiled(malformed)
+
+
+class WriterPipelineTests(unittest.TestCase):
+    def test_later_writer_failure_wakes_capacity_waiter_before_oldest_finishes(self) -> None:
+        release_oldest = threading.Event()
+        release_others = threading.Event()
+
+        def write_temporary(path, record):
+            if record == 0:
+                release_oldest.wait(timeout=2.0)
+            elif record == 1:
+                time.sleep(0.05)
+                raise RuntimeError("writer boom")
+            else:
+                release_others.wait(timeout=2.0)
+            return TeacherTargetShardMetadata(
+                filename=path.name,
+                physical_row_index=record,
+                token_count=1,
+                eligible_count=1,
+                size_bytes=1,
+                sha256=f"{record + 1:064x}",
+            )
+
+        pipeline = student_training._OrderedTargetWriterPipeline(
+            writer_workers=4,
+            max_inflight_targets=4,
+            write_temporary=write_temporary,
+            publish_temporary=lambda path, metadata: None,
+            publish_manifest=lambda metadata: None,
+        )
+        for row in range(4):
+            pipeline.submit(Path(f"row-{row}.parquet"), row)
+
+        started = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "writer boom"):
+            pipeline.wait_for_capacity()
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertFalse(release_oldest.is_set())
+
+        release_oldest.set()
+        release_others.set()
+        pipeline.abort()
+
+    def test_four_unpublished_targets_block_capacity_before_fifth_launch(self) -> None:
+        releases = [threading.Event() for _ in range(4)]
+        published: list[int] = []
+
+        def write_temporary(path, record):
+            releases[record].wait(timeout=2.0)
+            return TeacherTargetShardMetadata(
+                filename=path.name,
+                physical_row_index=record,
+                token_count=1,
+                eligible_count=1,
+                size_bytes=1,
+                sha256=f"{record + 1:064x}",
+            )
+
+        pipeline = student_training._OrderedTargetWriterPipeline(
+            writer_workers=4,
+            max_inflight_targets=4,
+            write_temporary=write_temporary,
+            publish_temporary=lambda path, metadata: None,
+            publish_manifest=lambda metadata: published.append(
+                metadata.physical_row_index
+            ),
+        )
+        for row in range(4):
+            pipeline.wait_for_capacity()
+            pipeline.submit(Path(f"row-{row}.parquet"), row)
+
+        fifth_launched = threading.Event()
+        failure: list[BaseException] = []
+
+        def wait_then_launch() -> None:
+            try:
+                pipeline.wait_for_capacity()
+                fifth_launched.set()
+            except BaseException as error:
+                failure.append(error)
+
+        waiter = threading.Thread(target=wait_then_launch)
+        waiter.start()
+        time.sleep(0.05)
+        self.assertFalse(fifth_launched.is_set())
+        releases[0].set()
+        waiter.join(timeout=1.0)
+        self.assertFalse(waiter.is_alive())
+        self.assertFalse(failure)
+        self.assertTrue(fifth_launched.is_set())
+        self.assertEqual(published, [0])
+
+        for release in releases[1:]:
+            release.set()
+        pipeline.drain()
+        pipeline.close()
+        self.assertEqual(published, [0, 1, 2, 3])
+        self.assertEqual(pipeline.maximum_inflight_targets, 4)
+        self.assertEqual(pipeline.pause_count, 1)
 
 
 class PCALoaderTests(unittest.TestCase):

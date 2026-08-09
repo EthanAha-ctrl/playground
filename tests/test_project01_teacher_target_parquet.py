@@ -56,6 +56,32 @@ def fixture_record() -> LongTeacherTargetRecord:
 
 
 class TeacherTargetParquetTests(unittest.TestCase):
+    def test_record_offload_owns_detached_cpu_tensor_copies(self) -> None:
+        source = fixture_record()
+        offloaded = target_parquet.offload_teacher_target_record_to_cpu(source)
+
+        tensors = [
+            offloaded.student_ids,
+            offloaded.teacher_ids,
+            offloaded.valid_loss_mask,
+            offloaded.eligible_mask,
+            offloaded.logits_8k.values,
+            offloaded.logits_8k.scales,
+            *(
+                tensor
+                for layer in TEACHER_LAYERS
+                for tensor in (
+                    offloaded.projected_hidden[layer].values,
+                    offloaded.projected_hidden[layer].scales,
+                )
+            ),
+        ]
+        self.assertTrue(all(tensor.device.type == "cpu" for tensor in tensors))
+        self.assertTrue(all(not tensor.requires_grad for tensor in tensors))
+        self.assertNotEqual(offloaded.student_ids.data_ptr(), source.student_ids.data_ptr())
+        self.assertNotEqual(
+            offloaded.logits_8k.values.data_ptr(), source.logits_8k.values.data_ptr()
+        )
     def test_parallel_manifest_verification_hashes_each_shard_once(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

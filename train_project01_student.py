@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
 import hashlib
 import json
@@ -12,7 +13,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
@@ -69,10 +72,14 @@ from project01_deferred_long import (
 from project01_teacher_target_parquet import (
     LongTeacherTargetRecord,
     TeacherTargetManifest,
+    TeacherTargetPrefetchStats,
+    TeacherTargetShardMetadata,
+    iter_teacher_target_shards_prefetched,
     load_teacher_target_manifest_strict,
-    read_teacher_target_shard_strict,
+    offload_teacher_target_record_to_cpu,
+    publish_teacher_target_shard_temporary,
     write_teacher_target_manifest_atomic,
-    write_teacher_target_shard_atomic,
+    write_teacher_target_shard_temporary,
 )
 from preflight_project01_teacher_reasoning_prompts import load_special_student_ids
 from project01_student_checkpoint import (
@@ -1226,6 +1233,120 @@ def run_short_distill_stage(
     return result
 
 
+@dataclasses.dataclass(frozen=True)
+class _PendingTargetWrite:
+    path: Path
+    future: concurrent.futures.Future
+
+
+class _OrderedTargetWriterPipeline:
+    def __init__(
+        self,
+        *,
+        writer_workers: int,
+        max_inflight_targets: int,
+        write_temporary=write_teacher_target_shard_temporary,
+        publish_temporary=publish_teacher_target_shard_temporary,
+        publish_manifest,
+    ) -> None:
+        if type(writer_workers) is not int or writer_workers <= 0:
+            raise ValueError("writer_workers must be a positive integer")
+        if type(max_inflight_targets) is not int or max_inflight_targets <= 0:
+            raise ValueError("max_inflight_targets must be a positive integer")
+        if writer_workers > max_inflight_targets:
+            raise ValueError("writer workers exceed the in-flight target bound")
+        self._max_inflight_targets = max_inflight_targets
+        self._write_temporary = write_temporary
+        self._publish_temporary = publish_temporary
+        self._publish_manifest = publish_manifest
+        self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=writer_workers)
+        self._pending: deque[_PendingTargetWrite] = deque()
+        self._condition = threading.Condition()
+        self._fatal_error: BaseException | None = None
+        self._closed = False
+        self.maximum_inflight_targets = 0
+        self.pause_count = 0
+        self.pause_seconds = 0.0
+
+    def _future_done(self, future: concurrent.futures.Future) -> None:
+        error: BaseException | None = None
+        if not future.cancelled():
+            try:
+                error = future.exception()
+            except BaseException as caught:
+                error = caught
+        with self._condition:
+            if error is not None and self._fatal_error is None:
+                self._fatal_error = error
+            self._condition.notify_all()
+
+    def _raise_fatal(self) -> None:
+        if self._fatal_error is not None:
+            raise self._fatal_error
+
+    def _publish_oldest(self) -> None:
+        if not self._pending:
+            raise RuntimeError("writer pipeline has no target to publish")
+        pending = self._pending[0]
+        with self._condition:
+            while not pending.future.done() and self._fatal_error is None:
+                self._condition.wait()
+            self._raise_fatal()
+        metadata = pending.future.result()
+        if not isinstance(metadata, TeacherTargetShardMetadata):
+            raise TypeError("writer worker returned invalid target metadata")
+        self._publish_temporary(pending.path, metadata)
+        self._publish_manifest(metadata)
+        self._pending.popleft()
+
+    def wait_for_capacity(self) -> None:
+        if self._closed:
+            raise RuntimeError("writer pipeline is closed")
+        self._raise_fatal()
+        if len(self._pending) < self._max_inflight_targets:
+            return
+        started = time.monotonic()
+        self.pause_count += 1
+        self._publish_oldest()
+        self.pause_seconds += time.monotonic() - started
+        self._raise_fatal()
+
+    def submit(self, path: Path, record: Any) -> None:
+        if self._closed:
+            raise RuntimeError("writer pipeline is closed")
+        self._raise_fatal()
+        if len(self._pending) >= self._max_inflight_targets:
+            raise RuntimeError("writer pipeline submit exceeded the in-flight target bound")
+        future = self._executor.submit(self._write_temporary, Path(path), record)
+        future.add_done_callback(self._future_done)
+        self._pending.append(_PendingTargetWrite(Path(path), future))
+        self.maximum_inflight_targets = max(
+            self.maximum_inflight_targets,
+            len(self._pending),
+        )
+
+    def drain(self) -> None:
+        while self._pending:
+            self._publish_oldest()
+        self._raise_fatal()
+
+    def close(self) -> None:
+        if self._closed:
+            raise RuntimeError("writer pipeline is already closed")
+        if self._pending:
+            raise RuntimeError("writer pipeline cannot close with unpublished targets")
+        self._closed = True
+        self._executor.shutdown(wait=True, cancel_futures=True)
+
+    def abort(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for pending in self._pending:
+            pending.future.cancel()
+        self._executor.shutdown(wait=True, cancel_futures=True)
+
+
 def run_materialize_long_stage(
     config_path: Path,
     gate_report_path: Path,
@@ -1259,6 +1380,7 @@ def run_materialize_long_stage(
             target_dir=target_dir,
             expected_profile_name=config.profile.name,
             expected_deferred_manifest_sha256=deferred_sha256,
+            verification_workers=config.pipeline.phase2_writer_workers,
         )
         published = list(existing.shards)
         if existing.status == "complete":
@@ -1288,90 +1410,110 @@ def run_materialize_long_stage(
     )
     deferred_index = 0
     remaining = config.profile.reasoning_tokens
-    with LlamaCppGemma4Teacher(
-        config.paths.teacher_gguf,
-        n_ctx=131_072,
-        n_batch=4_096,
-        n_ubatch=512,
-        n_seq_max=1,
-    ) as teacher:
-        for sequence in reasoning_stream:
-            routed, taken = apply_sequence_budget(
-                sequence,
-                remaining_eligible_budget=remaining,
-            )
-            if taken <= 0:
-                break
-            remaining -= taken
-            if deferred_index >= len(deferred.rows):
-                if remaining == 0:
-                    break
-                continue
-            expected_row = deferred.rows[deferred_index]
-            if routed.physical_row is None:
-                raise RuntimeError("reasoning replay row lacks its physical index")
-            if routed.physical_row < expected_row.physical_row_index:
-                if remaining == 0:
-                    break
-                continue
-            if routed.physical_row > expected_row.physical_row_index:
-                raise RuntimeError(
-                    f"deferred physical row {expected_row.physical_row_index} disappeared from replay"
+
+    def publish_manifest_prefix(metadata: TeacherTargetShardMetadata) -> None:
+        expected = deferred.rows[len(published)]
+        if metadata.physical_row_index != expected.physical_row_index:
+            raise RuntimeError("writer metadata differs from the next deferred row")
+        published.append(metadata)
+        write_teacher_target_manifest_atomic(
+            manifest_path,
+            TeacherTargetManifest(
+                status="in_progress",
+                profile_name=config.profile.name,
+                deferred_manifest_sha256=deferred_sha256,
+                shards=tuple(published),
+            ),
+        )
+
+    writer_pipeline = _OrderedTargetWriterPipeline(
+        writer_workers=config.pipeline.phase2_writer_workers,
+        max_inflight_targets=config.pipeline.phase2_max_inflight_targets,
+        publish_manifest=publish_manifest_prefix,
+    )
+    try:
+        with LlamaCppGemma4Teacher(
+            config.paths.teacher_gguf,
+            n_ctx=131_072,
+            n_batch=4_096,
+            n_ubatch=512,
+            n_seq_max=1,
+        ) as teacher:
+            for sequence in reasoning_stream:
+                routed, taken = apply_sequence_budget(
+                    sequence,
+                    remaining_eligible_budget=remaining,
                 )
-            actual_row = deferred_long_row_from_sequence(routed)
-            if actual_row != expected_row:
-                raise RuntimeError(
-                    f"deferred row/hash contract drift at physical row {routed.physical_row}"
+                if taken <= 0:
+                    break
+                remaining -= taken
+                if deferred_index >= len(deferred.rows):
+                    if remaining == 0:
+                        break
+                    continue
+                expected_row = deferred.rows[deferred_index]
+                if routed.physical_row is None:
+                    raise RuntimeError("reasoning replay row lacks its physical index")
+                if routed.physical_row < expected_row.physical_row_index:
+                    if remaining == 0:
+                        break
+                    continue
+                if routed.physical_row > expected_row.physical_row_index:
+                    raise RuntimeError(
+                        f"deferred physical row {expected_row.physical_row_index} disappeared from replay"
+                    )
+                actual_row = deferred_long_row_from_sequence(routed)
+                if actual_row != expected_row:
+                    raise RuntimeError(
+                        f"deferred row/hash contract drift at physical row {routed.physical_row}"
+                    )
+                if deferred_index < len(published):
+                    if published[deferred_index].physical_row_index != routed.physical_row:
+                        raise RuntimeError("published long targets no longer match deferred row order")
+                    deferred_index += 1
+                    if remaining == 0:
+                        break
+                    continue
+
+                writer_pipeline.wait_for_capacity()
+                batch = pack_student_batch(
+                    [routed],
+                    phase="reasoning",
+                    max_tokens=131_072,
+                    remaining_eligible_budget=routed.eligible_count,
                 )
-            if deferred_index < len(published):
-                if published[deferred_index].physical_row_index != routed.physical_row:
-                    raise RuntimeError("published long targets no longer match deferred row order")
+                cuda_batch = batch.to("cuda:0")
+                targets = collect_teacher_targets(
+                    teacher,
+                    cuda_batch,
+                    pca_bases,
+                    selected_embedding,
+                )
+                cuda_record = LongTeacherTargetRecord(
+                    physical_row_index=routed.physical_row,
+                    student_ids=cuda_batch.student_ids.to(torch.int32),
+                    teacher_ids=cuda_batch.teacher_ids.to(torch.int32),
+                    valid_loss_mask=cuda_batch.valid_loss_mask,
+                    eligible_mask=cuda_batch.eligible_mask,
+                    projected_hidden=targets.projected_hidden,
+                    logits_8k=targets.logits_8k,
+                )
+                cpu_record = offload_teacher_target_record_to_cpu(cuda_record)
+                del cuda_record, targets, cuda_batch, batch
+                torch.cuda.empty_cache()
+                writer_pipeline.submit(
+                    target_dir / f"row-{routed.physical_row:09d}.parquet",
+                    cpu_record,
+                )
+                del cpu_record
                 deferred_index += 1
                 if remaining == 0:
                     break
-                continue
-
-            batch = pack_student_batch(
-                [routed],
-                phase="reasoning",
-                max_tokens=131_072,
-                remaining_eligible_budget=routed.eligible_count,
-            )
-            cuda_batch = batch.to("cuda:0")
-            targets = collect_teacher_targets(
-                teacher,
-                cuda_batch,
-                pca_bases,
-                selected_embedding,
-            )
-            record = LongTeacherTargetRecord(
-                physical_row_index=routed.physical_row,
-                student_ids=cuda_batch.student_ids.to(torch.int32),
-                teacher_ids=cuda_batch.teacher_ids.to(torch.int32),
-                valid_loss_mask=cuda_batch.valid_loss_mask,
-                eligible_mask=cuda_batch.eligible_mask,
-                projected_hidden=targets.projected_hidden,
-                logits_8k=targets.logits_8k,
-            )
-            shard = write_teacher_target_shard_atomic(
-                target_dir / f"row-{routed.physical_row:09d}.parquet",
-                record,
-            )
-            published.append(shard)
-            deferred_index += 1
-            write_teacher_target_manifest_atomic(
-                manifest_path,
-                TeacherTargetManifest(
-                    status="in_progress",
-                    profile_name=config.profile.name,
-                    deferred_manifest_sha256=deferred_sha256,
-                    shards=tuple(published),
-                ),
-            )
-            del record, targets, cuda_batch, batch
-            torch.cuda.empty_cache()
-            if remaining == 0:
-                break
+        writer_pipeline.drain()
+        writer_pipeline.close()
+    except BaseException:
+        writer_pipeline.abort()
+        raise
     if deferred_index != len(deferred.rows):
         raise RuntimeError(
             f"materialized {deferred_index} deferred rows, expected {len(deferred.rows)}"
@@ -1391,6 +1533,11 @@ def run_materialize_long_stage(
         "stage": "materialize-long",
         "published_shards": len(published),
         "eligible_tokens": sum(shard.eligible_count for shard in published),
+        "input_workers": config.pipeline.phase2_input_workers,
+        "writer_workers": config.pipeline.phase2_writer_workers,
+        "maximum_inflight_targets": writer_pipeline.maximum_inflight_targets,
+        "teacher_pause_count": writer_pipeline.pause_count,
+        "teacher_pause_seconds": writer_pipeline.pause_seconds,
     }
     _atomic_json(output_dir / "materialize_long_report.json", result)
     return result
@@ -1426,6 +1573,7 @@ def run_long_distill_stage(
         expected_profile_name=config.profile.name,
         expected_deferred_manifest_sha256=deferred_sha256,
         require_complete=True,
+        verification_workers=config.pipeline.phase3_verification_workers,
     )
     if tuple(row.physical_row_index for row in deferred.rows) != tuple(
         shard.physical_row_index for shard in targets.shards
@@ -1466,14 +1614,18 @@ def run_long_distill_stage(
     started = time.monotonic()
     last_loss: DistillationLossOutput | None = None
     last_physical_row = state.cursor.reasoning_physical_row
+    prefetch_stats = TeacherTargetPrefetchStats()
     with JsonlMetricWriter(metrics_path, resume=True) as metric_writer, TensorBoardMetricWriter(
         output_dir / "tensorboard"
     ) as tensorboard_writer:
-        for shard in targets.shards:
-            record = read_teacher_target_shard_strict(
-                target_dir / shard.filename,
-                expected_metadata=shard,
-            )
+        records = iter_teacher_target_shards_prefetched(
+            targets,
+            target_dir=target_dir,
+            reader_workers=config.pipeline.phase3_reader_workers,
+            max_prefetched_records=config.pipeline.phase3_max_prefetched_records,
+            stats=prefetch_stats,
+        )
+        for record in records:
             sequence = LogicalSequence(
                 student_ids=tuple(int(value) for value in record.student_ids.tolist()),
                 teacher_ids=tuple(int(value) for value in record.teacher_ids.tolist()),
@@ -1578,6 +1730,9 @@ def run_long_distill_stage(
         "global_eligible_tokens": accumulator.global_eligible_tokens,
         "optimizer_steps": optimizer_steps,
         "elapsed_seconds": time.monotonic() - started,
+        "verification_workers": config.pipeline.phase3_verification_workers,
+        "reader_workers": config.pipeline.phase3_reader_workers,
+        "maximum_prefetched_records": prefetch_stats.maximum_inflight_records,
     }
     _atomic_json(output_dir / "final_report.json", result)
     return result

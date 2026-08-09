@@ -140,6 +140,36 @@ class TeacherTargetManifest:
             last_row = shard.physical_row_index
 
 
+def _owned_cpu_copy(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.detach().to(device="cpu", copy=True).contiguous()
+
+
+def _offload_scaled_fp8_to_cpu(target: ScaledFP8Tensor) -> ScaledFP8Tensor:
+    return ScaledFP8Tensor(
+        values=_owned_cpu_copy(target.values),
+        scales=_owned_cpu_copy(target.scales),
+    )
+
+
+def offload_teacher_target_record_to_cpu(
+    record: LongTeacherTargetRecord,
+) -> LongTeacherTargetRecord:
+    if not isinstance(record, LongTeacherTargetRecord):
+        raise TypeError("record must be a LongTeacherTargetRecord")
+    return LongTeacherTargetRecord(
+        physical_row_index=record.physical_row_index,
+        student_ids=_owned_cpu_copy(record.student_ids),
+        teacher_ids=_owned_cpu_copy(record.teacher_ids),
+        valid_loss_mask=_owned_cpu_copy(record.valid_loss_mask),
+        eligible_mask=_owned_cpu_copy(record.eligible_mask),
+        projected_hidden={
+            layer: _offload_scaled_fp8_to_cpu(record.projected_hidden[layer])
+            for layer in TEACHER_LAYERS
+        },
+        logits_8k=_offload_scaled_fp8_to_cpu(record.logits_8k),
+    )
+
+
 def _binary_tensor(tensor: torch.Tensor) -> bytes:
     return tensor.detach().contiguous().cpu().view(torch.uint8).numpy().tobytes()
 
