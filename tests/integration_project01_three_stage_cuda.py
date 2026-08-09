@@ -116,6 +116,64 @@ def _student_backward(
     return loss, step
 
 
+def _static_bucket_probe_batch(
+    token_count: int,
+    *,
+    student_id: int,
+    teacher_id: int,
+):
+    sequence = LogicalSequence(
+        student_ids=(student_id,) * token_count,
+        teacher_ids=(teacher_id,) * token_count,
+        eligible_mask=(True,) * token_count,
+        valid_loss_mask=(True,) * token_count,
+    )
+    return pack_static_student_bucket(
+        [sequence],
+        phase="reasoning",
+        remaining_eligible_budget=token_count,
+        dummy_student_id=student_id,
+        dummy_teacher_id=teacher_id,
+    )
+
+
+def run_bucket_cache(config_path: Path, workspace: Path) -> dict[str, object]:
+    del workspace
+    config = load_student_config(config_path)
+    validate_runtime_inputs(config)
+    tokenizer, new_to_gemma, _special_ids = _load_training_data_contracts(config)
+    student_id = int(tokenizer.bos_id())
+    teacher_id = int(new_to_gemma[student_id])
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    student = build_student(config.architecture, device="cuda:0")
+    compiled = compile_student_buckets_strict(student)
+    bucket_order = (8_192, 16_384, 8_192)
+    started = time.monotonic()
+    for bucket_tokens in bucket_order:
+        batch = _static_bucket_probe_batch(
+            bucket_tokens,
+            student_id=student_id,
+            teacher_id=teacher_id,
+        )
+        cuda_batch = batch.to("cuda:0")
+        output = compiled(cuda_batch)
+        if output.final_hidden.shape != (bucket_tokens, config.architecture.hidden_size):
+            raise RuntimeError("compiled bucket cache gate returned the wrong final-hidden shape")
+        if not bool(torch.isfinite(output.final_hidden).all().item()):
+            raise FloatingPointError("compiled bucket cache gate returned NaN or Inf")
+        torch.cuda.synchronize()
+        del output, cuda_batch, batch
+        torch.cuda.empty_cache()
+    return {
+        **_base(config_path, "bucket-cache"),
+        "status": "passed",
+        "bucket_order": list(bucket_order),
+        "elapsed_seconds": time.monotonic() - started,
+        **_memory(),
+    }
+
+
 def run_short(config_path: Path, workspace: Path) -> dict[str, object]:
     config = load_student_config(config_path)
     validate_runtime_inputs(config)
@@ -307,7 +365,11 @@ def run_long(config_path: Path, workspace: Path) -> dict[str, object]:
 
 def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=("short", "materialize", "long"), required=True)
+    parser.add_argument(
+        "--stage",
+        choices=("bucket-cache", "short", "materialize", "long"),
+        required=True,
+    )
     parser.add_argument("--profile", type=Path, required=True)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--report", type=Path, required=True)
@@ -317,7 +379,12 @@ def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_cli(sys.argv[1:] if argv is None else argv)
     args.workspace.mkdir(parents=True, exist_ok=True)
-    functions = {"short": run_short, "materialize": run_materialize, "long": run_long}
+    functions = {
+        "bucket-cache": run_bucket_cache,
+        "short": run_short,
+        "materialize": run_materialize,
+        "long": run_long,
+    }
     report = _base(args.profile, args.stage)
     try:
         report = functions[args.stage](args.profile, args.workspace)

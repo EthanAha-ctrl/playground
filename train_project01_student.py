@@ -264,6 +264,8 @@ def assert_bf16_optimizer_moments(optimizer: torch.optim.Optimizer) -> None:
 
 
 class StaticStudentBucketRunner(torch.nn.Module):
+    bucket_tokens: int
+
     def __init__(self, model: torch.nn.Module, bucket_tokens: int) -> None:
         super().__init__()
         if bucket_tokens not in STATIC_BUCKET_TOKENS:
@@ -271,7 +273,7 @@ class StaticStudentBucketRunner(torch.nn.Module):
         self.model = model
         self.bucket_tokens = int(bucket_tokens)
 
-    def forward(
+    def _forward_static(
         self,
         input_ids: torch.Tensor,
         cu_seqlens: torch.Tensor,
@@ -294,6 +296,61 @@ class StaticStudentBucketRunner(torch.nn.Module):
             return_logits=False,
             activation_checkpointing=True,
         )
+
+
+class StaticStudentBucket8192(StaticStudentBucketRunner):
+    def __init__(self, model: torch.nn.Module) -> None:
+        super().__init__(model, 8_192)
+
+    def forward(self, input_ids, cu_seqlens, positions):
+        return self._forward_static(input_ids, cu_seqlens, positions)
+
+
+class StaticStudentBucket16384(StaticStudentBucketRunner):
+    def __init__(self, model: torch.nn.Module) -> None:
+        super().__init__(model, 16_384)
+
+    def forward(self, input_ids, cu_seqlens, positions):
+        return self._forward_static(input_ids, cu_seqlens, positions)
+
+
+class StaticStudentBucket32768(StaticStudentBucketRunner):
+    def __init__(self, model: torch.nn.Module) -> None:
+        super().__init__(model, 32_768)
+
+    def forward(self, input_ids, cu_seqlens, positions):
+        return self._forward_static(input_ids, cu_seqlens, positions)
+
+
+class StaticStudentBucket65536(StaticStudentBucketRunner):
+    def __init__(self, model: torch.nn.Module) -> None:
+        super().__init__(model, 65_536)
+
+    def forward(self, input_ids, cu_seqlens, positions):
+        return self._forward_static(input_ids, cu_seqlens, positions)
+
+
+class StaticStudentBucket131072(StaticStudentBucketRunner):
+    def __init__(self, model: torch.nn.Module) -> None:
+        super().__init__(model, 131_072)
+
+    def forward(self, input_ids, cu_seqlens, positions):
+        return self._forward_static(input_ids, cu_seqlens, positions)
+
+
+def build_static_student_bucket_runners(
+    model: torch.nn.Module,
+) -> dict[int, StaticStudentBucketRunner]:
+    runners: dict[int, StaticStudentBucketRunner] = {
+        8_192: StaticStudentBucket8192(model),
+        16_384: StaticStudentBucket16384(model),
+        32_768: StaticStudentBucket32768(model),
+        65_536: StaticStudentBucket65536(model),
+        131_072: StaticStudentBucket131072(model),
+    }
+    if tuple(runners) != STATIC_BUCKET_TOKENS:
+        raise RuntimeError("static student runner table differs from the bucket contract")
+    return runners
 
 
 @dataclasses.dataclass(frozen=True)
@@ -335,10 +392,11 @@ class CompiledStudentBuckets:
 def compile_student_buckets_strict(model: torch.nn.Module) -> CompiledStudentBuckets:
     torch._dynamo.config.suppress_errors = False
     torch._dynamo.config.error_on_recompile = True
+    eager_runners = build_static_student_bucket_runners(model)
     return CompiledStudentBuckets(
         {
             bucket_tokens: torch.compile(
-                StaticStudentBucketRunner(model, bucket_tokens),
+                eager_runners[bucket_tokens],
                 backend="inductor",
                 mode="default",
                 fullgraph=True,

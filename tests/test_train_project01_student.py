@@ -13,6 +13,8 @@ from unittest import mock
 import torch
 import numpy as np
 
+import train_project01_student as student_training
+
 from project01_student_config import OptimizerConfig
 from project01_student_data import (
     STATIC_BUCKET_TOKENS,
@@ -335,6 +337,56 @@ class OptimizerTests(unittest.TestCase):
         self.assertEqual(len(runner_ids), 5)
         self.assertTrue(torch._dynamo.config.error_on_recompile)
         self.assertFalse(torch._dynamo.config.suppress_errors)
+
+    def test_static_bucket_runners_have_isolated_forward_code_objects(self) -> None:
+        runners = student_training.build_static_student_bucket_runners(
+            torch.nn.Linear(2, 2)
+        )
+        forward_codes = {type(runner).forward.__code__ for runner in runners.values()}
+        self.assertEqual(len(forward_codes), len(STATIC_BUCKET_TOKENS))
+
+    def test_static_bucket_runners_do_not_recompile_across_bucket_shapes(self) -> None:
+        class EchoModel(torch.nn.Module):
+            def forward(
+                self,
+                input_ids,
+                metadata,
+                *,
+                return_logits,
+                activation_checkpointing,
+            ):
+                self.assert_contract(return_logits, activation_checkpointing)
+                return input_ids + metadata.positions
+
+            @staticmethod
+            def assert_contract(return_logits, activation_checkpointing) -> None:
+                if return_logits or not activation_checkpointing:
+                    raise RuntimeError("static bucket runner changed the student call contract")
+
+        torch._dynamo.reset()
+        try:
+            runners = student_training.build_static_student_bucket_runners(EchoModel())
+            with torch._dynamo.config.patch(
+                error_on_recompile=True,
+                suppress_errors=False,
+            ):
+                compiled = {
+                    bucket: torch.compile(
+                        runner,
+                        backend="eager",
+                        fullgraph=True,
+                        dynamic=False,
+                    )
+                    for bucket, runner in runners.items()
+                    if bucket in (8_192, 16_384)
+                }
+                cu_seqlens = torch.zeros(65, dtype=torch.int32)
+                for bucket in (8_192, 16_384, 8_192):
+                    values = torch.arange(bucket, dtype=torch.int64)
+                    output = compiled[bucket](values, cu_seqlens, values)
+                    self.assertEqual(output.shape, (bucket,))
+        finally:
+            torch._dynamo.reset()
 
     def test_compiled_bucket_dispatch_requires_exact_static_shapes(self) -> None:
         mapping = np.arange(32, dtype=np.int64) + 100

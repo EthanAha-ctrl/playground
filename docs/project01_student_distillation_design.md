@@ -270,7 +270,10 @@ torch.compile(
 ```
 
 Every callable fixes its token shape, 65-entry `cu_seqlens` shape, and FA2 `max_seqlen` upper
-bound. `torch._dynamo.config.error_on_recompile=True` is mandatory. Attention uses FA2
+bound. Each bucket runner owns a distinct root `forward` code object so TorchDynamo cannot share
+shape guards between bucket sizes. `torch._dynamo.config.error_on_recompile=True` is mandatory.
+The CUDA cache-isolation gate executes `8192 -> 16384 -> 8192` through one compiled student in one
+process. Attention uses FA2
 `flash_attn_varlen_func`. Missing FA2, graph breaks, recompiles, and eager fallback are fatal.
 
 ## Approved two-pass training / three-process runtime

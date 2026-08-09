@@ -133,6 +133,11 @@ torch.compile(
 `torch._dynamo.config.error_on_recompile=True` remains mandatory. A graph break, recompile, wrong
 input shape, wrong `cu_seqlens` shape, or eager retry is fatal.
 
+The five bucket runners must also own five distinct root `forward` code objects. Separate module
+instances with a shared root `forward` are insufficient because TorchDynamo can reuse code-object
+guards across instances. The CUDA cache-isolation gate invokes `8192 -> 16384 -> 8192` in one
+process with one shared student and fails on any recompile.
+
 Each callable fixes FA2 `max_seqlen` to its bucket token count. The eager dispatcher validates the
 actual nondecreasing `cu_seqlens`, local positions, fixed 65-entry shape, and exact token shape
 before entering the compiled graph. This removes the Python-int `max_seqlen` guard while retaining
@@ -299,7 +304,8 @@ Files:
 TDD steps:
 
 1. Add failing tests for exact bucket selection, static compile arguments, wrong-shape fatal errors,
-   and one compiled callable per bucket.
+   one compiled callable per bucket, distinct root `forward` code objects, and sequential mixed-size
+   calls under `error_on_recompile=True`.
 2. Implement static bucket runners with `dynamic=False` and no retry path.
 3. Run focused and full CPU tests.
 
