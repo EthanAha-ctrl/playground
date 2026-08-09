@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -193,6 +196,151 @@ class StaticBucketPackingTests(unittest.TestCase):
 
 
 class ReasoningStreamTests(unittest.TestCase):
+    def test_parallel_loader_surfaces_completed_later_failure_before_yield(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shard_dir = root / "trajectories"
+            shard_dir.mkdir()
+            published = []
+            for index in range(2):
+                record = {
+                    "physical_row_index": index + 1,
+                    "student_replay_ids": [2, index + 4],
+                    "eligible_count": 1,
+                }
+                encoded = (json.dumps(record) + "\n").encode()
+                path = shard_dir / f"shard-{index:05d}.jsonl"
+                path.write_bytes(encoded)
+                published.append(
+                    {
+                        "filename": path.name,
+                        "record_count": 1,
+                        "size_bytes": len(encoded),
+                        "sha256": hashlib.sha256(encoded).hexdigest(),
+                    }
+                )
+            manifest = root / "manifest.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "status": "complete",
+                        "eligible_count": 2,
+                        "trajectory_dir": str(shard_dir),
+                        "provenance": {"runtime": {"special_student_ids": [2]}},
+                        "published_shards": published,
+                    }
+                )
+            )
+            mapping = np.arange(8000, dtype=np.int64) + 100
+            stream = ReasoningTrainingStream(
+                manifest,
+                mapping,
+                required_eligible_positions=2,
+                loader_workers=2,
+            )
+            failed = threading.Event()
+
+            def failing_reader(path, mapping, special_student_ids):
+                index = int(path.stem.rsplit("-", 1)[1])
+                if index == 1:
+                    time.sleep(0.05)
+                    failed.set()
+                    raise RuntimeError("loader boom")
+                self.assertTrue(failed.wait(timeout=1.0))
+                return (
+                    LogicalSequence.from_student_ids(
+                        [2, 4],
+                        mapping,
+                        special_student_ids=special_student_ids,
+                        physical_row=1,
+                    ),
+                )
+
+            with mock.patch(
+                "project01_student_data._read_reasoning_shard",
+                side_effect=failing_reader,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "loader boom"):
+                    next(iter(stream))
+
+    def test_parallel_shard_loader_completes_out_of_order_but_yields_in_order(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shard_dir = root / "trajectories"
+            shard_dir.mkdir()
+            published = []
+            for index in range(4):
+                record = {
+                    "physical_row_index": index + 1,
+                    "student_replay_ids": [2, index + 4],
+                    "eligible_count": 1,
+                }
+                encoded = (json.dumps(record, sort_keys=True) + "\n").encode()
+                path = shard_dir / f"shard-{index:05d}.jsonl"
+                path.write_bytes(encoded)
+                published.append(
+                    {
+                        "filename": path.name,
+                        "record_count": 1,
+                        "size_bytes": len(encoded),
+                        "sha256": hashlib.sha256(encoded).hexdigest(),
+                    }
+                )
+            manifest = root / "manifest.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "status": "complete",
+                        "eligible_count": 4,
+                        "trajectory_dir": str(shard_dir),
+                        "provenance": {"runtime": {"special_student_ids": [2]}},
+                        "published_shards": published,
+                    }
+                )
+            )
+            mapping = np.arange(8000, dtype=np.int64) + 100
+            stream = ReasoningTrainingStream(
+                manifest,
+                mapping,
+                required_eligible_positions=4,
+                loader_workers=4,
+            )
+            active = 0
+            maximum_active = 0
+            completion_order: list[int] = []
+            lock = threading.Lock()
+
+            def delayed_reader(path, mapping, special_student_ids):
+                nonlocal active, maximum_active
+                index = int(path.stem.rsplit("-", 1)[1])
+                with lock:
+                    active += 1
+                    maximum_active = max(maximum_active, active)
+                time.sleep(0.01 * (4 - index))
+                sequence = LogicalSequence.from_student_ids(
+                    [2, index + 4],
+                    mapping,
+                    special_student_ids=special_student_ids,
+                    physical_row=index + 1,
+                )
+                with lock:
+                    active -= 1
+                    completion_order.append(index + 1)
+                return (sequence,)
+
+            with mock.patch(
+                "project01_student_data._read_reasoning_shard",
+                side_effect=delayed_reader,
+                create=True,
+            ):
+                rows = [sequence.physical_row for sequence in stream]
+
+            self.assertGreaterEqual(maximum_active, 2)
+            self.assertNotEqual(completion_order, [1, 2, 3, 4])
+            self.assertEqual(rows, [1, 2, 3, 4])
+
     def test_manifest_and_shards_are_verified_and_rows_are_ordered(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -226,7 +374,9 @@ class ReasoningStreamTests(unittest.TestCase):
                 )
             )
             mapping = np.arange(8000, dtype=np.int64) + 100
-            stream = ReasoningTrainingStream(manifest, mapping, required_eligible_positions=3)
+            stream = ReasoningTrainingStream(
+                manifest, mapping, required_eligible_positions=3, loader_workers=1
+            )
             sequences = list(stream)
             self.assertEqual([seq.physical_row for seq in sequences], [3, 9])
             self.assertEqual(sequences[1].teacher_ids, (102, 106))
@@ -235,7 +385,9 @@ class ReasoningStreamTests(unittest.TestCase):
             tampered[0] = ord("[")
             shard.write_bytes(tampered)
             with self.assertRaisesRegex(RuntimeError, "SHA-256"):
-                ReasoningTrainingStream(manifest, mapping, required_eligible_positions=3)
+                ReasoningTrainingStream(
+                    manifest, mapping, required_eligible_positions=3, loader_workers=1
+                )
 
     def test_short_reservoir_is_fatal(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -260,6 +412,7 @@ class ReasoningStreamTests(unittest.TestCase):
                     manifest,
                     np.arange(8000, dtype=np.int64),
                     required_eligible_positions=3,
+                    loader_workers=1,
                 )
 
 

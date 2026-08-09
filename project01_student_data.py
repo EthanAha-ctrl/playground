@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import dataclasses
+import concurrent.futures
 import hashlib
 import json
+from collections import deque
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
@@ -506,6 +508,95 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _validate_reasoning_shard(path: Path, metadata: Mapping[str, Any]) -> None:
+    if path.stat().st_size != metadata.get("size_bytes"):
+        raise RuntimeError(f"reasoning shard size mismatch: {path}")
+    if _sha256_file(path) != metadata.get("sha256"):
+        raise RuntimeError(f"reasoning shard SHA-256 mismatch: {path}")
+    with path.open("rb") as handle:
+        row_count = sum(1 for _ in handle)
+    if row_count != metadata.get("record_count"):
+        raise RuntimeError(f"reasoning shard row-count mismatch: {path}")
+
+
+def _read_reasoning_shard(
+    path: Path,
+    mapping: np.ndarray,
+    special_student_ids: frozenset[int],
+) -> tuple[LogicalSequence, ...]:
+    sequences: list[LogicalSequence] = []
+    last_physical_row = -1
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise RuntimeError(f"invalid reasoning JSON at {path}:{line_number}") from error
+            physical_row = record.get("physical_row_index")
+            ids = record.get("student_replay_ids")
+            if not isinstance(physical_row, int) or physical_row <= last_physical_row:
+                raise RuntimeError("reasoning physical rows are duplicated or regress")
+            if not isinstance(ids, list) or any(not isinstance(x, int) for x in ids):
+                raise RuntimeError("reasoning student_replay_ids are malformed")
+            if not ids or len(ids) > PHYSICAL_BATCH_TOKENS:
+                raise RuntimeError("reasoning trajectory length is outside [1, 131072]")
+            if ids[0] not in special_student_ids:
+                raise RuntimeError("reasoning trajectory lacks its initial special token")
+            markers = record.get("generated_marker_records")
+            if markers is not None:
+                pieces = [marker.get("piece") for marker in markers]
+                if pieces != ["<|channel>", "<channel|>", "<turn|>"]:
+                    raise RuntimeError("reasoning trajectory special-marker structure is invalid")
+            sequence = LogicalSequence.from_student_ids(
+                ids,
+                mapping,
+                special_student_ids=special_student_ids,
+                physical_row=physical_row,
+            )
+            if record.get("eligible_count") != sequence.eligible_count:
+                raise RuntimeError(
+                    f"reasoning eligible count mismatch at physical row {physical_row}"
+                )
+            sequences.append(sequence)
+            last_physical_row = physical_row
+    return tuple(sequences)
+
+
+def _ordered_bounded_map(function, items, *, max_workers: int):
+    if type(max_workers) is not int or max_workers <= 0:
+        raise ValueError("ordered worker count must be a positive integer")
+    item_iterator = iter(items)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+    pending: deque[concurrent.futures.Future] = deque()
+
+    def submit_one() -> bool:
+        try:
+            arguments = next(item_iterator)
+        except StopIteration:
+            return False
+        pending.append(executor.submit(function, *arguments))
+        return True
+
+    try:
+        for _ in range(max_workers):
+            if not submit_one():
+                break
+        while pending:
+            for future in pending:
+                if future.done() and future.exception() is not None:
+                    raise future.exception()
+            result = pending.popleft().result()
+            for future in pending:
+                if future.done() and future.exception() is not None:
+                    raise future.exception()
+            submit_one()
+            yield result
+    finally:
+        for future in pending:
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+
+
 class ReasoningTrainingStream:
     """Verified deterministic replay of complete materialized trajectories."""
 
@@ -515,6 +606,7 @@ class ReasoningTrainingStream:
         new_to_gemma: np.ndarray,
         *,
         required_eligible_positions: int,
+        loader_workers: int,
     ) -> None:
         self.manifest_path = Path(manifest_path)
         if not self.manifest_path.is_file():
@@ -523,6 +615,9 @@ class ReasoningTrainingStream:
         self.required_eligible_positions = int(required_eligible_positions)
         if self.required_eligible_positions <= 0:
             raise ValueError("required reasoning capacity must be positive")
+        if type(loader_workers) is not int or loader_workers <= 0:
+            raise ValueError("reasoning loader_workers must be a positive integer")
+        self.loader_workers = loader_workers
         self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         if self.manifest.get("schema_version") != 1 or self.manifest.get("status") != "complete":
             raise RuntimeError("reasoning manifest is not a complete schema-v1 artifact")
@@ -547,6 +642,7 @@ class ReasoningTrainingStream:
         if not isinstance(shards, list):
             raise RuntimeError("reasoning manifest published_shards must be a list")
         self.shards: list[Path] = []
+        self.shard_metadata: list[Mapping[str, Any]] = []
         for index, metadata in enumerate(shards):
             if not isinstance(metadata, dict):
                 raise RuntimeError(f"reasoning shard metadata {index} is invalid")
@@ -556,54 +652,32 @@ class ReasoningTrainingStream:
             path = trajectory_dir / filename
             if not path.is_file():
                 raise FileNotFoundError(f"reasoning shard is missing: {path}")
-            if path.stat().st_size != metadata.get("size_bytes"):
-                raise RuntimeError(f"reasoning shard size mismatch: {path}")
-            if _sha256_file(path) != metadata.get("sha256"):
-                raise RuntimeError(f"reasoning shard SHA-256 mismatch: {path}")
-            with path.open("rb") as handle:
-                row_count = sum(1 for _ in handle)
-            if row_count != metadata.get("record_count"):
-                raise RuntimeError(f"reasoning shard row-count mismatch: {path}")
             self.shards.append(path)
+            self.shard_metadata.append(metadata)
+        tuple(
+            _ordered_bounded_map(
+                _validate_reasoning_shard,
+                zip(self.shards, self.shard_metadata),
+                max_workers=self.loader_workers,
+            )
+        )
 
     def __iter__(self) -> Iterator[LogicalSequence]:
         last_physical_row = -1
         observed_eligible = 0
-        for shard in self.shards:
-            with shard.open("r", encoding="utf-8") as handle:
-                for line_number, line in enumerate(handle, start=1):
-                    try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError as error:
-                        raise RuntimeError(
-                            f"invalid reasoning JSON at {shard}:{line_number}"
-                        ) from error
-                    physical_row = record.get("physical_row_index")
-                    ids = record.get("student_replay_ids")
-                    if not isinstance(physical_row, int) or physical_row <= last_physical_row:
+        shard_sequences = _ordered_bounded_map(
+            _read_reasoning_shard,
+            (
+                (shard, self.mapping, self.special_student_ids)
+                for shard in self.shards
+            ),
+            max_workers=self.loader_workers,
+        )
+        for sequences in shard_sequences:
+            for sequence in sequences:
+                    physical_row = sequence.physical_row
+                    if physical_row is None or physical_row <= last_physical_row:
                         raise RuntimeError("reasoning physical rows are duplicated or regress")
-                    if not isinstance(ids, list) or any(not isinstance(x, int) for x in ids):
-                        raise RuntimeError("reasoning student_replay_ids are malformed")
-                    if not ids or len(ids) > PHYSICAL_BATCH_TOKENS:
-                        raise RuntimeError("reasoning trajectory length is outside [1, 131072]")
-                    if ids[0] not in self.special_student_ids:
-                        raise RuntimeError("reasoning trajectory lacks its initial special token")
-                    markers = record.get("generated_marker_records")
-                    if markers is not None:
-                        pieces = [marker.get("piece") for marker in markers]
-                        if pieces != ["<|channel>", "<channel|>", "<turn|>"]:
-                            raise RuntimeError("reasoning trajectory special-marker structure is invalid")
-                    sequence = LogicalSequence.from_student_ids(
-                        ids,
-                        self.mapping,
-                        special_student_ids=self.special_student_ids,
-                        physical_row=physical_row,
-                    )
-                    declared = record.get("eligible_count")
-                    if declared != sequence.eligible_count:
-                        raise RuntimeError(
-                            f"reasoning eligible count mismatch at physical row {physical_row}"
-                        )
                     last_physical_row = physical_row
                     observed_eligible += sequence.eligible_count
                     yield sequence

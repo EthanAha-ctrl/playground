@@ -240,6 +240,7 @@ def _near_128k_sequence(config, new_to_gemma) -> LogicalSequence:
         config.paths.reasoning_corpus,
         new_to_gemma,
         required_eligible_positions=config.profile.reasoning_tokens,
+        loader_workers=config.pipeline.phase2_input_workers,
     )
     remaining = config.profile.reasoning_tokens
     for sequence in stream:

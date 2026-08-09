@@ -1006,6 +1006,7 @@ def run_short_distill_stage(
         config.paths.reasoning_corpus,
         new_to_gemma,
         required_eligible_positions=config.profile.reasoning_tokens,
+        loader_workers=config.pipeline.phase2_input_workers,
     )
     started = time.monotonic()
     optimizer_steps = 0
@@ -1277,6 +1278,7 @@ def run_materialize_long_stage(
         config.paths.reasoning_corpus,
         new_to_gemma,
         required_eligible_positions=config.profile.reasoning_tokens,
+        loader_workers=config.pipeline.phase2_input_workers,
     )
     pca_bases, _ = load_teacher_pca_bases(config.paths.teacher_pca, device="cuda:0")
     selected_embedding = load_selected_teacher_embedding(
