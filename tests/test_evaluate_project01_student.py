@@ -25,6 +25,7 @@ def fake_records() -> list[dict[str, object]]:
             "student_entropy": 1.7,
             "top_k_overlap": 0.8,
             "terminated": index % 2 == 0,
+            "stop_reason": "eog" if index % 2 == 0 else "context_exhausted",
             "generated_token_ids": [2, 3, 4],
             "generated_text": "answer",
             "markers": ["<turn|>"],
@@ -51,6 +52,10 @@ class EvaluationReportTests(unittest.TestCase):
         )
         self.assertEqual(report["prompt_count"], 3)
         self.assertAlmostEqual(report["termination_rate"], 1 / 3)
+        self.assertEqual(
+            [record["stop_reason"] for record in report["generation_records"]],
+            ["context_exhausted", "eog", "context_exhausted"],
+        )
 
     def test_atomic_report_refuses_overwrite(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

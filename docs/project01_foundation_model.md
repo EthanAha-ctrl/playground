@@ -930,7 +930,9 @@ runtime configuration: fixed source constants; environment overrides and CPU fal
 对每条 teacher trajectory 记录 15 层 raw projected-hidden MSE、8K output KD、teacher/student entropy、
 top-5 overlap 和 non-finite count。所有真实 positions 均参与，包括 special tokens。Student 另做
 greedy generation，记录 token IDs、decoded text、reasoning/channel/turn markers、自然终止状态和
-长度；乱码或无法结束不能由良好的 hidden loss 掩盖。
+长度；乱码或无法结束不能由良好的 hidden loss 掩盖。Student generation 的总 context 固定为
+`131,072` tokens，prompt 和新生成 tokens 共同占用这个上限。自然 EOG 立即结束；用满 context
+仍未产生 EOG 时记录 `context_exhausted`，不使用更小的 generation token hard cap。
 
 Evaluation 输出目录包含：
 
@@ -950,3 +952,23 @@ summary.png                  raw/reasoning loss、LR、gradient、BF16 update、
   --metrics <metrics.jsonl> \
   --output-dir <new-evaluation-dir>
 ```
+
+### 8.1 Out-of-box generation
+
+便宜、直观的英文 generation check 使用独立的 no-arg runner：
+
+```text
+.venv/bin/python run_project01_student_out_of_box.py
+```
+
+runner 固定读取完成的 local-100M checkpoint，依次使用两种实际训练格式：
+
+```text
+raw:        <bos> + ordinary text
+reasoning:  exact reasoning-on Gemma GGUF prompt serialization
+```
+
+`enable_thinking=false` chat serialization 不属于训练数据，禁止作为 Project01 out-of-box test。
+每种格式使用固定 10 条英文常识 prompt。输出直接打印问题、过滤 embedding table special-token IDs
+后的文本、自然 EOG/context-exhausted 状态、生成长度和速度；不写临时 JSONL。缺 checkpoint、
+tokenizer、CUDA、BF16 weights、128K architecture contract 或 tokenizer marker contract 时立即退出。

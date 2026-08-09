@@ -31,6 +31,7 @@ from project01_reasoning_trajectories import audit_trajectory
 from project01_student_checkpoint import load_checkpoint_strict
 from project01_student_config import load_student_config
 from project01_student_data import LogicalSequence, pack_student_batch
+from project01_student_generation import greedy_student_generation
 from project01_student_loss import project01_distillation_loss
 from project01_student_model import build_student
 from project01_teacher_logits import (
@@ -46,7 +47,6 @@ from train_project01_student import (
 
 
 FIXED_PROMPTS = Path("prompts/gemma4_26b_a4b_100.jsonl")
-STUDENT_GENERATION_LIMIT = 4_096
 REQUIRED_METRIC_FIELDS = frozenset(
     {
         "step",
@@ -85,6 +85,7 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
         "student_entropy",
         "top_k_overlap",
         "terminated",
+        "stop_reason",
         "generated_token_ids",
         "generated_text",
         "markers",
@@ -110,10 +111,19 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
             raise FloatingPointError(
                 f"evaluation record {record_index} reports non-finite tensors"
             )
+        if record["stop_reason"] not in {"eog", "context_exhausted"}:
+            raise ValueError(
+                f"evaluation record {record_index} has invalid generation stop reason"
+            )
+        if bool(record["terminated"]) != (record["stop_reason"] == "eog"):
+            raise ValueError(
+                f"evaluation record {record_index} has inconsistent termination fields"
+            )
         generation_records.append(
             {
                 "prompt_id": record["prompt_id"],
                 "terminated": bool(record["terminated"]),
+                "stop_reason": record["stop_reason"],
                 "generated_token_ids": list(record["generated_token_ids"]),
                 "generated_text": str(record["generated_text"]),
                 "markers": list(record["markers"]),
@@ -274,46 +284,6 @@ def _load_prompts(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-@torch.inference_mode()
-def _greedy_student_generation(
-    student: torch.nn.Module,
-    prompt_ids: Sequence[int],
-    tokenizer: spm.SentencePieceProcessor,
-) -> tuple[list[int], bool]:
-    ids = [int(token_id) for token_id in prompt_ids]
-    eog_ids = {
-        int(tokenizer.eos_id()),
-        *(
-            int(token_id)
-            for marker in ("<turn|>",)
-            for token_id in tokenizer.encode(marker, out_type=int)
-        ),
-    }
-    generated: list[int] = []
-    for _ in range(STUDENT_GENERATION_LIMIT):
-        sequence = LogicalSequence.from_student_ids(
-            ids,
-            np.arange(tokenizer.vocab_size(), dtype=np.int64),
-            special_student_ids=frozenset(),
-        )
-        batch = pack_student_batch(
-            [sequence],
-            phase="reasoning",
-            remaining_eligible_budget=len(ids),
-        ).to("cuda:0")
-        output = student(batch.student_ids, batch.attention_metadata, return_logits=False)
-        logits = output.final_hidden[-1].float() @ student.embedding.weight.float().T
-        logits = torch.tanh(logits / 30.0) * 30.0
-        next_id = int(torch.argmax(logits).item())
-        generated.append(next_id)
-        ids.append(next_id)
-        if next_id in eog_ids:
-            return generated, True
-        if len(ids) >= PHYSICAL_BATCH_TOKENS:
-            return generated, False
-    return generated, False
-
-
 def run_evaluation(
     config_path: Path,
     checkpoint_path: Path,
@@ -425,11 +395,13 @@ def run_evaluation(
                 .item()
             )
             prompt_student_ids = encode_template_text(student_tokenizer, prompt_text)
-            generated_ids, terminated = _greedy_student_generation(
+            generation = greedy_student_generation(
                 student,
                 prompt_student_ids,
                 student_tokenizer,
             )
+            generated_ids = list(generation.generated_ids)
+            terminated = generation.stop_reason == "eog"
             pieces = [student_tokenizer.id_to_piece(token_id) for token_id in generated_ids]
             records.append(
                 {
@@ -444,6 +416,7 @@ def run_evaluation(
                     "student_entropy": float(losses.output.student_entropy.item()),
                     "top_k_overlap": top_overlap,
                     "terminated": terminated,
+                    "stop_reason": generation.stop_reason,
                     "generated_token_ids": generated_ids,
                     "generated_text": student_tokenizer.decode(generated_ids),
                     "markers": [
