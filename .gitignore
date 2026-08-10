@@ -46,6 +46,7 @@ cache/
 artifacts/project01/teacher_pca_smoke/
 artifacts/project01/student_training/
 artifacts/project01/student_evaluation/
+artifacts/project01/student_full_width_100m/
 runs/project01_student/
 
 # Data
