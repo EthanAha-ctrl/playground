@@ -15,6 +15,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
+from jinja2 import Template
 
 from build_project01_tokenizer import (
     CORPUS_ROOT,
@@ -148,6 +149,28 @@ class LogicalSequence:
             student_ids=ids,
             teacher_ids=tuple(int(mapping[token_id]) for token_id in ids),
             eligible_mask=eligible,
+            valid_loss_mask=valid,
+            source=source,
+            physical_row=physical_row,
+        )
+
+    @classmethod
+    def from_identity_ids(
+        cls,
+        token_ids: Sequence[int],
+        *,
+        source: str | None = None,
+        physical_row: int | None = None,
+        valid_loss_mask: Sequence[bool] | None = None,
+    ) -> "LogicalSequence":
+        ids = tuple(int(token_id) for token_id in token_ids)
+        if not ids or min(ids) < 0:
+            raise ValueError("identity token IDs must be a nonempty nonnegative sequence")
+        valid = (True,) * len(ids) if valid_loss_mask is None else tuple(valid_loss_mask)
+        return cls(
+            student_ids=ids,
+            teacher_ids=ids,
+            eligible_mask=(True,) * len(ids),
             valid_loss_mask=valid,
             source=source,
             physical_row=physical_row,
@@ -357,7 +380,7 @@ def pack_student_batch(
     max_tokens: int = PHYSICAL_BATCH_TOKENS,
     remaining_eligible_budget: int,
 ) -> StudentPhysicalBatch:
-    if phase not in {"raw", "reasoning"}:
+    if phase not in {"raw", "structured", "reasoning"}:
         raise ValueError(f"invalid training phase: {phase!r}")
     if not sequences:
         raise ValueError("cannot pack an empty sequence list")
@@ -500,6 +523,171 @@ class RawTrainingStream:
         raise RuntimeError(f"raw corpus exhausted before exact source quotas: {remaining}")
 
 
+class StructuredChatTrainingStream:
+    """Deterministic Gemma-formatted non-thinking SFT replay in physical row order."""
+
+    MAX_LOGICAL_SEQUENCE_TOKENS = 8_192
+    _ALLOWED_ROLES = frozenset({"system", "user", "assistant", "tool"})
+
+    def __init__(
+        self,
+        jsonl_path: Path,
+        tokenizer: Any,
+        chat_template_source: str,
+        *,
+        required_eligible_positions: int,
+    ) -> None:
+        self.jsonl_path = Path(jsonl_path)
+        if not self.jsonl_path.is_file():
+            raise FileNotFoundError(f"structured SFT JSONL is missing: {self.jsonl_path}")
+        if not isinstance(chat_template_source, str) or not chat_template_source:
+            raise ValueError("GGUF chat template source must be a nonempty string")
+        if type(required_eligible_positions) is not int or required_eligible_positions <= 0:
+            raise ValueError("required structured capacity must be a positive integer")
+        self.tokenizer = tokenizer
+        self.template = Template(chat_template_source)
+        self.required_eligible_positions = required_eligible_positions
+        self.bos_id = int(tokenizer.bos_id())
+        self.bos_piece = tokenizer.id_to_piece(self.bos_id)
+        if self.bos_id < 0 or not isinstance(self.bos_piece, str) or not self.bos_piece:
+            raise RuntimeError("Gemma tokenizer has no valid BOS piece")
+        self.turn_end_id = int(tokenizer.piece_to_id("<turn|>"))
+        if tokenizer.id_to_piece(self.turn_end_id) != "<turn|>":
+            raise RuntimeError("Gemma tokenizer does not preserve <turn|> as one token")
+        self.rejection_counts: dict[str, int] = {}
+
+    @staticmethod
+    def _has_tool_payload(record: Mapping[str, Any]) -> bool:
+        return any(
+            record.get(key) not in (None, False, "", [], {})
+            for key in ("tools", "tool_calls")
+        )
+
+    def _messages_for_row(
+        self,
+        row: Mapping[str, Any],
+        *,
+        physical_row: int,
+    ) -> list[dict[str, str]] | None:
+        conversations = row.get("conversations")
+        if not isinstance(conversations, list) or not conversations:
+            raise RuntimeError(
+                f"structured row {physical_row} conversations must be a nonempty list"
+            )
+        messages: list[dict[str, str]] = []
+        tool_sample = self._has_tool_payload(row)
+        roles: list[str] = []
+        for message_index, raw_message in enumerate(conversations):
+            if not isinstance(raw_message, dict):
+                raise RuntimeError(
+                    f"structured row {physical_row} message {message_index} must be an object"
+                )
+            role = raw_message.get("role")
+            if not isinstance(role, str) or role not in self._ALLOWED_ROLES:
+                raise RuntimeError(
+                    f"structured row {physical_row} message {message_index} has invalid role {role!r}"
+                )
+            if role == "tool" or self._has_tool_payload(raw_message):
+                tool_sample = True
+            content = raw_message.get("content")
+            if not isinstance(content, str):
+                raise RuntimeError(
+                    f"structured row {physical_row} message {message_index} content must be a string"
+                )
+            roles.append(role)
+            messages.append({"role": role, "content": content})
+        if tool_sample:
+            return None
+
+        dialogue_start = 1 if roles[0] == "system" else 0
+        if "system" in roles[dialogue_start:]:
+            raise RuntimeError(f"structured row {physical_row} has invalid role order")
+        dialogue_roles = roles[dialogue_start:]
+        if not dialogue_roles or any(
+            role != ("user" if index % 2 == 0 else "assistant")
+            for index, role in enumerate(dialogue_roles)
+        ) or dialogue_roles[-1] != "assistant":
+            raise RuntimeError(f"structured row {physical_row} has invalid role order")
+        return messages
+
+    def _encode_messages(
+        self,
+        messages: Sequence[Mapping[str, str]],
+        *,
+        physical_row: int,
+    ) -> LogicalSequence | None:
+        rendered = self.template.render(
+            messages=list(messages),
+            tools=None,
+            bos_token=self.bos_piece,
+            enable_thinking=False,
+            add_generation_prompt=False,
+        )
+        if not rendered.startswith(self.bos_piece):
+            raise RuntimeError(f"structured row {physical_row} rendered without initial BOS")
+        remainder = rendered[len(self.bos_piece) :]
+        ids = [self.bos_id] + [
+            int(token_id)
+            for token_id in self.tokenizer.encode(
+                remainder,
+                out_type=int,
+                add_bos=False,
+                add_eos=False,
+            )
+        ]
+        if ids.count(self.bos_id) != 1:
+            raise RuntimeError(f"structured row {physical_row} does not contain exactly one BOS")
+        if ids.count(self.turn_end_id) != len(messages):
+            raise RuntimeError(f"structured row {physical_row} lacks a real turn terminator")
+        if len(ids) > self.MAX_LOGICAL_SEQUENCE_TOKENS:
+            return None
+        return LogicalSequence.from_identity_ids(
+            ids,
+            source="structured",
+            physical_row=physical_row,
+        )
+
+    def __iter__(self) -> Iterator[LogicalSequence]:
+        self.rejection_counts = {}
+        accepted = 0
+        with self.jsonl_path.open("r", encoding="utf-8") as handle:
+            for physical_row, line in enumerate(handle):
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError as error:
+                    raise RuntimeError(
+                        f"invalid structured JSON at {self.jsonl_path}:{physical_row + 1}"
+                    ) from error
+                if not isinstance(row, dict):
+                    raise RuntimeError(f"structured row {physical_row} must be an object")
+                messages = self._messages_for_row(row, physical_row=physical_row)
+                if messages is None:
+                    self.rejection_counts["tool_sample"] = (
+                        self.rejection_counts.get("tool_sample", 0) + 1
+                    )
+                    continue
+                sequence = self._encode_messages(messages, physical_row=physical_row)
+                if sequence is None:
+                    self.rejection_counts["overlength"] = (
+                        self.rejection_counts.get("overlength", 0) + 1
+                    )
+                    continue
+                remaining = self.required_eligible_positions - accepted
+                sequence, taken = apply_sequence_budget(
+                    sequence,
+                    remaining_eligible_budget=remaining,
+                )
+                accepted += taken
+                yield sequence
+                if accepted == self.required_eligible_positions:
+                    return
+        raise RuntimeError(
+            "structured SFT file exhausted before required eligible-position capacity: "
+            f"accepted={accepted}, required={self.required_eligible_positions}, "
+            f"rejections={self.rejection_counts}"
+        )
+
+
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -521,8 +709,6 @@ def _validate_reasoning_shard(path: Path, metadata: Mapping[str, Any]) -> None:
 
 def _read_reasoning_shard(
     path: Path,
-    mapping: np.ndarray,
-    special_student_ids: frozenset[int],
 ) -> tuple[LogicalSequence, ...]:
     sequences: list[LogicalSequence] = []
     last_physical_row = -1
@@ -533,30 +719,25 @@ def _read_reasoning_shard(
             except json.JSONDecodeError as error:
                 raise RuntimeError(f"invalid reasoning JSON at {path}:{line_number}") from error
             physical_row = record.get("physical_row_index")
-            ids = record.get("student_replay_ids")
+            prompt_ids = record.get("prompt_gemma_ids")
+            generated_ids = record.get("generated_gemma_ids")
             if not isinstance(physical_row, int) or physical_row <= last_physical_row:
                 raise RuntimeError("reasoning physical rows are duplicated or regress")
-            if not isinstance(ids, list) or any(not isinstance(x, int) for x in ids):
-                raise RuntimeError("reasoning student_replay_ids are malformed")
+            for name, ids in (("prompt_gemma_ids", prompt_ids), ("generated_gemma_ids", generated_ids)):
+                if not isinstance(ids, list) or any(not isinstance(x, int) for x in ids):
+                    raise RuntimeError(f"reasoning {name} are malformed")
+            ids = [*prompt_ids, *generated_ids]
             if not ids or len(ids) > PHYSICAL_BATCH_TOKENS:
                 raise RuntimeError("reasoning trajectory length is outside [1, 131072]")
-            if ids[0] not in special_student_ids:
-                raise RuntimeError("reasoning trajectory lacks its initial special token")
             markers = record.get("generated_marker_records")
             if markers is not None:
                 pieces = [marker.get("piece") for marker in markers]
                 if pieces != ["<|channel>", "<channel|>", "<turn|>"]:
                     raise RuntimeError("reasoning trajectory special-marker structure is invalid")
-            sequence = LogicalSequence.from_student_ids(
+            sequence = LogicalSequence.from_identity_ids(
                 ids,
-                mapping,
-                special_student_ids=special_student_ids,
                 physical_row=physical_row,
             )
-            if record.get("eligible_count") != sequence.eligible_count:
-                raise RuntimeError(
-                    f"reasoning eligible count mismatch at physical row {physical_row}"
-                )
             sequences.append(sequence)
             last_physical_row = physical_row
     return tuple(sequences)
@@ -603,7 +784,6 @@ class ReasoningTrainingStream:
     def __init__(
         self,
         manifest_path: Path,
-        new_to_gemma: np.ndarray,
         *,
         required_eligible_positions: int,
         loader_workers: int,
@@ -611,7 +791,6 @@ class ReasoningTrainingStream:
         self.manifest_path = Path(manifest_path)
         if not self.manifest_path.is_file():
             raise FileNotFoundError(f"reasoning manifest is missing: {self.manifest_path}")
-        self.mapping = _validate_mapping(new_to_gemma)
         self.required_eligible_positions = int(required_eligible_positions)
         if self.required_eligible_positions <= 0:
             raise ValueError("required reasoning capacity must be positive")
@@ -621,17 +800,6 @@ class ReasoningTrainingStream:
         self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         if self.manifest.get("schema_version") != 1 or self.manifest.get("status") != "complete":
             raise RuntimeError("reasoning manifest is not a complete schema-v1 artifact")
-        available = self.manifest.get("eligible_count")
-        if not isinstance(available, int) or available < self.required_eligible_positions:
-            raise RuntimeError(
-                f"reasoning reservoir capacity {available!r} is below required "
-                f"{self.required_eligible_positions}"
-            )
-        runtime = self.manifest.get("provenance", {}).get("runtime", {})
-        special = runtime.get("special_student_ids")
-        if not isinstance(special, list) or any(not isinstance(x, int) for x in special):
-            raise RuntimeError("reasoning manifest lacks exact special_student_ids")
-        self.special_student_ids = frozenset(special)
         trajectory_dir = Path(self.manifest.get("trajectory_dir", ""))
         if not trajectory_dir.is_absolute():
             trajectory_dir = self.manifest_path.parent / trajectory_dir
@@ -667,10 +835,7 @@ class ReasoningTrainingStream:
         observed_eligible = 0
         shard_sequences = _ordered_bounded_map(
             _read_reasoning_shard,
-            (
-                (shard, self.mapping, self.special_student_ids)
-                for shard in self.shards
-            ),
+            ((shard,) for shard in self.shards),
             max_workers=self.loader_workers,
         )
         for sequences in shard_sequences:

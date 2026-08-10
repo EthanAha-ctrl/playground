@@ -18,12 +18,8 @@ def fake_records() -> list[dict[str, object]]:
     return [
         {
             "prompt_id": index,
-            "objective": "raw_projected_hidden_mse_v1",
+            "objective": "full_gemma_direct_hidden_mse_v1",
             "layer_hidden_mse": {str(layer): 1.0 + layer / 100 for layer in range(1, 16)},
-            "output_kd": 2.0,
-            "teacher_entropy": 1.5,
-            "student_entropy": 1.7,
-            "top_k_overlap": 0.8,
             "terminated": index % 2 == 0,
             "stop_reason": "eog" if index % 2 == 0 else "context_exhausted",
             "generated_token_ids": [2, 3, 4],
@@ -36,16 +32,12 @@ def fake_records() -> list[dict[str, object]]:
 
 
 class EvaluationReportTests(unittest.TestCase):
-    def test_report_requires_hidden_output_and_generation_sections(self) -> None:
+    def test_report_requires_direct_hidden_and_generation_sections(self) -> None:
         report = build_evaluation_report(fake_records())
         self.assertTrue(
             {
                 "objective",
                 "layer_hidden_mse",
-                "output_kd",
-                "teacher_entropy",
-                "student_entropy",
-                "top_k_overlap",
                 "termination_rate",
                 "generation_records",
             }.issubset(report)
@@ -71,20 +63,16 @@ class EvaluationReportTests(unittest.TestCase):
             root = Path(temporary)
             metrics = root / "metrics.jsonl"
             rows = []
-            for step, phase in ((1, "raw"), (2, "reasoning")):
+            for step, phase in ((1, "short_structured"), (2, "long_reasoning")):
                 row = {
                     "step": step,
                     "phase": phase,
-                    "objective": "raw_projected_hidden_mse_v1",
+                    "objective": "full_gemma_direct_hidden_mse_v1",
                     "global_eligible_tokens": step * 10,
                     "total_loss": 2.0,
                     "hidden_mse": 2.1,
-                    "output_kd": 1.1,
-                    "teacher_entropy": 0.5,
-                    "student_entropy": 4.5,
                     "learning_rate": 3e-4,
                     "gradient_norm": 0.5,
-                    "top1_agreement": 0.2,
                     "tokens_per_second": 100.0,
                     "gpu_memory_reserved_mib": 1000.0,
                 }
@@ -101,26 +89,28 @@ class EvaluationReportTests(unittest.TestCase):
             metrics = root / "metrics.jsonl"
             common = {
                 "step": 1,
-                "phase": "short_raw",
+                "phase": "short_structured",
                 "global_eligible_tokens": 10,
                 "total_loss": 2.0,
-                "output_kd": 1.1,
-                "teacher_entropy": 0.5,
-                "student_entropy": 4.5,
                 "learning_rate": 3e-4,
                 "gradient_norm": 0.5,
-                "top1_agreement": 0.2,
                 "tokens_per_second": 100.0,
                 "gpu_memory_reserved_mib": 1000.0,
             }
             rows = [
                 {
                     **common,
-                    "objective": "raw_projected_hidden_mse_v1",
+                    "objective": "full_gemma_direct_hidden_mse_v1",
                     "hidden_mse": 2.1,
                     **{f"hidden_layer_{layer}_mse": 2.0 for layer in range(1, 16)},
                 },
-                {**common, "step": 2, "hidden_ce": 2.1},
+                {
+                    **common,
+                    "step": 2,
+                    "objective": "retired_objective",
+                    "hidden_mse": 2.1,
+                    **{f"hidden_layer_{layer}_mse": 2.0 for layer in range(1, 16)},
+                },
             ]
             metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
             with self.assertRaisesRegex(RuntimeError, "mixed metric objectives"):

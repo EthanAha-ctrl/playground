@@ -7,17 +7,14 @@ import dataclasses
 from collections.abc import Callable, Sequence
 from typing import Literal
 
-import numpy as np
 import sentencepiece as spm
 import torch
+from jinja2 import Template
 
-from preflight_project01_teacher_reasoning_prompts import encode_template_text
-from project01_reasoning_prompt_capacity import render_reasoning_prompt
 from project01_student_data import LogicalSequence, pack_student_batch
 
 
 MAX_CONTEXT_TOKENS = 131_072
-PromptMode = Literal["raw", "reasoning"]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -30,26 +27,32 @@ def build_out_of_box_prompt_ids(
     tokenizer: spm.SentencePieceProcessor,
     prompt: str,
     *,
-    mode: PromptMode,
+    chat_template_source: str,
 ) -> list[int]:
     if not isinstance(prompt, str) or not prompt.strip():
         raise ValueError("out-of-box prompt must be a nonempty string")
-    if mode == "raw":
-        return [int(tokenizer.bos_id())] + [
-            int(token_id)
-            for token_id in tokenizer.encode(
-                prompt,
-                out_type=int,
-                add_bos=False,
-                add_eos=False,
-            )
-        ]
-    if mode == "reasoning":
-        rendered = render_reasoning_prompt(
-            ({"role": "user", "content": prompt},)
+    if not isinstance(chat_template_source, str) or not chat_template_source:
+        raise ValueError("GGUF chat template source must be a nonempty string")
+    bos_id = int(tokenizer.bos_id())
+    bos_piece = tokenizer.id_to_piece(bos_id)
+    rendered = Template(chat_template_source).render(
+        messages=[{"role": "user", "content": prompt}],
+        tools=None,
+        bos_token=bos_piece,
+        enable_thinking=False,
+        add_generation_prompt=True,
+    )
+    if not rendered.startswith(bos_piece):
+        raise RuntimeError("non-thinking prompt rendered without initial BOS")
+    return [bos_id] + [
+        int(token_id)
+        for token_id in tokenizer.encode(
+            rendered[len(bos_piece) :],
+            out_type=int,
+            add_bos=False,
+            add_eos=False,
         )
-        return encode_template_text(tokenizer, rendered)
-    raise ValueError(f"invalid out-of-box prompt mode: {mode!r}")
+    ]
 
 
 def decode_visible_tokens(
@@ -132,7 +135,6 @@ def greedy_student_generation(
     ids = [int(token_id) for token_id in prompt_ids]
     if not ids or min(ids) < 0 or max(ids) >= vocab_size:
         raise ValueError("generation prompt contains an out-of-vocabulary student token")
-    identity_mapping = np.arange(vocab_size, dtype=np.int64)
     eog_ids = frozenset(
         {
             int(tokenizer.eos_id()),
@@ -142,10 +144,8 @@ def greedy_student_generation(
     device = embedding.weight.device
 
     def next_token(current_ids: Sequence[int]) -> int:
-        sequence = LogicalSequence.from_student_ids(
+        sequence = LogicalSequence.from_identity_ids(
             current_ids,
-            identity_mapping,
-            special_student_ids=frozenset(),
         )
         batch = pack_student_batch(
             [sequence],
@@ -155,12 +155,11 @@ def greedy_student_generation(
         output = student(
             batch.student_ids,
             batch.attention_metadata,
-            return_logits=False,
+            return_logits=True,
         )
-        final_hidden = output.final_hidden[-1].float()
-        logits = final_hidden @ embedding.weight.float().T
-        logits = torch.tanh(logits / 30.0).mul(30.0)
-        return int(torch.argmax(logits).item())
+        if output.logits is None or output.logits.shape != (1, vocab_size):
+            raise RuntimeError("student generation did not return one full-vocabulary logit row")
+        return int(torch.argmax(output.logits[0]).item())
 
     return run_autoregressive_loop(
         ids,

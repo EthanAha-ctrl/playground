@@ -1,294 +1,200 @@
-# Project01 Student Distillation Design
+# Project01 Full-Width Student Distillation Design
 
 Date: 2026-08-09
-Status: approved design; implementation has not started
+Status: approved; implementation pending
 
 ## Goal
 
-Train a small Gemma-4-compatible backbone by matching the fixed Gemma 4 26B A4B teacher's
-layerwise manifold transformation. The first implementation is a 15-layer, hidden-size-768
-sanity model. The same design must extend to an approximately 600M-trainable-parameter student.
+Distill Gemma 4 26B A4B into a 15-layer dense backbone while preserving the teacher's complete
+tokenizer, hidden width, attention semantics, and vocabulary geometry. The student removes the
+routed MoE path and keeps one shared dense FFN per layer. Future memory experts and their router
+remain deferred.
 
-The student uses the complete Gemma 4 tokenizer and the teacher's complete frozen vocabulary
-table. The retired 8K tokenizer reduction, token-ID maps, frozen hidden PCA, and output-logit KD
-are absent from the active training contract.
+The previous 8K-tokenizer, 768-hidden, PCA, learnable-projector, and output-KD experiments are
+historical results. Their checkpoints cannot resume under this design.
 
-## Fixed teacher inputs
+## Fixed teacher and tokenizer
 
-- Teacher runtime: Project01 llama.cpp CUDA wrapper.
-- Teacher model:
-  `/mnt/s8t/lm_studio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf`.
-- Teacher layers: `2,4,...,30`, mapped 2:1 to student layers `1,2,...,15`.
-- Tokenizer: the complete tokenizer embedded in the same GGUF.
-- Vocabulary size: `262144`.
-- Teacher hidden size: `2816`.
-- Frozen tied teacher vocabulary tensor: GGUF `token_embd.weight`, shape `[262144,2816]`.
+```text
+teacher runtime: llama.cpp CUDA
+teacher GGUF:    /mnt/s8t/lm_studio/models/lmstudio-community/
+                 gemma-4-26B-A4B-it-QAT-GGUF/
+                 gemma-4-26B-A4B-it-QAT-Q4_0.gguf
+teacher layers:  30
+hidden size:     2816
+vocabulary:      262144
+context limit:   262144
+```
 
-The full vocabulary tensor is extracted once into
-`artifacts/project01/frozen_gemma_vocabulary/` as an immutable BF16 DVC artifact. Its exact
-shape contains `738,197,504` frozen scalar values and occupies `1,476,395,008` bytes
-(`1.375 GiB`). It has `requires_grad=False`, never enters AdamW, and has no gradient buffer.
-The extraction records the source GGUF hash and fails on any tensor, shape, dtype, or provenance
-mismatch.
+Teacher and student use the tokenizer embedded in the GGUF without token-ID remapping. BOS,
+channel, turn, reasoning, and EOG tokens keep their original IDs and template semantics. The
+student uses GGUF `token_embd.weight[262144,2816]` as a frozen BF16 vocabulary table:
 
-## Tokenizer contract
+```python
+x = E_teacher[input_ids] * sqrt(2816)
+logits = tanh((final_hidden @ E_teacher.T) / 30.0) * 30.0
+```
 
-Teacher and student consume the same Gemma token IDs. Input text is tokenized once with the GGUF
-tokenizer. There is no student vocabulary reduction, alternate tokenizer, ID mapping,
-decode-and-retokenize path, or unknown-token fallback.
+The table is excluded from the optimizer and omitted from checkpoints. Checkpoints record the
+GGUF hash and embedding-tensor identity; loading a checkpoint reloads the frozen table from the
+same verified GGUF. Training never constructs vocabulary logits.
 
-The tokenizer contract includes all Gemma control, user-defined, channel, turn, reasoning, and
-EOG pieces. Raw text and rendered chat use the exact BOS and special-token conventions produced
-by the GGUF tokenizer and embedded chat template. A template or tokenizer provenance mismatch is
-fatal.
+## Student architecture
 
-The completed 8K tokenizer artifacts remain historical evidence. Active training and evaluation
-must refuse them.
-
-## Student body
-
-The sanity student keeps the approved 2:1 layer pull-down and teacher-compatible block semantics:
+Student layer `i` inherits the structural contract of teacher layer `2i`:
 
 ```text
 layers:                 15
-hidden size:            768
-attention Q heads:      12
-attention KV heads:     6
-attention head dim:     64
-FFN intermediate size:  2048
-activation:              GELU tanh gated FFN
-attention pattern:       [sliding, sliding, full] x 5
-sliding window:          1024
-router:                  deferred and absent
+hidden size:            2816
+attention Q heads:      16
+local attention:        8 KV heads, head dim 256
+full attention:         2 KV heads, head dim 512
+attention pattern:      [local, local, full] x 5
+sliding window:         1024
+FFN:                    gated GELU-tanh, 2816 -> 2112 -> 2816
+routed experts/router:  absent
+dropout/bias:           absent
+attention backend:      FlashAttention 2 varlen
 ```
 
-RoPE, Q/K/V normalization, attention scaling, pre/post RMSNorm, residual order, layer-output
-scale, final RMSNorm, and logit softcap follow the teacher. Attention uses FA2 varlen with
-document-isolated causal sequences. There is no dropout, bias, Muon, FA3, or silent attention
-fallback.
+Local and full attention have different Q/K/V projection widths. The implementation must not
+require `q_heads * head_dim == hidden_size`. RoPE base, rotary proportion, Q/K/V normalization,
+attention scale, pre/post RMSNorm order, residual order, layer-output scale, final RMSNorm, and
+logit softcap follow the teacher runtime exactly.
 
-The Transformer body excluding vocabulary components contains approximately `97.4M` trainable
-parameters.
-
-## Explicit frozen vocabulary and adapters
-
-The canonical model keeps the original frozen teacher vocabulary table visible in its computation
-graph:
+The expected scalar counts are:
 
 ```text
-E_teacher: [262144,2816], frozen BF16
-D_in:      [2816,768],   trainable BF16
-U_1..U_15: [768,2816],  trainable BF16 and mutually independent
+frozen tied vocabulary table:  738,197,504
+trainable student body:         873,367,311 parameters
+complete model:                 about 1.597B
 ```
 
-Input lookup is:
-
-```python
-student_input = (E_teacher[input_ids] * sqrt(2816)) @ D_in
-```
-
-Layer `i` exposes `student_hidden_i[768]`. Its independent up-projector produces teacher-space
-coordinates:
-
-```python
-student_hidden_teacher_space_i = student_hidden_i @ U_i
-```
-
-The final output remains explicit:
-
-```python
-student_final_teacher_space = student_final_hidden @ U_15
-student_logits = student_final_teacher_space @ E_teacher.T
-student_logits = tanh(student_logits / 30.0) * 30.0
-```
-
-`D_in` and `U_15` are independent parameters. They are not tied, transposed, folded, or replaced
-by precomputed `[262144,768]` tables in the canonical runtime. Intermediate `U_1..U_14` remain
-named training modules and may be omitted only from a separately specified future deployment
-format. The initial implementation does not create such an export format.
-
-The teacher embedding scale is applied in teacher coordinates before `D_in`. `D_in` and every
-`U_i` use independent nonzero orthogonal initialization. The existing student block
-initialization remains unchanged.
-
-Trainable parameter count for the sanity architecture is approximately:
-
-```text
-Transformer body:  97,369,743
-D_in:               2,162,688
-U_1..U_15:         32,440,320
-total trainable:  131,972,751
-```
-
-The frozen vocabulary tensor is excluded from that trainable count. The explicit model contains
-`870,170,255` total scalar values when frozen and trainable tensors are counted together.
+All trainable parameters use BF16. Gradients and AdamW moments also use BF16. Loss arithmetic uses
+FP32. Initialization keeps attention projections and FFN gate/up nonzero, FFN down zero, and layer
+output scale one.
 
 ## Hidden objective
 
-For `i=1..15`, teacher layer `2i` is the fixed target for student layer `i`:
+For `i = 1..15`, compare student layer `i` directly with teacher layer `2i`:
 
 ```python
-projected_student = student_hidden[i].float() @ U_i.float()
 layer_loss_i = masked_mean(
-    mean((projected_student - teacher_hidden[2 * i].float()) ** 2, dim=-1),
+    mean((student_hidden[i].float() - teacher_hidden[2 * i].float()) ** 2, dim=-1),
     valid_loss_mask,
 )
-hidden_mse = mean(layer_loss_i for i in range(1, 16))
-total_loss = hidden_mse
+total_loss = mean(layer_loss_i for i in range(1, 16))
 ```
 
-The fixed teacher target prevents the learnable projector and student from obtaining a low loss
-through a zero-valued target collapse. All 15 layers have equal weight. All real positions,
-including BOS, channel, turn, reasoning, and EOG tokens, participate. Only dummy padding and the
-exact post-budget suffix are masked.
+Teacher hidden targets are stored as scaled FP8 E4M3FN with BF16 row scales whenever they must
+leave the teacher process. Every real token position participates, including special tokens. Only
+dummy padding and an exact final-budget suffix are masked.
 
-There is no PCA, centering, whitening, hidden softmax, cosine term, output KD, next-token CE,
-teacher hard-label CE, KL, or full-logit construction during training.
+There is no PCA, hidden projector, centering, whitening, hidden softmax, cosine loss, output KD,
+next-token CE, hard-label CE, KL, or training-time vocabulary-logit construction. Student layer 15
+is recorded after final RMSNorm and matches teacher layer 30 after teacher output normalization.
+The frozen shared `E_teacher.T` then maps both representations to the same vocabulary.
 
-The final-layer objective directly trains:
+The objective identifier is:
 
 ```text
-student_final_hidden @ U_15 ~= teacher_final_hidden
+full_gemma_direct_hidden_mse_v1
 ```
 
-Both sides use the same frozen `E_teacher.T` output head. Good final hidden matching therefore
-implies good logits without calculating vocabulary logits during training. Output quality is
-checked through actual autoregressive generation rather than an output-loss term.
+## Phase 1: 50M structured non-thinking tokens
 
-## Phase 1: randomly mixed short-context distillation
-
-The `local_100m` sanity profile begins with exactly `50,000,000` eligible Gemma tokens:
+Phase 1 consumes exactly `50,000,000` eligible Gemma tokens. It contains no raw documents and no
+thinking trajectories.
 
 ```text
-pure text:          25,000,000
-non-thinking chat:  25,000,000
+source: /mnt/s8t/dataset-corpus/jingyaogong/minimind_dataset/sft_t2t.jsonl
+source bytes: 14096018369
+source sha256: b5dab3d590b3b4ae3bfeec891ba0c76b0de5acbec4f4b078dcd3912eb1735c79
+template: GGUF tokenizer.chat_template
+enable_thinking: false
+tools/tool calls/tool roles: excluded
+stored reasoning fields: excluded
+maximum logical sequence: 8192 tokens
 ```
 
-The two strata are randomly mixed at logical-sequence granularity throughout Phase 1. They do not
-run as consecutive sub-phases. Selection and order are reproducible: each accepted logical sample
-has a stable source identity and SHA-256 shuffle key, and the combined manifest is ordered by that
-key. The manifest contains exact per-stratum token counts and hashes. Runtime RNG, environment
-variables, and silent replacement of missing samples are forbidden.
+Every accepted row preserves its complete valid system/user/assistant conversation. Template
+rendering must produce the GGUF role, channel, turn, and EOG tokens. Rows with malformed roles,
+non-string content, invalid alternation, missing terminators, or over-8192 serialization are
+rejected with a counted reason. JSON or schema corruption is fatal. Traversal follows physical
+JSONL row order with no shuffle, random augmentation, repeat, or replacement. Exhausting the file
+before 50M tokens is fatal.
 
-Pure-text selection retains the deterministic
-`smollm2-release-weights-striped-row-groups-v1` source quotas and traversal over the verified local
-`EleutherAI/SmolLM2-135M-10B` shards. Each raw document is `[BOS] + text`, uses the full Gemma
-tokenizer, is capped at 2,048 tokens, and discards its unconsumed tail. Documents remain
-independent FA2 causal sequences.
+Logical conversations remain separate causal sequences. FA2 `cu_seqlens` prevents attention
+between conversations and positions restart at zero. Multiple conversations fill one static
+8192-token physical microbatch; isolated dummy sequences fill unused slots. Gradient accumulation
+targets 131072 real positions per optimizer step. Special-token positions count toward the exact
+50M budget and hidden loss.
 
-Non-thinking sequences come from the fixed local `jingyaogong/minimind_dataset/sft_t2t.jsonl`.
-Samples containing tools, tool calls, or tool roles are excluded. Accepted system/user/assistant
-messages are rendered as complete conversations with the GGUF chat template and
-`enable_thinking=false`. Stored reasoning fields are excluded. The serialized sequence must
-contain the template's real role, channel, turn, and EOG structure. A malformed or incomplete
-special-token structure is fatal. Sequences exceeding the 8,192-token short limit do not enter
-Phase 1.
+## Phase 2 and Phase 3
 
-Raw and chat logical sequences may share one fixed 8,192-token student varlen microbatch. FA2
-`cu_seqlens` prevents cross-sequence attention and positions restart at zero for each sequence.
-Gradient accumulation reaches the fixed 131,072-real-position optimizer-step target.
-
-## Phase 2: complete-thinking long-target materialization
-
-After Phase 1 exits, a teacher-only process replays every selected complete reasoning trajectory,
-from short trajectories through the 131,072-Gemma-token limit. Phase 1 contains no thinking
-samples, so short thinking trajectories must also be materialized. The process stores all 15 raw
-teacher hidden targets in scaled FP8 E4M3FN with BF16 per-row scales. It stores token IDs, masks,
-exact row identity, and provenance. It stores no PCA projections and no vocabulary logits.
-
-Per token, dense hidden payload is:
+Phase 2 and Phase 3 remain part of the 100M sanity profile and are deferred until an H100 80GB is
+available:
 
 ```text
-15 layers x 2816 FP8 values = 42,240 bytes
-15 BF16 row scales           =     30 bytes
+Phase 2: materialize 50M complete-thinking teacher targets, up to 131072 tokens per trajectory
+Phase 3: train the Phase-1 student on those 50M complete-thinking targets without teacher residency
 ```
 
-Fifty million long-token targets therefore require about `2.112 TB` of raw hidden-value payload
-before Parquet metadata. A preflight must prove sufficient local free space with a fixed safety
-margin before materialization starts. It may not reduce the token budget, precision, layers, or
-context length automatically.
+Phase 2 stores all 15 direct 2816-dimensional hidden targets in scaled FP8 plus token IDs, masks,
+row identity, hashes, and provenance. It stores no PCA projection or logits. Phase 3 reloads the
+frozen vocabulary table and continues the same optimizer, scheduler, and global token count. It
+uses non-reentrant activation checkpointing and fixed FA2 buckets
+`8192,16384,32768,65536,131072`.
 
-The existing bounded pipeline remains the starting contract: one CUDA teacher, four input
-workers, four ordered atomic writers, and at most four in-flight targets. Worker failure, disk
-shortage, schema drift, checksum mismatch, stale temporary files, CUDA failure, or OOM terminates
-the process.
+The existing `project01_teacher_reasoning_trajectory_manifest_128k_50m.json` was sized with the
+retired reduced tokenizer. Its 21,115 rows contain 29,806,851 full Gemma prompt-plus-generation
+tokens, so it cannot satisfy the new 50M full-token Phase-2 budget. Before the H100 run, reasoning
+materialization must continue or be regenerated until at least 50,000,000 full Gemma positions are
+present. Phase 2 scans this capacity before loading the teacher and fails loudly if it is short.
 
-## Phase 3: teacher-free complete-thinking training
+Current RTX 6000 Ada work stops after Phase 1. Before H100 execution, a 131072-token memory gate
+must run and terminate loudly on OOM. It may not reduce context, precision, token budget, or batch
+shape automatically.
 
-After the teacher process exits and releases CUDA memory, the student loads the immutable frozen
-BF16 vocabulary table and the Phase-1 checkpoint. Four readers prefetch verified Parquet records
-in manifest order. Complete trajectories remain intact and use the smallest fixed compiled bucket
-among `8192,16384,32768,65536,131072`.
+The controller defaults to Phase 1 only. Later H100 continuation reuses the same output directory
+and its `short-complete.pt` checkpoint through the explicit
+`--continue-deferred-h100-stages` flag. Starting all three stages in a fresh H100 run requires the
+separate `--include-deferred-h100-stages` flag. Neither mode is selected implicitly.
+The CUDA gate command follows the same boundary: `--gate-only` runs the 8192-token Phase-1 gate;
+the 131072-token Phase-2/3 gates require `--include-deferred-h100-gates`.
 
-The student uses non-reentrant per-block activation checkpointing and 2,048-position chunked
-hidden loss. It resumes the same BF16 AdamW state, scheduler, optimizer step, and global eligible
-token count. It does not reset warmup or learning-rate decay.
-
-The local sanity target is exactly `50,000,000` complete-thinking eligible tokens. The complete
-local profile is therefore:
+## Optimizer and runtime
 
 ```text
-25M pure text + 25M non-thinking chat + 50M complete thinking = 100M
+optimizer:                  torch.optim.AdamW
+peak LR:                   3e-4
+betas:                     (0.9, 0.95)
+epsilon:                   1e-8
+weight decay:              0.01
+global grad clip:          1.0
+warmup:                    first 2% of complete 100M profile
+final LR:                  10% of peak
+trainable parameters:      BF16
+gradients:                 BF16
+Adam moments:              BF16
+teacher targets:           scaled FP8 E4M3FN + BF16 row scale
+hidden loss arithmetic:    FP32
 ```
 
-Larger profiles are intentionally blocked until this sanity profile shows decreasing loss and
-usable raw, non-thinking, and thinking generation. Their data budgets require a separate approved
-profile revision; no existing 350M or 10B configuration may launch under this objective.
+`torch.compile` and FA2 are mandatory. There is no environment-variable configuration, attention
+fallback, dtype fallback, emergency batch reduction, compile suppression, or automatic resume.
 
-## Optimizer, precision, and compilation
+## Metrics, checkpoints, and failure policy
 
-```text
-optimizer:           vanilla torch.optim.AdamW
-peak LR:             3e-4
-betas:               (0.9,0.95)
-epsilon:             1e-8
-weight decay:        0.01
-global grad clip:    1.0
-optimizer target:    131072 real loss positions per step
-parameters:          BF16
-gradients:           BF16
-Adam moments:        BF16
-teacher targets:     scaled FP8 E4M3FN with BF16 scales
-hidden loss math:    FP32
-```
+Every optimizer step writes JSONL and TensorBoard scalars for total MSE, 15 layer MSE values, LR,
+gradient norm, throughput, allocated/reserved VRAM, optimizer step, and eligible-token progress.
+Output entropy, top-1 agreement, and output-KD metrics are absent because Phase 1 constructs no
+logits.
 
-There are no FP32 master weights, GradScaler, dtype fallback, smaller emergency batch, eager
-attention fallback, or automatic compile relaxation. Fixed-shape `torch.compile` buckets and FA2
-remain mandatory. Any OOM stops the current process and controller.
+Phase-1 completion publishes `short-complete.pt` at exactly 50M eligible tokens. The checkpoint
+contains only trainable student state, BF16 AdamW state, scheduler/cursor state, configuration and
+source hashes, GGUF/tokenizer provenance, and `router_status: deferred`.
 
-## Checkpoints and compatibility
-
-The objective identifier is `full_gemma_raw_hidden_up_mse_v1`. Checkpoints record the tokenizer,
-GGUF, frozen vocabulary artifact, data manifests, architecture, adapter shapes, objective,
-precision, compile buckets, and configuration hashes.
-
-Every previous 8K-tokenizer, PCA, hidden-channel-CE, projected-hidden-MSE, or 8K-output-KD
-checkpoint is incompatible for resume. Those artifacts remain immutable historical results.
-
-## Metrics and acceptance
-
-Every optimizer step writes JSONL and TensorBoard scalars for total hidden MSE, every layer's MSE,
-LR, gradient norm, throughput, allocated/reserved VRAM, optimizer step, and cumulative eligible
-tokens. Output-KD, entropy, and top-1-agreement training metrics are removed because training does
-not construct logits.
-
-After Phase 1, the fixed English prompts run in two modes:
-
-```text
-raw text
-GGUF enable_thinking=false chat
-```
-
-After Phase 3, the same evaluation also runs complete thinking mode. Generation uses the full
-Gemma tokenizer, explicit `U_15`, frozen `E_teacher.T`, natural EOG termination, and a 131,072-token
-total context cap. It prints decoded text with special tokens trimmed for human review. Garbled
-text, invalid special-token transitions, or failure to terminate remains a failed sanity result
-even when hidden MSE decreases.
-
-## Failure policy
-
-All paths and fixed values live in checked-in configuration or explicit CLI arguments. Project01
-environment variables are forbidden. Missing artifacts, unsupported tokenizers, provenance drift,
-non-finite tensors, invalid special-token structure, corrupt target shards, CUDA/FA2 errors,
-compile graph breaks, recompiles, OOM, and disk exhaustion are loud fatal errors. There is no
-silent fallback.
+Missing inputs, hash drift, tokenizer/template drift, malformed structured data, non-finite
+tensors, wrong hidden shapes, target corruption, FA2/CUDA/compile errors, recompilation, OOM, and
+disk exhaustion are fatal. No error path silently changes the design.

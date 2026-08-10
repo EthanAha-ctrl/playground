@@ -35,10 +35,10 @@ def fixture_state() -> CheckpointState:
         },
         scheduler_state={"global_eligible_tokens": 12},
         cursor=TrainingCursor(
-            phase="short_raw",
+            phase="short_structured",
             global_eligible_tokens=12,
             phase_eligible_tokens=12,
-            raw_physical_row=7,
+            structured_physical_row=7,
             reasoning_physical_row=-1,
         ),
         profile_name="local_100m",
@@ -75,8 +75,7 @@ class CheckpointTests(unittest.TestCase):
 
     def test_checkpoint_phases_are_explicit_and_pending_gradients_are_fatal(self) -> None:
         for phase in (
-            "short_raw",
-            "short_reasoning",
+            "short_structured",
             "short_complete",
             "long_reasoning",
             "long_complete",
@@ -85,7 +84,7 @@ class CheckpointTests(unittest.TestCase):
                 phase=phase,
                 global_eligible_tokens=12,
                 phase_eligible_tokens=12,
-                raw_physical_row=7,
+                structured_physical_row=7,
                 reasoning_physical_row=9,
             )
             cursor.validate()
@@ -94,7 +93,7 @@ class CheckpointTests(unittest.TestCase):
                 phase="reasoning",
                 global_eligible_tokens=12,
                 phase_eligible_tokens=12,
-                raw_physical_row=7,
+                structured_physical_row=7,
                 reasoning_physical_row=9,
             ).validate()
 
@@ -105,7 +104,7 @@ class CheckpointTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pending gradient"):
             state.validate()
 
-    def test_short_and_long_boundaries_require_manifest_hashes(self) -> None:
+    def test_only_long_boundaries_require_manifest_hashes(self) -> None:
         state = fixture_state()
         short = CheckpointState(
             **{
@@ -114,13 +113,12 @@ class CheckpointTests(unittest.TestCase):
                     phase="short_complete",
                     global_eligible_tokens=12,
                     phase_eligible_tokens=12,
-                    raw_physical_row=7,
+                    structured_physical_row=7,
                     reasoning_physical_row=9,
                 ),
             }
         )
-        with self.assertRaisesRegex(ValueError, "deferred manifest"):
-            short.validate()
+        short.validate()
 
         long = CheckpointState(
             **{
@@ -130,7 +128,7 @@ class CheckpointTests(unittest.TestCase):
                     phase="long_complete",
                     global_eligible_tokens=20,
                     phase_eligible_tokens=8,
-                    raw_physical_row=7,
+                    structured_physical_row=7,
                     reasoning_physical_row=9,
                 ),
             }
@@ -166,12 +164,11 @@ class UpdateAndMetricsTests(unittest.TestCase):
                 writer.write(
                     {
                         "step": 1,
-                        "phase": "raw",
-                        "objective": "raw_projected_hidden_mse_v1",
+                        "phase": "short_structured",
+                        "objective": "full_gemma_direct_hidden_mse_v1",
                         "global_eligible_tokens": 10,
                         "total_loss": 2.0,
                         "hidden_mse": 2.1,
-                        "output_kd": 1.1,
                         "learning_rate": 3e-4,
                         "gradient_norm": 0.5,
                     }
@@ -187,37 +184,31 @@ class UpdateAndMetricsTests(unittest.TestCase):
 
         metrics = {
             "step": 7,
-            "phase": "short_raw",
-            "objective": "raw_projected_hidden_mse_v1",
+            "phase": "short_structured",
+            "objective": "full_gemma_direct_hidden_mse_v1",
             "global_eligible_tokens": 917_504,
             "phase_eligible_tokens": 917_504,
             "physical_tokens": 131_072,
             "total_loss": 1.25,
             "hidden_mse": 0.75,
-            "output_kd": 5.75,
-            "teacher_entropy": 0.5,
-            "student_entropy": 4.5,
-            "top1_agreement": 0.25,
             "learning_rate": 3e-4,
             "gradient_norm": 1.5,
             "tokens_per_second": 2_000.0,
             "elapsed_seconds": 10.0,
             "gpu_memory_allocated_mib": 800.0,
             "gpu_memory_reserved_mib": 2_400.0,
+            **{f"hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)},
         }
         expected = {
             "loss/total": 1.25,
             "loss/hidden_mse": 0.75,
-            "loss/output_kd": 5.75,
-            "output/teacher_entropy": 0.5,
-            "output/student_entropy": 4.5,
-            "output/top1_agreement": 0.25,
             "optimization/learning_rate": 3e-4,
             "optimization/gradient_norm": 1.5,
             "performance/tokens_per_second": 2_000.0,
             "memory/allocated_mib": 800.0,
             "memory/reserved_mib": 2_400.0,
             "progress/optimizer_step": 7.0,
+            **{f"loss/hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)},
         }
         with tempfile.TemporaryDirectory() as temporary:
             log_dir = Path(temporary) / "tensorboard"

@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Fixed 100-prompt Project 01 student evaluation and summary plot."""
+"""Direct-hidden Project01 evaluation and compact training summary."""
 
 from __future__ import annotations
 
 import argparse
-import dataclasses
-import hashlib
 import json
 import math
 import os
@@ -21,50 +19,40 @@ import numpy as np
 import sentencepiece as spm
 import torch
 
+from gguf_reader import GGUFReader
 from llama_cpp_gemma4_teacher import LlamaCppGemma4Teacher
-from preflight_project01_teacher_reasoning_prompts import (
-    encode_template_text,
-    load_special_student_ids,
-)
-from project01_reasoning_prompt_capacity import render_reasoning_prompt
-from project01_reasoning_trajectories import audit_trajectory
+from preflight_project01_teacher_reasoning_prompts import load_special_student_ids
+from project01_frozen_vocabulary import load_frozen_teacher_embedding
 from project01_student_checkpoint import load_checkpoint_strict
 from project01_student_config import load_student_config
 from project01_student_data import LogicalSequence, pack_student_batch
-from project01_student_generation import greedy_student_generation
-from project01_student_loss import project01_distillation_loss
+from project01_student_generation import (
+    build_out_of_box_prompt_ids,
+    decode_visible_tokens,
+    greedy_student_generation,
+)
+from project01_student_loss import direct_hidden_mse
 from project01_student_model import build_student
-from project01_teacher_logits import (
-    load_selected_teacher_embedding,
-    load_tokenizer_mappings,
-)
-from torch_gemma4_fp16 import DEFAULT_TOKENIZER
-from train_project01_student import (
-    PHYSICAL_BATCH_TOKENS,
-    collect_teacher_targets,
-    load_teacher_pca_bases,
-)
+from train_project01_student import collect_teacher_targets
 
 
 FIXED_PROMPTS = Path("prompts/gemma4_26b_a4b_100.jsonl")
+DIRECT_HIDDEN_OBJECTIVE = "full_gemma_direct_hidden_mse_v1"
 REQUIRED_METRIC_FIELDS = frozenset(
     {
         "step",
         "phase",
+        "objective",
         "global_eligible_tokens",
         "total_loss",
-        "output_kd",
-        "teacher_entropy",
-        "student_entropy",
+        "hidden_mse",
         "learning_rate",
         "gradient_norm",
-        "top1_agreement",
         "tokens_per_second",
         "gpu_memory_reserved_mib",
     }
+    | {f"hidden_layer_{layer}_mse" for layer in range(1, 16)}
 )
-RAW_MSE_OBJECTIVE = "raw_projected_hidden_mse_v1"
-CHANNEL_CE_BASELINE_OBJECTIVE = "hidden_channel_ce_v1"
 
 
 def _finite_mean(values: Sequence[float], label: str) -> float:
@@ -80,10 +68,6 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
         "prompt_id",
         "objective",
         "layer_hidden_mse",
-        "output_kd",
-        "teacher_entropy",
-        "student_entropy",
-        "top_k_overlap",
         "terminated",
         "stop_reason",
         "generated_token_ids",
@@ -98,9 +82,10 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
         missing = required - set(record)
         if missing:
             raise ValueError(f"evaluation record {record_index} misses {sorted(missing)}")
-        if record["objective"] != RAW_MSE_OBJECTIVE:
+        if record["objective"] != DIRECT_HIDDEN_OBJECTIVE:
             raise ValueError(
-                f"evaluation record {record_index} objective must be {RAW_MSE_OBJECTIVE!r}"
+                f"evaluation record {record_index} objective must be "
+                f"{DIRECT_HIDDEN_OBJECTIVE!r}"
             )
         layers = record["layer_hidden_mse"]
         if not isinstance(layers, dict) or set(layers) != set(layer_values):
@@ -130,8 +115,8 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
             }
         )
     return {
-        "schema_version": 1,
-        "objective": RAW_MSE_OBJECTIVE,
+        "schema_version": 2,
+        "objective": DIRECT_HIDDEN_OBJECTIVE,
         "prompt_count": len(records),
         "layer_hidden_mse": {
             layer: _finite_mean(values, f"layer {layer} hidden MSE")
@@ -141,20 +126,8 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
             [value for values in layer_values.values() for value in values],
             "mean hidden MSE",
         ),
-        "output_kd": _finite_mean([float(record["output_kd"]) for record in records], "output KD"),
-        "teacher_entropy": _finite_mean(
-            [float(record["teacher_entropy"]) for record in records],
-            "teacher entropy",
-        ),
-        "student_entropy": _finite_mean(
-            [float(record["student_entropy"]) for record in records],
-            "student entropy",
-        ),
-        "top_k_overlap": _finite_mean(
-            [float(record["top_k_overlap"]) for record in records],
-            "top-k overlap",
-        ),
-        "termination_rate": sum(bool(record["terminated"]) for record in records) / len(records),
+        "termination_rate": sum(bool(record["terminated"]) for record in records)
+        / len(records),
         "non_finite_value_count": 0,
         "generation_records": generation_records,
     }
@@ -186,16 +159,11 @@ def _read_metrics(path: Path) -> list[dict[str, Any]]:
         missing = REQUIRED_METRIC_FIELDS - set(row)
         if missing:
             raise RuntimeError(f"metrics row {index} misses fixed fields: {sorted(missing)}")
-    objectives = []
-    for index, row in enumerate(rows):
-        if row.get("objective") == RAW_MSE_OBJECTIVE and "hidden_mse" in row:
-            objectives.append(RAW_MSE_OBJECTIVE)
-        elif "objective" not in row and "hidden_ce" in row:
-            objectives.append(CHANNEL_CE_BASELINE_OBJECTIVE)
-        else:
-            raise RuntimeError(f"metrics row {index} has an invalid hidden objective schema")
-    if len(set(objectives)) != 1:
-        raise RuntimeError(f"mixed metric objectives are forbidden: {sorted(set(objectives))}")
+        if row["objective"] != DIRECT_HIDDEN_OBJECTIVE:
+            raise RuntimeError(
+                f"mixed metric objectives are forbidden: row {index} has "
+                f"{row['objective']!r}"
+            )
     return rows
 
 
@@ -205,66 +173,28 @@ def render_summary_png(
     output_path: Path,
 ) -> None:
     rows = _read_metrics(metrics_path)
-    objective = (
-        RAW_MSE_OBJECTIVE if rows[0].get("objective") == RAW_MSE_OBJECTIVE
-        else CHANNEL_CE_BASELINE_OBJECTIVE
-    )
-    hidden_field = "hidden_mse" if objective == RAW_MSE_OBJECTIVE else "hidden_ce"
-    if evaluation_report.get("objective") != RAW_MSE_OBJECTIVE:
-        raise ValueError("evaluation report must declare the raw projected-hidden MSE objective")
-    if objective != RAW_MSE_OBJECTIVE:
-        raise RuntimeError("channel-CE baseline metrics require their frozen baseline evaluator")
+    if evaluation_report.get("objective") != DIRECT_HIDDEN_OBJECTIVE:
+        raise ValueError("evaluation report must declare direct full-width hidden MSE")
     tokens = np.asarray([row["global_eligible_tokens"] for row in rows], dtype=np.float64)
-    phase_boundary = next(
-        (
-            tokens[index]
-            for index, row in enumerate(rows)
-            if row["phase"] in {"short_reasoning", "long_reasoning", "reasoning"}
-        ),
-        None,
-    )
-    fig, axes = plt.subplots(3, 3, figsize=(18, 13), constrained_layout=True)
+    fig, axes = plt.subplots(2, 3, figsize=(16, 9), constrained_layout=True)
     panels = (
-        ("Losses", ("total_loss", hidden_field, "output_kd")),
+        ("Direct hidden MSE", ("total_loss", "hidden_mse")),
         ("Learning rate", ("learning_rate",)),
         ("Gradient norm", ("gradient_norm",)),
-        ("Top-1 agreement", ("top1_agreement",)),
         ("Throughput", ("tokens_per_second",)),
         ("Reserved VRAM MiB", ("gpu_memory_reserved_mib",)),
     )
-    for axis, (title, fields) in zip(axes.flat[:6], panels):
+    for axis, (title, fields) in zip(axes.flat[:5], panels):
         for field in fields:
             axis.plot(tokens, [row[field] for row in rows], label=field)
-        if phase_boundary is not None:
-            axis.axvline(phase_boundary, color="black", linestyle="--", linewidth=1)
         axis.set_title(title)
         axis.set_xlabel("eligible tokens")
         axis.grid(alpha=0.25)
         axis.legend(fontsize=8)
-    entropy_axis = axes.flat[6]
-    entropy_axis.plot(tokens, [row["teacher_entropy"] for row in rows], label="teacher_entropy")
-    entropy_axis.plot(tokens, [row["student_entropy"] for row in rows], label="student_entropy")
-    entropy_axis.set_title("Output entropy")
-    entropy_axis.set_xlabel("eligible tokens")
-    entropy_axis.grid(alpha=0.25)
-    entropy_axis.legend(fontsize=8)
-
-    evaluation_axis = axes.flat[7]
-    evaluation_axis.bar(
-        ["termination", "top-k overlap", "top-1 train"],
-        [
-            evaluation_report["termination_rate"],
-            evaluation_report["top_k_overlap"],
-            rows[-1]["top1_agreement"],
-        ],
-    )
-    evaluation_axis.set_ylim(0, 1)
-    evaluation_axis.set_title("Generation / output alignment")
-    hidden_axis = axes.flat[8]
     layer_report = evaluation_report["layer_hidden_mse"]
-    hidden_axis.bar(range(1, 16), [layer_report[str(layer)] for layer in range(1, 16)])
-    hidden_axis.set_title("100-prompt raw hidden MSE by layer")
-    hidden_axis.set_xlabel("student layer")
+    axes.flat[5].bar(range(1, 16), [layer_report[str(layer)] for layer in range(1, 16)])
+    axes.flat[5].set_title("Prompt hidden MSE by layer")
+    axes.flat[5].set_xlabel("student layer")
     output_path = Path(output_path)
     if output_path.exists():
         raise FileExistsError(f"refusing to overwrite summary PNG: {output_path}")
@@ -275,9 +205,7 @@ def render_summary_png(
 
 def _load_prompts(path: Path) -> list[dict[str, Any]]:
     rows = [json.loads(line) for line in Path(path).read_text(encoding="utf-8").splitlines()]
-    if len(rows) != 100:
-        raise RuntimeError(f"fixed evaluation requires exactly 100 prompts, got {len(rows)}")
-    if [row.get("id") for row in rows] != list(range(1, 101)):
+    if len(rows) != 100 or [row.get("id") for row in rows] != list(range(1, 101)):
         raise RuntimeError("fixed evaluation prompt IDs must be exactly 1..100")
     if any(not isinstance(row.get("prompt"), str) or not row["prompt"] for row in rows):
         raise RuntimeError("fixed evaluation contains an empty prompt")
@@ -296,154 +224,73 @@ def run_evaluation(
     if not isinstance(provenance, dict):
         raise RuntimeError("student checkpoint lacks provenance")
     checkpoint = load_checkpoint_strict(checkpoint_path, provenance)
-    student = build_student(config.architecture, device="cuda:0")
+    tokenizer = spm.SentencePieceProcessor(model_file=str(config.paths.tokenizer_model))
+    special_ids = load_special_student_ids(config.paths.tokenizer_model)
+    chat_template = GGUFReader(config.paths.teacher_gguf, max_array_values=0).metadata.get(
+        "tokenizer.chat_template"
+    )
+    if not isinstance(chat_template, str) or not chat_template:
+        raise RuntimeError("teacher GGUF tokenizer.chat_template metadata is missing")
+    frozen = load_frozen_teacher_embedding(
+        config.paths.teacher_gguf, config.architecture, device="cuda:0"
+    )
+    student = build_student(
+        config.architecture, frozen_embedding=frozen, device="cuda:0"
+    )
     student.load_state_dict(checkpoint.model_state, strict=True)
     student.eval()
-    new_to_gemma, _ = load_tokenizer_mappings(config.paths.tokenizer_dir)
-    student_tokenizer_path = config.paths.tokenizer_dir / "tokenizer.model"
-    student_tokenizer = spm.SentencePieceProcessor(model_file=str(student_tokenizer_path))
-    original = spm.SentencePieceProcessor(model_file=str(DEFAULT_TOKENIZER))
-    special_ids = load_special_student_ids(student_tokenizer_path)
-    pca_bases, _ = load_teacher_pca_bases(config.paths.teacher_pca, device="cuda:0")
-    selected_embedding = load_selected_teacher_embedding(
-        config.paths.teacher_gguf,
-        new_to_gemma,
-        device="cuda:0",
-    )
-    prompts = _load_prompts(FIXED_PROMPTS)
-    records: list[dict[str, Any]] = []
     output_dir = Path(output_dir)
     if output_dir.exists():
         raise FileExistsError(f"refusing to overwrite evaluation directory: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=False)
-
+    records: list[dict[str, Any]] = []
     with LlamaCppGemma4Teacher(
         config.paths.teacher_gguf,
-        n_ctx=PHYSICAL_BATCH_TOKENS,
-        n_batch=4096,
+        n_ctx=131_072,
+        n_batch=4_096,
         n_ubatch=512,
         n_seq_max=1,
     ) as teacher:
-        for prompt in prompts:
-            prompt_text = render_reasoning_prompt(
-                ({"role": "user", "content": prompt["prompt"]},)
+        for prompt in _load_prompts(FIXED_PROMPTS):
+            prompt_ids = build_out_of_box_prompt_ids(
+                tokenizer,
+                prompt["prompt"],
+                chat_template_source=chat_template,
             )
-            prompt_teacher_ids = encode_template_text(original, prompt_text)
-            seed = int.from_bytes(
-                hashlib.sha256(f"project01-eval:{prompt['id']}".encode()).digest()[:4],
-                "big",
-            )
-            generated_teacher = teacher.generate_for_tokens(
-                prompt_teacher_ids,
-                max_new_tokens=PHYSICAL_BATCH_TOKENS - len(prompt_teacher_ids),
-                top_k=64,
-                top_p=0.95,
-                temperature=1.0,
-                seed=seed,
-            )
-            audit = audit_trajectory(
-                prompt_text,
-                generated_teacher.generated_token_ids,
-                generated_teacher.stopped_on_eog,
-                original,
-                student_tokenizer,
-                new_to_gemma,
-                special_ids,
-            )
-            if not audit.materializable:
-                raise RuntimeError(
-                    f"evaluation prompt {prompt['id']} produced an invalid teacher trajectory: "
-                    f"{audit.rejection_reasons}"
-                )
-            replay = LogicalSequence.from_student_ids(
-                audit.student_ids,
-                new_to_gemma,
-                special_student_ids=special_ids,
-            )
-            replay_batch = pack_student_batch(
-                [replay],
-                phase="reasoning",
-                remaining_eligible_budget=replay.eligible_count,
+            sequence = LogicalSequence.from_identity_ids(prompt_ids)
+            batch = pack_student_batch(
+                [sequence],
+                phase="structured",
+                remaining_eligible_budget=len(prompt_ids),
             ).to("cuda:0")
-            targets = collect_teacher_targets(
-                teacher,
-                replay_batch,
-                pca_bases,
-                selected_embedding,
-            )
-            student_output = student(
-                replay_batch.student_ids,
-                replay_batch.attention_metadata,
-                return_logits=True,
-            )
-            if student_output.logits is None:
-                raise RuntimeError("evaluation student did not produce logits")
-            losses = project01_distillation_loss(
-                targets.projected_hidden,
-                student_output.layer_hidden,
-                targets.logits_8k,
-                student_output.logits,
-                replay_batch.valid_loss_mask,
-            )
-            teacher_top = targets.logits_8k.to_fp32().topk(5, dim=-1).indices
-            student_top = student_output.logits.topk(5, dim=-1).indices
-            top_overlap = float(
-                (teacher_top[:, :, None] == student_top[:, None, :])
-                .any(dim=-1)
-                .float()
-                .mean()
-                .item()
-            )
-            prompt_student_ids = encode_template_text(student_tokenizer, prompt_text)
-            generation = greedy_student_generation(
-                student,
-                prompt_student_ids,
-                student_tokenizer,
-            )
-            generated_ids = list(generation.generated_ids)
-            terminated = generation.stop_reason == "eog"
-            pieces = [student_tokenizer.id_to_piece(token_id) for token_id in generated_ids]
+            targets = collect_teacher_targets(teacher, batch)
+            output = student(batch.student_ids, batch.attention_metadata, return_logits=False)
+            losses = direct_hidden_mse(targets.hidden, output.layer_hidden, batch.valid_loss_mask)
+            generation = greedy_student_generation(student, prompt_ids, tokenizer)
+            pieces = [tokenizer.id_to_piece(token_id) for token_id in generation.generated_ids]
             records.append(
                 {
                     "prompt_id": prompt["id"],
                     "objective": config.hidden_objective,
                     "layer_hidden_mse": {
                         str(layer): float(value.detach().item())
-                        for layer, value in enumerate(losses.hidden.per_layer, start=1)
+                        for layer, value in enumerate(losses.per_layer, start=1)
                     },
-                    "output_kd": float(losses.output.loss.detach().item()),
-                    "teacher_entropy": float(losses.output.teacher_entropy.item()),
-                    "student_entropy": float(losses.output.student_entropy.item()),
-                    "top_k_overlap": top_overlap,
-                    "terminated": terminated,
+                    "terminated": generation.stop_reason == "eog",
                     "stop_reason": generation.stop_reason,
-                    "generated_token_ids": generated_ids,
-                    "generated_text": student_tokenizer.decode(generated_ids),
+                    "generated_token_ids": list(generation.generated_ids),
+                    "generated_text": decode_visible_tokens(
+                        tokenizer, generation.generated_ids, special_ids
+                    ),
                     "markers": [
                         piece
-                        for piece in pieces
-                        if piece in {"<|think|>", "<|channel>", "<channel|>", "<|turn>", "<turn|>"}
+                        for token_id, piece in zip(generation.generated_ids, pieces)
+                        if token_id in special_ids
                     ],
                     "non_finite_count": 0,
                 }
             )
-            del replay_batch, targets, student_output, losses
     report = build_evaluation_report(records)
-    report.update(
-        {
-            "student_checkpoint": str(Path(checkpoint_path).resolve()),
-            "teacher_runtime": "llama.cpp-cuda-q4",
-            "prompt_file": str(FIXED_PROMPTS),
-        }
-    )
-    records_path = output_dir / "generation_records.jsonl"
-    with records_path.open("xb") as handle:
-        encoded = "".join(
-            json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n" for record in records
-        ).encode()
-        handle.write(encoded)
-        handle.flush()
-        os.fsync(handle.fileno())
     write_report_atomic(output_dir / "report.json", report)
     render_summary_png(metrics_path, report, output_dir / "summary.png")
     return report

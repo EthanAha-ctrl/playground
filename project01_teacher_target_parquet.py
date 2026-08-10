@@ -21,8 +21,8 @@ import torch
 from project01_teacher_target_fp8 import FP8_DTYPE, ScaledFP8Tensor
 
 
-TARGET_SHARD_SCHEMA_VERSION = 1
-TARGET_CODEC = "scaled_fp8_e4m3fn_bf16_per_row_v1"
+TARGET_SHARD_SCHEMA_VERSION = 2
+TARGET_CODEC = "scaled_fp8_e4m3fn_bf16_per_row_direct_hidden_2816_v2"
 TEACHER_LAYERS = tuple(range(2, 31, 2))
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 
@@ -30,57 +30,45 @@ _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 @dataclasses.dataclass(frozen=True)
 class LongTeacherTargetRecord:
     physical_row_index: int
-    student_ids: torch.Tensor
-    teacher_ids: torch.Tensor
+    token_ids: torch.Tensor
     valid_loss_mask: torch.Tensor
     eligible_mask: torch.Tensor
-    projected_hidden: Mapping[int, ScaledFP8Tensor]
-    logits_8k: ScaledFP8Tensor
+    hidden: Mapping[int, ScaledFP8Tensor]
 
     def __post_init__(self) -> None:
         if self.physical_row_index < 0:
             raise ValueError("teacher-target physical row index must be nonnegative")
-        if self.student_ids.ndim != 1 or self.student_ids.dtype != torch.int32:
-            raise TypeError("teacher-target student_ids must be one-dimensional int32")
-        token_count = self.student_ids.numel()
+        if self.token_ids.ndim != 1 or self.token_ids.dtype != torch.int32:
+            raise TypeError("teacher-target token_ids must be one-dimensional int32")
+        token_count = self.token_ids.numel()
         if token_count <= 0:
             raise ValueError("teacher-target record must contain at least one token")
-        if self.teacher_ids.shape != (token_count,) or self.teacher_ids.dtype != torch.int32:
-            raise TypeError("teacher-target teacher_ids must be one-dimensional int32")
         for name, mask in (
             ("valid_loss_mask", self.valid_loss_mask),
             ("eligible_mask", self.eligible_mask),
         ):
             if mask.shape != (token_count,) or mask.dtype != torch.bool:
                 raise TypeError(f"teacher-target {name} must be one-dimensional bool")
-        if set(self.projected_hidden) != set(TEACHER_LAYERS):
-            raise ValueError("teacher-target projected_hidden must contain layers 2,4,...,30")
+        if set(self.hidden) != set(TEACHER_LAYERS):
+            raise ValueError("teacher-target hidden must contain layers 2,4,...,30")
         for layer in TEACHER_LAYERS:
-            target = self.projected_hidden[layer]
-            if not isinstance(target, ScaledFP8Tensor) or target.shape != (token_count, 768):
+            target = self.hidden[layer]
+            if not isinstance(target, ScaledFP8Tensor) or target.shape != (token_count, 2_816):
                 raise ValueError(
-                    f"teacher-target hidden layer {layer} must have shape ({token_count}, 768)"
+                    f"teacher-target hidden layer {layer} must have shape ({token_count}, 2816)"
                 )
-        if not isinstance(self.logits_8k, ScaledFP8Tensor):
-            raise TypeError("teacher-target logits_8k must be a ScaledFP8Tensor")
-        if self.logits_8k.shape != (token_count, 8_000):
-            raise ValueError(
-                f"teacher-target logits must have shape ({token_count}, 8000)"
-            )
         devices = {
-            self.student_ids.device,
-            self.teacher_ids.device,
+            self.token_ids.device,
             self.valid_loss_mask.device,
             self.eligible_mask.device,
-            self.logits_8k.device,
-            *(self.projected_hidden[layer].device for layer in TEACHER_LAYERS),
+            *(self.hidden[layer].device for layer in TEACHER_LAYERS),
         }
         if len(devices) != 1:
             raise ValueError("all teacher-target record tensors must share one device")
 
     @property
     def token_count(self) -> int:
-        return self.student_ids.numel()
+        return self.token_ids.numel()
 
     @property
     def eligible_count(self) -> int:
@@ -158,15 +146,13 @@ def offload_teacher_target_record_to_cpu(
         raise TypeError("record must be a LongTeacherTargetRecord")
     return LongTeacherTargetRecord(
         physical_row_index=record.physical_row_index,
-        student_ids=_owned_cpu_copy(record.student_ids),
-        teacher_ids=_owned_cpu_copy(record.teacher_ids),
+        token_ids=_owned_cpu_copy(record.token_ids),
         valid_loss_mask=_owned_cpu_copy(record.valid_loss_mask),
         eligible_mask=_owned_cpu_copy(record.eligible_mask),
-        projected_hidden={
-            layer: _offload_scaled_fp8_to_cpu(record.projected_hidden[layer])
+        hidden={
+            layer: _offload_scaled_fp8_to_cpu(record.hidden[layer])
             for layer in TEACHER_LAYERS
         },
-        logits_8k=_offload_scaled_fp8_to_cpu(record.logits_8k),
     )
 
 
@@ -189,8 +175,7 @@ def _schema() -> pa.Schema:
         pa.field("physical_row_index", pa.int64()),
         pa.field("token_count", pa.int32()),
         pa.field("eligible_count", pa.int32()),
-        pa.field("student_ids", pa.binary()),
-        pa.field("teacher_ids", pa.binary()),
+        pa.field("token_ids", pa.binary()),
         pa.field("valid_loss_mask", pa.binary()),
         pa.field("eligible_mask", pa.binary()),
     ]
@@ -201,12 +186,6 @@ def _schema() -> pa.Schema:
                 pa.field(f"hidden_l{layer:02d}_scales", pa.binary()),
             ]
         )
-    fields.extend(
-        [
-            pa.field("logits_8k_values", pa.binary()),
-            pa.field("logits_8k_scales", pa.binary()),
-        ]
-    )
     return pa.schema(fields)
 
 
@@ -217,17 +196,14 @@ def _record_table(record: LongTeacherTargetRecord) -> pa.Table:
         "physical_row_index": [record.physical_row_index],
         "token_count": [record.token_count],
         "eligible_count": [record.eligible_count],
-        "student_ids": [_int32_binary(record.student_ids)],
-        "teacher_ids": [_int32_binary(record.teacher_ids)],
+        "token_ids": [_int32_binary(record.token_ids)],
         "valid_loss_mask": [_mask_binary(record.valid_loss_mask)],
         "eligible_mask": [_mask_binary(record.eligible_mask)],
     }
     for layer in TEACHER_LAYERS:
-        target = record.projected_hidden[layer]
+        target = record.hidden[layer]
         payload[f"hidden_l{layer:02d}_values"] = [_binary_tensor(target.values)]
         payload[f"hidden_l{layer:02d}_scales"] = [_binary_tensor(target.scales)]
-    payload["logits_8k_values"] = [_binary_tensor(record.logits_8k.values)]
-    payload["logits_8k_scales"] = [_binary_tensor(record.logits_8k.scales)]
     return pa.Table.from_pydict(payload, schema=_schema())
 
 
@@ -549,22 +525,17 @@ def read_teacher_target_shard_strict(
         raise RuntimeError("teacher-target token_count is invalid")
     hidden = {
         layer: ScaledFP8Tensor(
-            values=_decode_fp8(scalar[f"hidden_l{layer:02d}_values"], token_count, 768),
+            values=_decode_fp8(scalar[f"hidden_l{layer:02d}_values"], token_count, 2_816),
             scales=_decode_bf16(scalar[f"hidden_l{layer:02d}_scales"], token_count),
         )
         for layer in TEACHER_LAYERS
     }
     record = LongTeacherTargetRecord(
         physical_row_index=scalar["physical_row_index"],
-        student_ids=_decode_int32(scalar["student_ids"], token_count),
-        teacher_ids=_decode_int32(scalar["teacher_ids"], token_count),
+        token_ids=_decode_int32(scalar["token_ids"], token_count),
         valid_loss_mask=_decode_mask(scalar["valid_loss_mask"], token_count),
         eligible_mask=_decode_mask(scalar["eligible_mask"], token_count),
-        projected_hidden=hidden,
-        logits_8k=ScaledFP8Tensor(
-            values=_decode_fp8(scalar["logits_8k_values"], token_count, 8_000),
-            scales=_decode_bf16(scalar["logits_8k_scales"], token_count),
-        ),
+        hidden=hidden,
     )
     if scalar["eligible_count"] != record.eligible_count:
         raise RuntimeError("teacher-target eligible_count mismatch")

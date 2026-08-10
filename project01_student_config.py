@@ -13,27 +13,29 @@ from typing import Any
 @dataclasses.dataclass(frozen=True)
 class StudentArchitecture:
     layers: int = 15
-    hidden_size: int = 768
-    q_heads: int = 12
-    kv_heads: int = 6
-    head_dim: int = 64
-    intermediate_size: int = 2048
-    vocab_size: int = 8000
+    hidden_size: int = 2_816
+    q_heads: int = 16
+    local_kv_heads: int = 8
+    full_kv_heads: int = 2
+    local_head_dim: int = 256
+    full_head_dim: int = 512
+    intermediate_size: int = 2_112
+    vocab_size: int = 262_144
     max_physical_tokens: int = 131_072
-    raw_max_sequence_tokens: int = 2_048
+    short_max_sequence_tokens: int = 8_192
     sliding_window: int = 1_024
 
 
 @dataclasses.dataclass(frozen=True)
 class TrainingProfile:
     name: str
-    raw_tokens: int
+    structured_tokens: int
     reasoning_tokens: int
     rolling_checkpoint_tokens: int
 
     @property
     def total_tokens(self) -> int:
-        return self.raw_tokens + self.reasoning_tokens
+        return self.structured_tokens + self.reasoning_tokens
 
 
 @dataclasses.dataclass(frozen=True)
@@ -73,9 +75,8 @@ class PipelineConfig:
 @dataclasses.dataclass(frozen=True)
 class PathConfig:
     teacher_gguf: Path
-    tokenizer_dir: Path
-    teacher_pca: Path
-    raw_corpus: Path
+    tokenizer_model: Path
+    structured_corpus: Path
     reasoning_corpus: Path
 
 
@@ -89,9 +90,6 @@ class Project01StudentConfig:
     pipeline: PipelineConfig
     paths: PathConfig
     hidden_objective: str
-    hidden_loss_weight: float
-    output_kd_weight: float
-    output_temperature: float
 
 
 _ROOT_KEYS = frozenset(
@@ -107,6 +105,18 @@ _ROOT_KEYS = frozenset(
     }
 )
 _PIPELINE_KEYS = frozenset(field.name for field in dataclasses.fields(PipelineConfig))
+_SECTION_KEYS = {
+    "profile": frozenset(field.name for field in dataclasses.fields(TrainingProfile)),
+    "architecture": frozenset(
+        field.name for field in dataclasses.fields(StudentArchitecture)
+    ),
+    "optimizer": frozenset(field.name for field in dataclasses.fields(OptimizerConfig)),
+    "schedule": frozenset(field.name for field in dataclasses.fields(ScheduleConfig)),
+    "precision": frozenset(field.name for field in dataclasses.fields(PrecisionConfig)),
+    "pipeline": _PIPELINE_KEYS,
+    "paths": frozenset(field.name for field in dataclasses.fields(PathConfig)),
+    "loss": frozenset({"hidden_objective"}),
+}
 _FIXED_PIPELINE = PipelineConfig(4, 4, 4, 4, 4, 4)
 _PROFILE_BUDGETS = {
     "local_100m": (50_000_000, 50_000_000, 10_000_000),
@@ -127,6 +137,14 @@ def _reject_unknown(payload: Mapping[str, Any], allowed: frozenset[str], label: 
         raise ValueError(f"{label} contains unknown keys: {sorted(unknown)}")
 
 
+def _require_exact_keys(
+    payload: Mapping[str, Any], expected: frozenset[str], label: str
+) -> None:
+    _reject_unknown(payload, expected, label)
+    if set(payload) != expected:
+        raise ValueError(f"{label} keys must be exactly {sorted(expected)}")
+
+
 def _require_exact(actual: Any, expected: Any, label: str) -> None:
     if actual != expected:
         raise ValueError(f"{label} must be {expected!r}, got {actual!r}")
@@ -137,9 +155,7 @@ def load_student_config(path: Path) -> Project01StudentConfig:
     if not path.is_file():
         raise FileNotFoundError(f"student config is missing: {path}")
     payload = _mapping(json.loads(path.read_text(encoding="utf-8")), "config")
-    _reject_unknown(payload, _ROOT_KEYS, "config")
-    if set(payload) != _ROOT_KEYS:
-        raise ValueError(f"config keys must be exactly {sorted(_ROOT_KEYS)}")
+    _require_exact_keys(payload, _ROOT_KEYS, "config")
 
     profile_payload = _mapping(payload["profile"], "profile")
     architecture_payload = _mapping(payload["architecture"], "architecture")
@@ -149,28 +165,29 @@ def load_student_config(path: Path) -> Project01StudentConfig:
     pipeline_payload = _mapping(payload["pipeline"], "pipeline")
     paths_payload = _mapping(payload["paths"], "paths")
     loss_payload = _mapping(payload["loss"], "loss")
-    _reject_unknown(
-        loss_payload,
-        frozenset({"hidden_objective", "hidden_weight", "output_kd_weight", "temperature"}),
-        "loss",
-    )
-    if set(loss_payload) != {
-        "hidden_objective",
-        "hidden_weight",
-        "output_kd_weight",
-        "temperature",
-    }:
-        raise ValueError(
-            "loss keys must be exactly "
-            "['hidden_objective', 'hidden_weight', 'output_kd_weight', 'temperature']"
-        )
+    sections = {
+        "profile": profile_payload,
+        "architecture": architecture_payload,
+        "optimizer": optimizer_payload,
+        "schedule": schedule_payload,
+        "precision": precision_payload,
+        "pipeline": pipeline_payload,
+        "paths": paths_payload,
+        "loss": loss_payload,
+    }
+    for label, section_payload in sections.items():
+        _require_exact_keys(section_payload, _SECTION_KEYS[label], label)
 
     profile = TrainingProfile(**profile_payload)
     expected_budget = _PROFILE_BUDGETS.get(profile.name)
     if expected_budget is None:
         raise ValueError(f"unknown fixed profile: {profile.name}")
     _require_exact(
-        (profile.raw_tokens, profile.reasoning_tokens, profile.rolling_checkpoint_tokens),
+        (
+            profile.structured_tokens,
+            profile.reasoning_tokens,
+            profile.rolling_checkpoint_tokens,
+        ),
         expected_budget,
         "profile token budgets",
     )
@@ -201,9 +218,6 @@ def load_student_config(path: Path) -> Project01StudentConfig:
         PrecisionConfig("bfloat16", "bfloat16", "bfloat16", "float32"),
         "precision",
     )
-    _reject_unknown(pipeline_payload, _PIPELINE_KEYS, "pipeline")
-    if set(pipeline_payload) != _PIPELINE_KEYS:
-        raise ValueError(f"pipeline keys must be exactly {sorted(_PIPELINE_KEYS)}")
     for name, value in pipeline_payload.items():
         if type(value) is not int or value <= 0:
             raise TypeError(f"pipeline.{name} must be a positive integer")
@@ -217,13 +231,9 @@ def load_student_config(path: Path) -> Project01StudentConfig:
     hidden_objective = str(loss_payload["hidden_objective"])
     _require_exact(
         hidden_objective,
-        "raw_projected_hidden_mse_v1",
+        "full_gemma_direct_hidden_mse_v1",
         "loss.hidden_objective",
     )
-    hidden_weight = float(loss_payload["hidden_weight"])
-    output_weight = float(loss_payload["output_kd_weight"])
-    temperature = float(loss_payload["temperature"])
-    _require_exact((hidden_weight, output_weight, temperature), (0.9, 0.1, 1.0), "loss")
     return Project01StudentConfig(
         profile=profile,
         architecture=architecture,
@@ -233,18 +243,14 @@ def load_student_config(path: Path) -> Project01StudentConfig:
         pipeline=pipeline,
         paths=paths,
         hidden_objective=hidden_objective,
-        hidden_loss_weight=hidden_weight,
-        output_kd_weight=output_weight,
-        output_temperature=temperature,
     )
 
 
 def validate_runtime_inputs(config: Project01StudentConfig) -> dict[str, str]:
     required = {
         "teacher_gguf": config.paths.teacher_gguf,
-        "tokenizer_dir": config.paths.tokenizer_dir,
-        "teacher_pca": config.paths.teacher_pca,
-        "raw_corpus": config.paths.raw_corpus,
+        "tokenizer_model": config.paths.tokenizer_model,
+        "structured_corpus": config.paths.structured_corpus,
         "reasoning_corpus": config.paths.reasoning_corpus,
     }
     missing = [f"{label}={path}" for label, path in required.items() if not path.exists()]

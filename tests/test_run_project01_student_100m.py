@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 
 from run_project01_student_100m import (
+    H100_STAGES,
+    PHASE1_STAGES,
     STAGES,
     build_stage_commands,
     run_controller,
@@ -27,7 +29,26 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(command[1], "train_project01_student.py")
             self.assertEqual(command[command.index("--stage") + 1], stage)
 
-    def test_controller_runs_all_stages_and_validates_between_processes(self) -> None:
+    def test_controller_defaults_to_phase1_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            started: list[str] = []
+
+            def command_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
+                started.append(command[command.index("--stage") + 1])
+                return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+            report = run_controller(
+                profile=Path("configs/project01_student_100m.json"),
+                gate_report=Path("reports/gate.json"),
+                output_dir=Path(temporary) / "run",
+                command_runner=command_runner,
+                stage_validator=lambda *_: None,
+                gpu_release_checker=lambda: None,
+            )
+            self.assertEqual(started, list(PHASE1_STAGES))
+            self.assertEqual(report["completed_stages"], list(PHASE1_STAGES))
+
+    def test_explicit_h100_run_executes_all_stages_and_validates_between_processes(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             calls: list[tuple[str, str]] = []
 
@@ -49,6 +70,7 @@ class ControllerTests(unittest.TestCase):
                 command_runner=command_runner,
                 stage_validator=validator,
                 gpu_release_checker=gpu_checker,
+                stages=STAGES,
             )
             self.assertEqual(report["status"], "complete")
             self.assertEqual(
@@ -65,6 +87,31 @@ class ControllerTests(unittest.TestCase):
                     ("gpu", "idle"),
                 ],
             )
+
+    def test_deferred_h100_continuation_reuses_completed_phase1_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir = Path(temporary) / "run"
+            checkpoint = output_dir / "checkpoints" / "short-complete.pt"
+            checkpoint.parent.mkdir(parents=True)
+            checkpoint.write_bytes(b"checkpoint")
+            started: list[str] = []
+
+            def command_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
+                started.append(command[command.index("--stage") + 1])
+                return subprocess.CompletedProcess(command, 0, stdout="ok", stderr="")
+
+            report = run_controller(
+                profile=Path("configs/project01_student_100m.json"),
+                gate_report=Path("reports/gate.json"),
+                output_dir=output_dir,
+                command_runner=command_runner,
+                stage_validator=lambda *_: None,
+                gpu_release_checker=lambda: None,
+                stages=H100_STAGES,
+            )
+            self.assertEqual(started, list(H100_STAGES))
+            self.assertEqual(report["completed_stages"], list(STAGES))
+            self.assertEqual(report["status"], "complete")
 
     def test_nonzero_child_stops_without_fallback_or_later_stage(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

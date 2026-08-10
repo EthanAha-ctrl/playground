@@ -17,15 +17,15 @@ from llama_cpp_gemma4_teacher import LlamaCppGemma4Teacher
 from project01_student_config import load_student_config, validate_runtime_inputs
 from project01_student_data import (
     LogicalSequence,
-    RawTrainingStream,
     ReasoningTrainingStream,
+    StructuredChatTrainingStream,
     apply_sequence_budget,
     pack_static_student_bucket,
     pack_student_batch,
 )
-from project01_student_loss import chunked_project01_distillation_loss
+from project01_student_loss import chunked_project01_hidden_mse
+from project01_frozen_vocabulary import load_frozen_teacher_embedding
 from project01_student_model import build_student
-from project01_teacher_logits import load_selected_teacher_embedding
 from project01_teacher_target_parquet import (
     LongTeacherTargetRecord,
     TeacherTargetShardMetadata,
@@ -45,7 +45,6 @@ from train_project01_student import (
     collect_teacher_targets,
     compile_student_buckets_strict,
     iter_static_short_batches,
-    load_teacher_pca_bases,
 )
 
 
@@ -71,7 +70,6 @@ def _student_backward(
     compiled,
     batch,
     teacher_hidden,
-    teacher_logits,
     valid_mask,
     eligible_positions: int,
 ):
@@ -93,12 +91,9 @@ def _student_backward(
     if output.logits is not None:
         raise RuntimeError("CUDA gate student constructed forbidden full logits")
     real_tokens = valid_mask.numel()
-    loss = chunked_project01_distillation_loss(
+    loss = chunked_project01_hidden_mse(
         teacher_hidden,
         {layer: value[:real_tokens] for layer, value in output.layer_hidden.items()},
-        teacher_logits,
-        output.final_hidden[:real_tokens],
-        student.embedding.weight,
         valid_mask,
         chunk_size=2_048,
         checkpoint_chunks=True,
@@ -142,12 +137,17 @@ def run_bucket_cache(config_path: Path, workspace: Path) -> dict[str, object]:
     del workspace
     config = load_student_config(config_path)
     validate_runtime_inputs(config)
-    tokenizer, new_to_gemma, _special_ids = _load_training_data_contracts(config)
+    tokenizer, _chat_template = _load_training_data_contracts(config)
     student_id = int(tokenizer.bos_id())
-    teacher_id = int(new_to_gemma[student_id])
+    teacher_id = student_id
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    student = build_student(config.architecture, device="cuda:0")
+    frozen = load_frozen_teacher_embedding(
+        config.paths.teacher_gguf, config.architecture, device="cuda:0"
+    )
+    student = build_student(
+        config.architecture, frozen_embedding=frozen, device="cuda:0"
+    )
     compiled = compile_student_buckets_strict(student)
     bucket_order = (8_192, 16_384, 8_192)
     started = time.monotonic()
@@ -178,30 +178,30 @@ def run_bucket_cache(config_path: Path, workspace: Path) -> dict[str, object]:
 def run_short(config_path: Path, workspace: Path) -> dict[str, object]:
     config = load_student_config(config_path)
     validate_runtime_inputs(config)
-    tokenizer, new_to_gemma, special_ids = _load_training_data_contracts(config)
-    raw = RawTrainingStream(
+    tokenizer, chat_template = _load_training_data_contracts(config)
+    structured = StructuredChatTrainingStream(
+        config.paths.structured_corpus,
         tokenizer,
-        new_to_gemma,
-        special_student_ids=special_ids,
-        target_eligible_positions=config.profile.raw_tokens,
-        corpus_root=config.paths.raw_corpus,
+        chat_template,
+        required_eligible_positions=config.profile.structured_tokens,
     )
     batch = next(
         iter_static_short_batches(
-            raw,
-            phase="raw",
+            structured,
+            phase="short_structured",
             dummy_student_id=int(tokenizer.bos_id()),
-            dummy_teacher_id=int(new_to_gemma[int(tokenizer.bos_id())]),
+            dummy_teacher_id=int(tokenizer.bos_id()),
         )
     )
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    student = build_student(config.architecture, device="cuda:0")
-    compiled = compile_student_buckets_strict(student)
-    pca_bases, _ = load_teacher_pca_bases(config.paths.teacher_pca, device="cuda:0")
-    selected_embedding = load_selected_teacher_embedding(
-        config.paths.teacher_gguf, new_to_gemma, device="cuda:0"
+    frozen = load_frozen_teacher_embedding(
+        config.paths.teacher_gguf, config.architecture, device="cuda:0"
     )
+    student = build_student(
+        config.architecture, frozen_embedding=frozen, device="cuda:0"
+    )
+    compiled = compile_student_buckets_strict(student)
     started = time.monotonic()
     with LlamaCppGemma4Teacher(
         config.paths.teacher_gguf,
@@ -211,16 +211,13 @@ def run_short(config_path: Path, workspace: Path) -> dict[str, object]:
         n_seq_max=1,
     ) as teacher:
         cuda_batch = batch.to("cuda:0")
-        targets = collect_teacher_targets(
-            teacher, cuda_batch, pca_bases, selected_embedding
-        )
+        targets = collect_teacher_targets(teacher, cuda_batch)
         loss, step = _student_backward(
             config,
             student,
             compiled,
             cuda_batch,
-            targets.projected_hidden,
-            targets.logits_8k,
+            targets.hidden,
             cuda_batch.valid_loss_mask,
             batch.eligible_positions,
         )
@@ -236,10 +233,9 @@ def run_short(config_path: Path, workspace: Path) -> dict[str, object]:
     }
 
 
-def _near_128k_sequence(config, new_to_gemma) -> LogicalSequence:
+def _near_128k_sequence(config) -> LogicalSequence:
     stream = ReasoningTrainingStream(
         config.paths.reasoning_corpus,
-        new_to_gemma,
         required_eligible_positions=config.profile.reasoning_tokens,
         loader_workers=config.pipeline.phase2_input_workers,
     )
@@ -262,8 +258,8 @@ def _near_128k_sequence(config, new_to_gemma) -> LogicalSequence:
 def run_materialize(config_path: Path, workspace: Path) -> dict[str, object]:
     config = load_student_config(config_path)
     validate_runtime_inputs(config)
-    _tokenizer, new_to_gemma, _special_ids = _load_training_data_contracts(config)
-    sequence = _near_128k_sequence(config, new_to_gemma)
+    _tokenizer, _chat_template = _load_training_data_contracts(config)
+    sequence = _near_128k_sequence(config)
     batch = pack_student_batch(
         [sequence],
         phase="reasoning",
@@ -272,10 +268,6 @@ def run_materialize(config_path: Path, workspace: Path) -> dict[str, object]:
     )
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    pca_bases, _ = load_teacher_pca_bases(config.paths.teacher_pca, device="cuda:0")
-    selected_embedding = load_selected_teacher_embedding(
-        config.paths.teacher_gguf, new_to_gemma, device="cuda:0"
-    )
     started = time.monotonic()
     with LlamaCppGemma4Teacher(
         config.paths.teacher_gguf,
@@ -285,26 +277,20 @@ def run_materialize(config_path: Path, workspace: Path) -> dict[str, object]:
         n_seq_max=1,
     ) as teacher:
         cuda_batch = batch.to("cuda:0")
-        targets = collect_teacher_targets(
-            teacher, cuda_batch, pca_bases, selected_embedding
-        )
+        targets = collect_teacher_targets(teacher, cuda_batch)
         cuda_record = LongTeacherTargetRecord(
             physical_row_index=sequence.physical_row or 0,
-            student_ids=cuda_batch.student_ids.to(torch.int32),
-            teacher_ids=cuda_batch.teacher_ids.to(torch.int32),
+            token_ids=cuda_batch.student_ids.to(torch.int32),
             valid_loss_mask=cuda_batch.valid_loss_mask,
             eligible_mask=cuda_batch.eligible_mask,
-            projected_hidden=targets.projected_hidden,
-            logits_8k=targets.logits_8k,
+            hidden=targets.hidden,
         )
         record = offload_teacher_target_record_to_cpu(cuda_record)
         record_devices = {
-            record.student_ids.device.type,
-            record.teacher_ids.device.type,
+            record.token_ids.device.type,
             record.valid_loss_mask.device.type,
             record.eligible_mask.device.type,
-            record.logits_8k.values.device.type,
-            *(target.values.device.type for target in record.projected_hidden.values()),
+            *(target.values.device.type for target in record.hidden.values()),
         }
         if record_devices != {"cpu"}:
             raise RuntimeError(f"CUDA gate target offload left devices {record_devices}")
@@ -335,15 +321,15 @@ def run_materialize(config_path: Path, workspace: Path) -> dict[str, object]:
 def run_long(config_path: Path, workspace: Path) -> dict[str, object]:
     config = load_student_config(config_path)
     validate_runtime_inputs(config)
-    tokenizer, new_to_gemma, _special_ids = _load_training_data_contracts(config)
+    tokenizer, _chat_template = _load_training_data_contracts(config)
     materialize = json.loads((workspace / "target_metadata.json").read_text())
     metadata = TeacherTargetShardMetadata(**materialize["target_metadata"])
     record = read_teacher_target_shard_strict(
         workspace / metadata.filename, expected_metadata=metadata
     )
     sequence = LogicalSequence(
-        student_ids=tuple(record.student_ids.tolist()),
-        teacher_ids=tuple(record.teacher_ids.tolist()),
+        student_ids=tuple(record.token_ids.tolist()),
+        teacher_ids=tuple(record.token_ids.tolist()),
         eligible_mask=tuple(record.eligible_mask.tolist()),
         valid_loss_mask=tuple(record.valid_loss_mask.tolist()),
         physical_row=record.physical_row_index,
@@ -353,11 +339,16 @@ def run_long(config_path: Path, workspace: Path) -> dict[str, object]:
         phase="reasoning",
         remaining_eligible_budget=record.eligible_count,
         dummy_student_id=int(tokenizer.bos_id()),
-        dummy_teacher_id=int(new_to_gemma[int(tokenizer.bos_id())]),
+        dummy_teacher_id=int(tokenizer.bos_id()),
     )
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
-    student = build_student(config.architecture, device="cuda:0")
+    frozen = load_frozen_teacher_embedding(
+        config.paths.teacher_gguf, config.architecture, device="cuda:0"
+    )
+    student = build_student(
+        config.architecture, frozen_embedding=frozen, device="cuda:0"
+    )
     compiled = compile_student_buckets_strict(student)
     started = time.monotonic()
     loss, step = _student_backward(
@@ -365,8 +356,7 @@ def run_long(config_path: Path, workspace: Path) -> dict[str, object]:
         student,
         compiled,
         batch.to("cuda:0"),
-        dict(record.projected_hidden),
-        record.logits_8k,
+        dict(record.hidden),
         record.valid_loss_mask,
         record.eligible_count,
     )

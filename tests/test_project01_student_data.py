@@ -17,6 +17,7 @@ from project01_student_data import (
     LogicalSequence,
     ReasoningTrainingStream,
     STATIC_BUCKET_TOKENS,
+    StructuredChatTrainingStream,
     build_raw_training_sequence,
     pack_student_batch,
     pack_static_student_bucket,
@@ -32,6 +33,67 @@ class FakeTokenizer:
     def encode(self, text: str, *, out_type: type[int], add_bos: bool, add_eos: bool) -> list[int]:
         self.options = (out_type, add_bos, add_eos)
         return [4] * len(text)
+
+
+class FakeGemmaTokenizer:
+    BOS = "<bos>"
+    TURN_START = "<|turn>"
+    TURN_END = "<turn|>"
+
+    def bos_id(self) -> int:
+        return 2
+
+    def id_to_piece(self, token_id: int) -> str:
+        pieces = {2: self.BOS, 3: self.TURN_START, 4: self.TURN_END}
+        return pieces.get(token_id, f"piece-{token_id}")
+
+    def piece_to_id(self, piece: str) -> int:
+        return {self.BOS: 2, self.TURN_START: 3, self.TURN_END: 4}.get(piece, 0)
+
+    def encode(
+        self,
+        text: str,
+        *,
+        out_type: type[int],
+        add_bos: bool,
+        add_eos: bool,
+    ) -> list[int]:
+        if (out_type, add_bos, add_eos) != (int, False, False):
+            raise AssertionError("structured encoding must disable implicit BOS/EOS")
+        ids: list[int] = []
+        cursor = 0
+        while cursor < len(text):
+            if text.startswith(self.TURN_START, cursor):
+                ids.append(3)
+                cursor += len(self.TURN_START)
+            elif text.startswith(self.TURN_END, cursor):
+                ids.append(4)
+                cursor += len(self.TURN_END)
+            else:
+                ids.append(100 + ord(text[cursor]))
+                cursor += 1
+        return ids
+
+
+STRUCTURED_TEMPLATE = (
+    "{{ bos_token }}"
+    "{% if enable_thinking %}BAD_THINK{% endif %}"
+    "{% if tools %}BAD_TOOLS{% endif %}"
+    "{% if add_generation_prompt %}BAD_PROMPT{% endif %}"
+    "{% for message in messages %}<|turn>{{ message.role }}\n"
+    "{{ message.content }}"
+    "{% if message.reasoning is defined %}BAD_REASONING={{ message.reasoning }}{% endif %}"
+    "{% if message.reasoning_content is defined %}"
+    "BAD_REASONING_CONTENT={{ message.reasoning_content }}{% endif %}"
+    "<turn|>\n{% endfor %}"
+)
+
+
+def write_jsonl(path: Path, rows: list[object]) -> None:
+    path.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
 
 
 def sequence(ids: list[int], *, special: frozenset[int] = frozenset({2})) -> LogicalSequence:
@@ -54,6 +116,215 @@ class RawSequenceTests(unittest.TestCase):
         self.assertEqual(result.positions.tolist(), list(range(2048)))
         self.assertEqual(tokenizer.options, (int, False, False))
         self.assertEqual(result.teacher_ids[0], 102)
+
+
+class StructuredChatStreamTests(unittest.TestCase):
+    def test_multiturn_is_identity_encoded_without_reasoning_and_all_positions_train(self) -> None:
+        rows = [
+            {
+                "conversations": [
+                    {"role": "system", "content": "Be exact."},
+                    {"role": "user", "content": "Two plus two?"},
+                    {
+                        "role": "assistant",
+                        "content": "Four.",
+                        "reasoning": "secret chain one",
+                        "reasoning_content": "secret chain two",
+                    },
+                    {"role": "user", "content": "And three?"},
+                    {"role": "assistant", "content": "Seven."},
+                ]
+            }
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, rows)
+            sequences = list(
+                StructuredChatTrainingStream(
+                    path,
+                    FakeGemmaTokenizer(),
+                    STRUCTURED_TEMPLATE,
+                    required_eligible_positions=1,
+                )
+            )
+
+        self.assertEqual(len(sequences), 1)
+        result = sequences[0]
+        self.assertEqual(result.physical_row, 0)
+        self.assertEqual(result.student_ids, result.teacher_ids)
+        self.assertEqual(result.student_ids[0], 2)
+        self.assertEqual(result.student_ids.count(3), 5)
+        self.assertEqual(result.student_ids.count(4), 5)
+        decoded_characters = "".join(
+            chr(token_id - 100) for token_id in result.student_ids[1:] if token_id >= 100
+        )
+        self.assertNotIn("secret chain", decoded_characters)
+        self.assertTrue(all(result.eligible_mask))
+        self.assertTrue(result.valid_loss_mask[0])
+        self.assertEqual(result.eligible_count, 1)
+
+    def test_tool_samples_are_skipped_and_overlength_is_counted(self) -> None:
+        rows = [
+            {
+                "tools": [{"name": "weather"}],
+                "conversations": [
+                    {"role": "user", "content": "Weather?"},
+                    {"role": "assistant", "content": "Sunny."},
+                ],
+            },
+            {
+                "conversations": [
+                    {"role": "user", "content": "Call it."},
+                    {
+                        "role": "assistant",
+                        "content": "Calling.",
+                        "tool_calls": [{"name": "x"}],
+                    },
+                ]
+            },
+            {
+                "conversations": [
+                    {"role": "user", "content": "x" * 8_300},
+                    {"role": "assistant", "content": "Too long."},
+                ]
+            },
+            {
+                "conversations": [
+                    {"role": "user", "content": "Valid?"},
+                    {"role": "assistant", "content": "Yes."},
+                ]
+            },
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, rows)
+            stream = StructuredChatTrainingStream(
+                path,
+                FakeGemmaTokenizer(),
+                STRUCTURED_TEMPLATE,
+                required_eligible_positions=1,
+            )
+            sequences = list(stream)
+
+        self.assertEqual([sequence.physical_row for sequence in sequences], [3])
+        self.assertEqual(stream.rejection_counts, {"tool_sample": 2, "overlength": 1})
+
+    def test_exact_budget_masks_only_the_final_sequence_suffix_in_physical_order(self) -> None:
+        rows = [
+            {
+                "conversations": [
+                    {"role": "user", "content": "A"},
+                    {"role": "assistant", "content": "B"},
+                ]
+            },
+            {
+                "conversations": [
+                    {"role": "user", "content": "C"},
+                    {"role": "assistant", "content": "D"},
+                ]
+            },
+        ]
+        tokenizer = FakeGemmaTokenizer()
+        first_rendered = "<bos><|turn>user\nA<turn|>\n<|turn>assistant\nB<turn|>\n"
+        first_length = 1 + len(
+            tokenizer.encode(
+                first_rendered[len(tokenizer.BOS) :],
+                out_type=int,
+                add_bos=False,
+                add_eos=False,
+            )
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, rows)
+            sequences = list(
+                StructuredChatTrainingStream(
+                    path,
+                    tokenizer,
+                    STRUCTURED_TEMPLATE,
+                    required_eligible_positions=first_length + 2,
+                )
+            )
+
+        self.assertEqual([sequence.physical_row for sequence in sequences], [0, 1])
+        self.assertTrue(all(sequences[0].valid_loss_mask))
+        self.assertEqual(sequences[1].valid_loss_mask[:3], (True, True, False))
+        self.assertFalse(any(sequences[1].valid_loss_mask[3:]))
+        self.assertEqual(sum(sequence.eligible_count for sequence in sequences), first_length + 2)
+
+    def test_missing_turn_terminators_fail_loudly(self) -> None:
+        rows = [
+            {
+                "conversations": [
+                    {"role": "user", "content": "Question"},
+                    {"role": "assistant", "content": "Answer"},
+                ]
+            }
+        ]
+        broken_template = "{{ bos_token }}{% for message in messages %}{{ message.content }}{% endfor %}"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, rows)
+            stream = StructuredChatTrainingStream(
+                path,
+                FakeGemmaTokenizer(),
+                broken_template,
+                required_eligible_positions=1,
+            )
+            with self.assertRaisesRegex(RuntimeError, "turn terminator"):
+                list(stream)
+
+    def test_malformed_rows_messages_and_role_order_fail_loudly(self) -> None:
+        invalid_rows = (
+            (["not", "an", "object"], "object"),
+            ({"conversations": "not-a-list"}, "conversations"),
+            ({"conversations": ["not-a-message"]}, "message"),
+            ({"conversations": [{"role": "user", "content": 7}]}, "content"),
+            ({"conversations": [{"role": ["user"], "content": "x"}]}, "invalid role"),
+            (
+                {
+                    "conversations": [
+                        {"role": "user", "content": "one"},
+                        {"role": "user", "content": "two"},
+                    ]
+                },
+                "role order",
+            ),
+        )
+        for row, expected_error in invalid_rows:
+            with self.subTest(expected_error=expected_error):
+                with tempfile.TemporaryDirectory() as temporary:
+                    path = Path(temporary) / "sft_t2t.jsonl"
+                    write_jsonl(path, [row])
+                    stream = StructuredChatTrainingStream(
+                        path,
+                        FakeGemmaTokenizer(),
+                        STRUCTURED_TEMPLATE,
+                        required_eligible_positions=1,
+                    )
+                    with self.assertRaisesRegex(RuntimeError, expected_error):
+                        list(stream)
+
+    def test_file_exhaustion_before_capacity_is_fatal(self) -> None:
+        rows = [
+            {
+                "conversations": [
+                    {"role": "user", "content": "Short"},
+                    {"role": "assistant", "content": "Answer"},
+                ]
+            }
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, rows)
+            stream = StructuredChatTrainingStream(
+                path,
+                FakeGemmaTokenizer(),
+                STRUCTURED_TEMPLATE,
+                required_eligible_positions=100_000,
+            )
+            with self.assertRaisesRegex(RuntimeError, "capacity"):
+                list(stream)
 
 
 class PackingTests(unittest.TestCase):
@@ -205,8 +476,8 @@ class ReasoningStreamTests(unittest.TestCase):
             for index in range(2):
                 record = {
                     "physical_row_index": index + 1,
-                    "student_replay_ids": [2, index + 4],
-                    "eligible_count": 1,
+                    "prompt_gemma_ids": [2],
+                    "generated_gemma_ids": [index + 4],
                 }
                 encoded = (json.dumps(record) + "\n").encode()
                 path = shard_dir / f"shard-{index:05d}.jsonl"
@@ -232,16 +503,14 @@ class ReasoningStreamTests(unittest.TestCase):
                     }
                 )
             )
-            mapping = np.arange(8000, dtype=np.int64) + 100
             stream = ReasoningTrainingStream(
                 manifest,
-                mapping,
-                required_eligible_positions=2,
+                required_eligible_positions=4,
                 loader_workers=2,
             )
             failed = threading.Event()
 
-            def failing_reader(path, mapping, special_student_ids):
+            def failing_reader(path):
                 index = int(path.stem.rsplit("-", 1)[1])
                 if index == 1:
                     time.sleep(0.05)
@@ -249,10 +518,8 @@ class ReasoningStreamTests(unittest.TestCase):
                     raise RuntimeError("loader boom")
                 self.assertTrue(failed.wait(timeout=1.0))
                 return (
-                    LogicalSequence.from_student_ids(
+                    LogicalSequence.from_identity_ids(
                         [2, 4],
-                        mapping,
-                        special_student_ids=special_student_ids,
                         physical_row=1,
                     ),
                 )
@@ -273,8 +540,8 @@ class ReasoningStreamTests(unittest.TestCase):
             for index in range(4):
                 record = {
                     "physical_row_index": index + 1,
-                    "student_replay_ids": [2, index + 4],
-                    "eligible_count": 1,
+                    "prompt_gemma_ids": [2],
+                    "generated_gemma_ids": [index + 4],
                 }
                 encoded = (json.dumps(record, sort_keys=True) + "\n").encode()
                 path = shard_dir / f"shard-{index:05d}.jsonl"
@@ -300,11 +567,9 @@ class ReasoningStreamTests(unittest.TestCase):
                     }
                 )
             )
-            mapping = np.arange(8000, dtype=np.int64) + 100
             stream = ReasoningTrainingStream(
                 manifest,
-                mapping,
-                required_eligible_positions=4,
+                required_eligible_positions=8,
                 loader_workers=4,
             )
             active = 0
@@ -312,17 +577,15 @@ class ReasoningStreamTests(unittest.TestCase):
             completion_order: list[int] = []
             lock = threading.Lock()
 
-            def delayed_reader(path, mapping, special_student_ids):
+            def delayed_reader(path):
                 nonlocal active, maximum_active
                 index = int(path.stem.rsplit("-", 1)[1])
                 with lock:
                     active += 1
                     maximum_active = max(maximum_active, active)
                 time.sleep(0.01 * (4 - index))
-                sequence = LogicalSequence.from_student_ids(
+                sequence = LogicalSequence.from_identity_ids(
                     [2, index + 4],
-                    mapping,
-                    special_student_ids=special_student_ids,
                     physical_row=index + 1,
                 )
                 with lock:
@@ -347,8 +610,8 @@ class ReasoningStreamTests(unittest.TestCase):
             shard_dir = root / "trajectories"
             shard_dir.mkdir()
             records = [
-                {"physical_row_index": 3, "student_replay_ids": [2, 4, 5], "eligible_count": 2},
-                {"physical_row_index": 9, "student_replay_ids": [2, 6], "eligible_count": 1},
+                {"physical_row_index": 3, "prompt_gemma_ids": [2, 4], "generated_gemma_ids": [5]},
+                {"physical_row_index": 9, "prompt_gemma_ids": [2], "generated_gemma_ids": [6]},
             ]
             encoded = "".join(json.dumps(row, sort_keys=True) + "\n" for row in records).encode()
             shard = shard_dir / "shard-00000.jsonl"
@@ -373,20 +636,19 @@ class ReasoningStreamTests(unittest.TestCase):
                     }
                 )
             )
-            mapping = np.arange(8000, dtype=np.int64) + 100
             stream = ReasoningTrainingStream(
-                manifest, mapping, required_eligible_positions=3, loader_workers=1
+                manifest, required_eligible_positions=5, loader_workers=1
             )
             sequences = list(stream)
             self.assertEqual([seq.physical_row for seq in sequences], [3, 9])
-            self.assertEqual(sequences[1].teacher_ids, (102, 106))
+            self.assertEqual(sequences[1].teacher_ids, (2, 6))
 
             tampered = bytearray(encoded)
             tampered[0] = ord("[")
             shard.write_bytes(tampered)
             with self.assertRaisesRegex(RuntimeError, "SHA-256"):
                 ReasoningTrainingStream(
-                    manifest, mapping, required_eligible_positions=3, loader_workers=1
+                    manifest, required_eligible_positions=5, loader_workers=1
                 )
 
     def test_short_reservoir_is_fatal(self) -> None:
@@ -407,13 +669,13 @@ class ReasoningStreamTests(unittest.TestCase):
                     }
                 )
             )
-            with self.assertRaisesRegex(RuntimeError, "capacity"):
-                ReasoningTrainingStream(
+            stream = ReasoningTrainingStream(
                     manifest,
-                    np.arange(8000, dtype=np.int64),
                     required_eligible_positions=3,
                     loader_workers=1,
                 )
+            with self.assertRaisesRegex(RuntimeError, "capacity"):
+                list(stream)
 
 
 if __name__ == "__main__":

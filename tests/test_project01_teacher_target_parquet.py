@@ -34,24 +34,17 @@ def fixture_record() -> LongTeacherTargetRecord:
     token_count = 3
     hidden = {
         layer: quantize_teacher_target_fp8(
-            torch.arange(token_count * 768, dtype=torch.float32).reshape(token_count, 768)
+            torch.arange(token_count * 2816, dtype=torch.float32).reshape(token_count, 2816)
             * (layer / 1000.0)
         )
         for layer in TEACHER_LAYERS
     }
-    logits = quantize_teacher_target_fp8(
-        torch.linspace(-4.0, 5.0, token_count * 8000, dtype=torch.float32).reshape(
-            token_count, 8000
-        )
-    )
     return LongTeacherTargetRecord(
         physical_row_index=17,
-        student_ids=torch.tensor([2, 4, 5], dtype=torch.int32),
-        teacher_ids=torch.tensor([102, 104, 105], dtype=torch.int32),
+        token_ids=torch.tensor([2, 4, 5], dtype=torch.int32),
         valid_loss_mask=torch.tensor([True, True, False]),
-        eligible_mask=torch.tensor([False, True, True]),
-        projected_hidden=hidden,
-        logits_8k=logits,
+        eligible_mask=torch.tensor([True, True, True]),
+        hidden=hidden,
     )
 
 
@@ -61,27 +54,21 @@ class TeacherTargetParquetTests(unittest.TestCase):
         offloaded = target_parquet.offload_teacher_target_record_to_cpu(source)
 
         tensors = [
-            offloaded.student_ids,
-            offloaded.teacher_ids,
+            offloaded.token_ids,
             offloaded.valid_loss_mask,
             offloaded.eligible_mask,
-            offloaded.logits_8k.values,
-            offloaded.logits_8k.scales,
             *(
                 tensor
                 for layer in TEACHER_LAYERS
                 for tensor in (
-                    offloaded.projected_hidden[layer].values,
-                    offloaded.projected_hidden[layer].scales,
+                    offloaded.hidden[layer].values,
+                    offloaded.hidden[layer].scales,
                 )
             ),
         ]
         self.assertTrue(all(tensor.device.type == "cpu" for tensor in tensors))
         self.assertTrue(all(not tensor.requires_grad for tensor in tensors))
-        self.assertNotEqual(offloaded.student_ids.data_ptr(), source.student_ids.data_ptr())
-        self.assertNotEqual(
-            offloaded.logits_8k.values.data_ptr(), source.logits_8k.values.data_ptr()
-        )
+        self.assertNotEqual(offloaded.token_ids.data_ptr(), source.token_ids.data_ptr())
     def test_parallel_manifest_verification_hashes_each_shard_once(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -205,35 +192,22 @@ class TeacherTargetParquetTests(unittest.TestCase):
             actual = read_teacher_target_shard_strict(path, expected_metadata=metadata)
 
             self.assertEqual(actual.physical_row_index, 17)
-            self.assertTrue(torch.equal(actual.student_ids, expected.student_ids))
-            self.assertTrue(torch.equal(actual.teacher_ids, expected.teacher_ids))
+            self.assertTrue(torch.equal(actual.token_ids, expected.token_ids))
             self.assertTrue(torch.equal(actual.valid_loss_mask, expected.valid_loss_mask))
             self.assertTrue(torch.equal(actual.eligible_mask, expected.eligible_mask))
             for layer in TEACHER_LAYERS:
                 self.assertTrue(
                     torch.equal(
-                        actual.projected_hidden[layer].values.view(torch.uint8),
-                        expected.projected_hidden[layer].values.view(torch.uint8),
+                        actual.hidden[layer].values.view(torch.uint8),
+                        expected.hidden[layer].values.view(torch.uint8),
                     )
                 )
                 self.assertTrue(
                     torch.equal(
-                        actual.projected_hidden[layer].scales.view(torch.uint8),
-                        expected.projected_hidden[layer].scales.view(torch.uint8),
+                        actual.hidden[layer].scales.view(torch.uint8),
+                        expected.hidden[layer].scales.view(torch.uint8),
                     )
                 )
-            self.assertTrue(
-                torch.equal(
-                    actual.logits_8k.values.view(torch.uint8),
-                    expected.logits_8k.values.view(torch.uint8),
-                )
-            )
-            self.assertTrue(
-                torch.equal(
-                    actual.logits_8k.scales.view(torch.uint8),
-                    expected.logits_8k.scales.view(torch.uint8),
-                )
-            )
 
     def test_file_is_one_uncompressed_nondictionary_row_group_with_literal_schema(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

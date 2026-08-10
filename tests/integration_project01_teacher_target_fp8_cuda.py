@@ -6,7 +6,6 @@ from __future__ import annotations
 import gc
 import unittest
 
-import numpy as np
 import torch
 
 from llama_cpp_gemma4_teacher import LlamaCppDistillationBuffers
@@ -15,9 +14,8 @@ from project01_teacher_target_fp8 import FP8_DTYPE, ScaledFP8Tensor
 from train_project01_student import TEACHER_LAYERS, collect_teacher_targets
 
 
-TOKEN_COUNT = 2_048
-TEACHER_HIDDEN = 32
-STUDENT_HIDDEN = 16
+TOKEN_COUNT = 512
+TEACHER_HIDDEN = 2_816
 CHUNK_SIZE = 256
 
 
@@ -54,11 +52,8 @@ class TeacherTargetFP8CudaIntegration(unittest.TestCase):
     def test_collector_keeps_only_scaled_fp8_targets_after_return(self) -> None:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is required for the FP8 teacher-target integration gate")
-        mapping = np.arange(8_000, dtype=np.int64)
-        sequence = LogicalSequence.from_student_ids(
-            [index % 8_000 for index in range(TOKEN_COUNT)],
-            mapping,
-            special_student_ids=frozenset(),
+        sequence = LogicalSequence.from_identity_ids(
+            [index % 262_144 for index in range(TOKEN_COUNT)],
         )
         batch = pack_student_batch(
             [sequence],
@@ -66,27 +61,6 @@ class TeacherTargetFP8CudaIntegration(unittest.TestCase):
             max_tokens=TOKEN_COUNT,
             remaining_eligible_budget=TOKEN_COUNT,
         ).to("cuda:0")
-        generator = torch.Generator(device="cuda:0").manual_seed(7)
-        bases = {
-            layer: torch.randn(
-                TEACHER_HIDDEN,
-                STUDENT_HIDDEN,
-                dtype=torch.float32,
-                device="cuda:0",
-                generator=generator,
-            )
-            for layer in TEACHER_LAYERS
-        }
-        selected_embedding = torch.randn(
-            8_000,
-            TEACHER_HIDDEN,
-            dtype=torch.float32,
-            device="cuda:0",
-            generator=generator,
-        )
-        warmup_hidden = torch.zeros(1, TEACHER_HIDDEN, dtype=torch.float32, device="cuda:0")
-        warmup_logits = warmup_hidden @ selected_embedding.T
-        del warmup_hidden, warmup_logits
         gc.collect()
         torch.cuda.synchronize()
         baseline_allocated = torch.cuda.memory_allocated()
@@ -94,14 +68,12 @@ class TeacherTargetFP8CudaIntegration(unittest.TestCase):
         targets = collect_teacher_targets(
             TinyCudaTeacher(),
             batch,
-            bases,
-            selected_embedding,
             chunk_size=CHUNK_SIZE,
         )
         gc.collect()
         torch.cuda.synchronize()
 
-        encoded = [*targets.projected_hidden.values(), targets.logits_8k]
+        encoded = list(targets.hidden.values())
         for target in encoded:
             self.assertIsInstance(target, ScaledFP8Tensor)
             self.assertEqual(target.values.dtype, FP8_DTYPE)

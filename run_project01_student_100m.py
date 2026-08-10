@@ -14,6 +14,8 @@ from typing import Any
 
 
 STAGES = ("short-distill", "materialize-long", "long-distill")
+PHASE1_STAGES = ("short-distill",)
+H100_STAGES = ("materialize-long", "long-distill")
 PROJECT_ROOT = Path(__file__).resolve().parent
 VENV_PYTHON = PROJECT_ROOT / ".venv" / "bin" / "python"
 
@@ -75,7 +77,6 @@ def _validate_stage_artifact(stage: str, output_dir: Path) -> None:
     required = {
         "short-distill": (
             output_dir / "checkpoints" / "short-complete.pt",
-            output_dir / "deferred_long.json",
         ),
         "materialize-long": (output_dir / "long_targets" / "manifest.json",),
         "long-distill": (
@@ -119,11 +120,34 @@ def run_controller(
     command_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_child,
     stage_validator: Callable[[str, Path], None] = _validate_stage_artifact,
     gpu_release_checker: Callable[[], None] = _verify_gpu_released,
+    stages: Sequence[str] = PHASE1_STAGES,
 ) -> dict[str, Any]:
+    selected_stages = tuple(stages)
+    if not selected_stages or any(stage not in STAGES for stage in selected_stages):
+        raise ValueError(f"invalid Project01 stage selection: {selected_stages!r}")
+    if selected_stages not in {PHASE1_STAGES, H100_STAGES, STAGES}:
+        raise ValueError(
+            "Project01 stages must be Phase 1, deferred H100 continuation, or all stages"
+        )
     output_dir = Path(output_dir)
-    if output_dir.exists():
-        raise FileExistsError(f"refusing to overwrite controller output directory: {output_dir}")
-    output_dir.mkdir(parents=True, exist_ok=False)
+    if selected_stages == H100_STAGES:
+        if not output_dir.is_dir():
+            raise FileNotFoundError(
+                f"deferred H100 continuation output directory is missing: {output_dir}"
+            )
+        short_checkpoint = output_dir / "checkpoints" / "short-complete.pt"
+        if not short_checkpoint.is_file():
+            raise FileNotFoundError(
+                f"deferred H100 continuation checkpoint is missing: {short_checkpoint}"
+            )
+        completed_stages = list(PHASE1_STAGES)
+    else:
+        if output_dir.exists():
+            raise FileExistsError(
+                f"refusing to overwrite controller output directory: {output_dir}"
+            )
+        output_dir.mkdir(parents=True, exist_ok=False)
+        completed_stages = []
     commands = build_stage_commands(
         profile=profile,
         gate_report=gate_report,
@@ -133,12 +157,12 @@ def run_controller(
         "schema_version": 1,
         "status": "running",
         "profile": str(profile),
-        "completed_stages": [],
+        "completed_stages": completed_stages,
     }
     status_path = output_dir / "controller_status.json"
     _atomic_json(status_path, report)
     try:
-        for stage in STAGES:
+        for stage in selected_stages:
             result = command_runner(commands[stage])
             if result.returncode != 0:
                 details = result.stderr.strip() or result.stdout.strip() or "no child output"
@@ -165,6 +189,17 @@ def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--gate-report", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
+    deferred = parser.add_mutually_exclusive_group()
+    deferred.add_argument(
+        "--include-deferred-h100-stages",
+        action="store_true",
+        help="explicitly run Phase 2 and Phase 3 after Phase 1",
+    )
+    deferred.add_argument(
+        "--continue-deferred-h100-stages",
+        action="store_true",
+        help="continue Phase 2 and Phase 3 in an existing Phase-1 output directory",
+    )
     return parser.parse_args(argv)
 
 
@@ -174,6 +209,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         profile=args.profile,
         gate_report=args.gate_report,
         output_dir=args.output_dir,
+        stages=(
+            STAGES
+            if args.include_deferred_h100_stages
+            else H100_STAGES
+            if args.continue_deferred_h100_stages
+            else PHASE1_STAGES
+        ),
     )
     print(json.dumps(report, sort_keys=True, indent=2), flush=True)
     return 0

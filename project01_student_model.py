@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
+from project01_frozen_vocabulary import FrozenVocabulary
 from project01_student_config import StudentArchitecture
 
 
@@ -150,36 +151,45 @@ class Project01Attention(nn.Module):
             raise ValueError(f"unknown attention kind: {attention_kind}")
         self.kind = attention_kind
         self.q_heads = architecture.q_heads
-        self.kv_heads = architecture.kv_heads
-        self.head_dim = architecture.head_dim
+        if attention_kind == "full":
+            self.kv_heads = architecture.full_kv_heads
+            self.head_dim = architecture.full_head_dim
+        else:
+            self.kv_heads = architecture.local_kv_heads
+            self.head_dim = architecture.local_head_dim
+        if self.q_heads % self.kv_heads:
+            raise ValueError(
+                f"{attention_kind} q_heads must be divisible by kv_heads: "
+                f"{self.q_heads} % {self.kv_heads}"
+            )
         self.sliding_window = architecture.sliding_window
         self.attention_impl = attention_impl
         self.q_proj = nn.Linear(
             architecture.hidden_size,
-            architecture.q_heads * architecture.head_dim,
+            self.q_heads * self.head_dim,
             bias=False,
             dtype=torch.bfloat16,
         )
         self.k_proj = nn.Linear(
             architecture.hidden_size,
-            architecture.kv_heads * architecture.head_dim,
+            self.kv_heads * self.head_dim,
             bias=False,
             dtype=torch.bfloat16,
         )
         self.v_proj = nn.Linear(
             architecture.hidden_size,
-            architecture.kv_heads * architecture.head_dim,
+            self.kv_heads * self.head_dim,
             bias=False,
             dtype=torch.bfloat16,
         )
         self.o_proj = nn.Linear(
-            architecture.q_heads * architecture.head_dim,
+            self.q_heads * self.head_dim,
             architecture.hidden_size,
             bias=False,
             dtype=torch.bfloat16,
         )
-        self.q_norm = nn.Parameter(torch.ones(architecture.head_dim, dtype=torch.bfloat16))
-        self.k_norm = nn.Parameter(torch.ones(architecture.head_dim, dtype=torch.bfloat16))
+        self.q_norm = nn.Parameter(torch.ones(self.head_dim, dtype=torch.bfloat16))
+        self.k_norm = nn.Parameter(torch.ones(self.head_dim, dtype=torch.bfloat16))
 
     def prepare_qkv(
         self,
@@ -271,19 +281,12 @@ class Project01Student(nn.Module):
         self,
         architecture: StudentArchitecture = StudentArchitecture(),
         *,
+        frozen_embedding: torch.Tensor,
         attention_impl: AttentionImpl = flash_attn_2_varlen,
     ) -> None:
         super().__init__()
-        if architecture.q_heads * architecture.head_dim != architecture.hidden_size:
-            raise ValueError("q_heads * head_dim must equal hidden_size")
-        if architecture.q_heads % architecture.kv_heads:
-            raise ValueError("q_heads must be divisible by kv_heads")
         self.architecture = architecture
-        self.embedding = nn.Embedding(
-            architecture.vocab_size,
-            architecture.hidden_size,
-            dtype=torch.bfloat16,
-        )
+        self.embedding = FrozenVocabulary(frozen_embedding, architecture)
         pattern = (["sliding", "sliding", "full"] * 5)[: architecture.layers]
         if len(pattern) != architecture.layers:
             raise ValueError("student architecture cannot exceed the 15-layer teacher pull-down")
@@ -296,20 +299,12 @@ class Project01Student(nn.Module):
             for kind in pattern
         )
         self.final_norm = RMSNorm(architecture.hidden_size)
-        self.lm_head = nn.Linear(
-            architecture.hidden_size,
-            architecture.vocab_size,
-            bias=False,
-            dtype=torch.bfloat16,
-        )
-        self.lm_head.weight = self.embedding.weight
         self.reset_parameters()
 
     def reset_parameters(self) -> None:
         std = 0.5 / math.sqrt(self.architecture.hidden_size)
         bound = math.sqrt(3.0) * std
         with torch.no_grad():
-            nn.init.normal_(self.embedding.weight, mean=0.0, std=0.005)
             for block in self.blocks:
                 for projection in (
                     block.attention.q_proj,
@@ -328,7 +323,7 @@ class Project01Student(nn.Module):
         input_ids: torch.Tensor,
         attention_metadata: VarlenAttentionMetadata,
         *,
-        return_logits: bool = True,
+        return_logits: bool = False,
         activation_checkpointing: bool = False,
     ) -> StudentOutput:
         if input_ids.ndim != 1 or input_ids.dtype != torch.long:
@@ -354,7 +349,8 @@ class Project01Student(nn.Module):
         layer_hidden[self.architecture.layers] = x
         logits = None
         if return_logits:
-            logits = self.lm_head(x)
+            last_token_indices = attention_metadata.cu_seqlens[1:].to(dtype=torch.long) - 1
+            logits = self.embedding.logits(x.index_select(0, last_token_indices))
             logits = torch.tanh(logits.float() / 30.0).mul(30.0)
         return StudentOutput(layer_hidden=layer_hidden, final_hidden=x, logits=logits)
 
@@ -368,8 +364,12 @@ def assert_bf16_training_state(model: nn.Module) -> None:
 def build_student(
     architecture: StudentArchitecture,
     *,
+    frozen_embedding: torch.Tensor,
     device: torch.device | str,
 ) -> Project01Student:
-    model = Project01Student(architecture).to(device)
+    model = Project01Student(
+        architecture,
+        frozen_embedding=frozen_embedding,
+    ).to(device)
     assert_bf16_training_state(model)
     return model

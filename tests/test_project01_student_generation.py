@@ -7,6 +7,8 @@ from pathlib import Path
 
 import sentencepiece as spm
 
+from gguf_reader import GGUFReader
+
 from project01_student_generation import (
     MAX_CONTEXT_TOKENS,
     build_out_of_box_prompt_ids,
@@ -16,7 +18,11 @@ from project01_student_generation import (
 from preflight_project01_teacher_reasoning_prompts import load_special_student_ids
 
 
-TOKENIZER_PATH = Path("artifacts/project01/tokenizer/tokenizer.model")
+TOKENIZER_PATH = Path("cache/gemma/tokenizer/tokenizer_gemma4.model")
+TEACHER_GGUF = Path(
+    "/mnt/s8t/lm_studio/models/lmstudio-community/"
+    "gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf"
+)
 
 
 class StudentGenerationTests(unittest.TestCase):
@@ -26,29 +32,24 @@ class StudentGenerationTests(unittest.TestCase):
             raise FileNotFoundError(f"student tokenizer is missing: {TOKENIZER_PATH}")
         cls.tokenizer = spm.SentencePieceProcessor(model_file=str(TOKENIZER_PATH))
         cls.special_ids = load_special_student_ids(TOKENIZER_PATH)
+        cls.chat_template = GGUFReader(TEACHER_GGUF, max_array_values=0).metadata[
+            "tokenizer.chat_template"
+        ]
 
-    def test_raw_prompt_matches_training_format(self) -> None:
+    def test_non_thinking_prompt_matches_structured_training_format(self) -> None:
         prompt = "What is the capital of France?"
-        token_ids = build_out_of_box_prompt_ids(self.tokenizer, prompt, mode="raw")
-
-        self.assertEqual(token_ids[0], self.tokenizer.bos_id())
-        self.assertEqual(self.tokenizer.decode(token_ids[1:]), prompt)
-        self.assertFalse(any(token_id in self.special_ids for token_id in token_ids[1:]))
-
-    def test_reasoning_prompt_matches_training_format(self) -> None:
-        prompt = "What is the capital of France?"
-        token_ids = build_out_of_box_prompt_ids(self.tokenizer, prompt, mode="reasoning")
-        expected_after_bos = (
-            "<|turn>system\n"
-            "<|think|>\n"
-            "<turn|>\n"
-            "<|turn>user\n"
-            "What is the capital of France?<turn|>\n"
-            "<|turn>model\n"
+        token_ids = build_out_of_box_prompt_ids(
+            self.tokenizer,
+            prompt,
+            chat_template_source=self.chat_template,
         )
 
         self.assertEqual(token_ids[0], self.tokenizer.bos_id())
-        self.assertEqual(self.tokenizer.decode(token_ids[1:]), expected_after_bos)
+        decoded = self.tokenizer.decode(token_ids[1:])
+        self.assertIn("<|turn>user", decoded)
+        self.assertIn(prompt, decoded)
+        self.assertIn("<|turn>model", decoded)
+        self.assertNotIn("<|think|>", decoded)
 
     def test_generation_stops_on_eog(self) -> None:
         calls: list[tuple[int, ...]] = []
@@ -101,9 +102,13 @@ class StudentGenerationTests(unittest.TestCase):
             "Paris",
         )
 
-    def test_unknown_prompt_mode_fails_loudly(self) -> None:
-        with self.assertRaisesRegex(ValueError, "prompt mode"):
-            build_out_of_box_prompt_ids(self.tokenizer, "hello", mode="chat")
+    def test_empty_or_missing_template_fails_loudly(self) -> None:
+        with self.assertRaises(ValueError):
+            build_out_of_box_prompt_ids(
+                self.tokenizer,
+                "hello",
+                chat_template_source="",
+            )
 
 
 if __name__ == "__main__":

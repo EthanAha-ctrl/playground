@@ -15,7 +15,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 
-CHECKPOINT_SCHEMA_VERSION = 2
+CHECKPOINT_SCHEMA_VERSION = 3
 ROUTER_STATUS = "deferred"
 FIXED_PROFILES = frozenset({"local_100m", "server_350m", "full_10b"})
 METRIC_FIELDS = frozenset(
@@ -29,10 +29,6 @@ METRIC_FIELDS = frozenset(
         "sequence_count",
         "total_loss",
         "hidden_mse",
-        "output_kd",
-        "teacher_entropy",
-        "student_entropy",
-        "top1_agreement",
         "learning_rate",
         "gradient_norm",
         "tokens_per_second",
@@ -46,20 +42,20 @@ METRIC_FIELDS = frozenset(
     }
     | {f"hidden_layer_{layer}_mse" for layer in range(1, 16)}
 )
-HIDDEN_OBJECTIVE = "raw_projected_hidden_mse_v1"
+HIDDEN_OBJECTIVE = "full_gemma_direct_hidden_mse_v1"
 TENSORBOARD_SCALARS = {
     "loss/total": "total_loss",
     "loss/hidden_mse": "hidden_mse",
-    "loss/output_kd": "output_kd",
-    "output/teacher_entropy": "teacher_entropy",
-    "output/student_entropy": "student_entropy",
-    "output/top1_agreement": "top1_agreement",
     "optimization/learning_rate": "learning_rate",
     "optimization/gradient_norm": "gradient_norm",
     "performance/tokens_per_second": "tokens_per_second",
     "memory/allocated_mib": "gpu_memory_allocated_mib",
     "memory/reserved_mib": "gpu_memory_reserved_mib",
     "progress/optimizer_step": "step",
+    **{
+        f"loss/hidden_layer_{layer}_mse": f"hidden_layer_{layer}_mse"
+        for layer in range(1, 16)
+    },
 }
 
 
@@ -68,13 +64,12 @@ class TrainingCursor:
     phase: str
     global_eligible_tokens: int
     phase_eligible_tokens: int
-    raw_physical_row: int
+    structured_physical_row: int
     reasoning_physical_row: int
 
     def validate(self) -> None:
         if self.phase not in {
-            "short_raw",
-            "short_reasoning",
+            "short_structured",
             "short_complete",
             "long_reasoning",
             "long_complete",
@@ -82,7 +77,7 @@ class TrainingCursor:
             raise ValueError(f"invalid checkpoint phase: {self.phase!r}")
         if self.global_eligible_tokens < 0 or self.phase_eligible_tokens < 0:
             raise ValueError("checkpoint token counters must be nonnegative")
-        if self.raw_physical_row < -1 or self.reasoning_physical_row < -1:
+        if self.structured_physical_row < -1 or self.reasoning_physical_row < -1:
             raise ValueError("checkpoint physical-row cursors must be at least -1")
 
 
@@ -166,7 +161,7 @@ class CheckpointState:
                 not isinstance(value, str) or sha256_pattern.fullmatch(value) is None
             ):
                 raise ValueError(f"checkpoint {name} SHA-256 is invalid")
-        if self.cursor.phase in {"short_complete", "long_reasoning", "long_complete"}:
+        if self.cursor.phase in {"long_reasoning", "long_complete"}:
             if self.deferred_manifest_sha256 is None:
                 raise ValueError("checkpoint deferred manifest SHA-256 is required")
         if self.cursor.phase in {"long_reasoning", "long_complete"}:
