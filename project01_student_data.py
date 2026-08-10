@@ -380,7 +380,7 @@ def pack_student_batch(
     max_tokens: int = PHYSICAL_BATCH_TOKENS,
     remaining_eligible_budget: int,
 ) -> StudentPhysicalBatch:
-    if phase not in {"raw", "structured", "reasoning"}:
+    if phase not in {"raw", "structured", "short_structured", "reasoning"}:
         raise ValueError(f"invalid training phase: {phase!r}")
     if not sequences:
         raise ValueError("cannot pack an empty sequence list")

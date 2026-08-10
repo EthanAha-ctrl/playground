@@ -442,6 +442,19 @@ class StaticBucketPackingTests(unittest.TestCase):
         self.assertEqual(batch.eligible_positions, 3)
         batch.attention_metadata.validate(8192)
 
+    def test_phase1_short_structured_label_is_preserved(self) -> None:
+        batch = pack_static_student_bucket(
+            [sequence([2, 4, 5])],
+            phase="short_structured",
+            remaining_eligible_budget=3,
+            dummy_student_id=2,
+            dummy_teacher_id=102,
+        )
+
+        self.assertEqual(batch.phase, "short_structured")
+        self.assertEqual(batch.valid_loss_mask[:3].tolist(), [True, True, True])
+        self.assertFalse(batch.valid_loss_mask[3:].any().item())
+
     def test_exactly_full_bucket_uses_zero_length_trailing_slots(self) -> None:
         full = sequence([4] * 8192)
         batch = pack_static_student_bucket(
