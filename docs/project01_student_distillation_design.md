@@ -54,13 +54,26 @@ sliding window:         1024
 FFN:                    gated GELU-tanh, 2816 -> 2112 -> 2816
 routed experts/router:  absent
 dropout/bias:           absent
-attention backend:      FlashAttention 2 varlen
+local backend:          FlashAttention 2 varlen
+full backend:           xFormers 0.0.35 CUTLASS varlen
 ```
 
 Local and full attention have different Q/K/V projection widths. The implementation must not
 require `q_heads * head_dim == hidden_size`. RoPE base, rotary proportion, Q/K/V normalization,
 attention scale, pre/post RMSNorm order, residual order, layer-output scale, final RMSNorm, and
 logit softcap follow the teacher runtime exactly.
+
+The ten local-attention layers call FA2 explicitly with packed `cu_seqlens`, causal masking, and a
+left window of 1023. The five full-attention layers call xFormers
+`memory_efficient_attention` with an efficient block-diagonal causal bias and explicitly select
+`(cutlass.FwOp, cutlass.BwOp)`. The full-attention path keeps 16 Q heads, 2 KV heads, and head dim
+512. Because xFormers' 5-D GQA path has no training backward, K and V are explicitly expanded to
+16 heads at the CUTLASS boundary; this does not change the attention result. The packed bias makes
+the kernel compute `sum(sequence_length**2)` and never materializes a dense 8192-by-8192 mask.
+
+No Triton attention kernel, dense block mask, automatic xFormers dispatch, or attention fallback
+is allowed. Import failure, a missing CUTLASS forward/backward operator, unsupported BF16/head-512
+input, or a backend execution failure terminates immediately.
 
 The expected scalar counts are:
 
@@ -124,11 +137,11 @@ rejected with a counted reason. JSON or schema corruption is fatal. Traversal fo
 JSONL row order with no shuffle, random augmentation, repeat, or replacement. Exhausting the file
 before 50M tokens is fatal.
 
-Logical conversations remain separate causal sequences. FA2 `cu_seqlens` prevents attention
-between conversations and positions restart at zero. Multiple conversations fill one static
-8192-token physical microbatch; isolated dummy sequences fill unused slots. Gradient accumulation
-targets 131072 real positions per optimizer step. Special-token positions count toward the exact
-50M budget and hidden loss.
+Logical conversations remain separate causal sequences. Packed `cu_seqlens` drive both FA2 local
+attention and the xFormers block-diagonal full-attention bias; positions restart at zero. Multiple
+conversations fill one static 8192-token physical microbatch, and isolated dummy sequences fill
+unused slots. Gradient accumulation targets 131072 real positions per optimizer step.
+Special-token positions count toward the exact 50M budget and hidden loss.
 
 ## Phase 2 and Phase 3
 
@@ -143,7 +156,7 @@ Phase 3: train the Phase-1 student on those 50M complete-thinking targets withou
 Phase 2 stores all 15 direct 2816-dimensional hidden targets in scaled FP8 plus token IDs, masks,
 row identity, hashes, and provenance. It stores no PCA projection or logits. Phase 3 reloads the
 frozen vocabulary table and continues the same optimizer, scheduler, and global token count. It
-uses non-reentrant activation checkpointing and fixed FA2 buckets
+uses non-reentrant activation checkpointing and fixed packed-token buckets
 `8192,16384,32768,65536,131072`.
 
 The existing `project01_teacher_reasoning_trajectory_manifest_128k_50m.json` was sized with the
@@ -181,8 +194,16 @@ teacher targets:           scaled FP8 E4M3FN + BF16 row scale
 hidden loss arithmetic:    FP32
 ```
 
-`torch.compile` and FA2 are mandatory. There is no environment-variable configuration, attention
-fallback, dtype fallback, emergency batch reduction, compile suppression, or automatic resume.
+`torch.compile` remains mandatory for the student outside the five explicit full-attention
+boundaries. PyTorch 2.10 cannot AOT-trace xFormers CUTLASS backward because its
+`_efficient_attention_backward` Meta registration does not match the runtime operator schema.
+Each full-attention CUTLASS call is therefore an explicit `torch.compiler.disable` boundary, and
+the static bucket runners use `torch.compile(fullgraph=False, dynamic=False)` with compile error
+suppression disabled and recompilation treated as fatal. This is a fixed runtime contract, not a
+fallback path.
+
+There is no environment-variable configuration, attention fallback, dtype fallback, emergency
+batch reduction, compile suppression, or automatic resume.
 
 ## Metrics, checkpoints, and failure policy
 
@@ -196,5 +217,5 @@ contains only trainable student state, BF16 AdamW state, scheduler/cursor state,
 source hashes, GGUF/tokenizer provenance, and `router_status: deferred`.
 
 Missing inputs, hash drift, tokenizer/template drift, malformed structured data, non-finite
-tensors, wrong hidden shapes, target corruption, FA2/CUDA/compile errors, recompilation, OOM, and
-disk exhaustion are fatal. No error path silently changes the design.
+tensors, wrong hidden shapes, target corruption, FA2/xFormers/CUTLASS/CUDA/compile errors,
+recompilation, OOM, and disk exhaustion are fatal. No error path silently changes the design.

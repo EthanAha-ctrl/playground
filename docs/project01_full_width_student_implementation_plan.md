@@ -11,8 +11,9 @@ Gemma-compatible dense body. Phase 1 streams complete non-thinking conversations
 MiniMind JSONL, collects direct teacher hidden targets, and trains without vocabulary logits.
 Phase 2/3 schemas retain direct FP8 hidden tensors for later H100 execution.
 
-**Tech stack:** Python 3.10, PyTorch BF16, FlashAttention 2 varlen, llama.cpp CUDA teacher,
-SentencePiece, Jinja2, PyArrow, unittest.
+**Tech stack:** Python 3.10, PyTorch BF16, FlashAttention 2 varlen for local layers, xFormers
+0.0.35 CUTLASS varlen for full layers, llama.cpp CUDA teacher, SentencePiece, Jinja2, PyArrow,
+unittest.
 
 ## Global constraints
 

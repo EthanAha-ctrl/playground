@@ -57,12 +57,20 @@ pattern:                [local, local, full] x 5
 sliding window:         1024
 FFN:                    2816 -> 2112 -> 2816 gated GELU-tanh
 routed MoE/router:      absent
-attention backend:      FlashAttention 2 varlen
+local backend:          FlashAttention 2 varlen
+full backend:           xFormers 0.0.35 CUTLASS varlen
 ```
 
 Student layer `i` corresponds to teacher layer `2i`. RoPE, Q/K/V normalization, attention scale,
 RMSNorm/residual order, layer-output scale, final RMSNorm, embedding scale, and logit softcap follow
 the teacher.
+
+Local layers use explicit FA2 causal varlen attention. Full layers retain the teacher's 512-wide
+heads and use xFormers block-diagonal causal varlen attention with explicit CUTLASS forward and
+backward operators. No Triton attention kernel, dense block mask, automatic backend selection, or
+attention fallback is permitted. The five full-attention calls are deliberate
+`torch.compiler.disable` boundaries because PyTorch 2.10 cannot AOT-trace the CUTLASS backward
+operator; the remaining static student graph stays under `torch.compile` with recompilation fatal.
 
 Approximate size:
 
@@ -105,8 +113,9 @@ Gemma 4 IT does not provide the desired out-of-box behavior on that input form.
 
 Accepted rows preserve complete system/user/assistant conversations. Tool samples and stored
 reasoning fields are excluded. Physical JSONL order is deterministic. Complete conversations stay
-attention-isolated through FA2 varlen `cu_seqlens`. Special-token positions count toward the 50M
-budget and loss.
+attention-isolated through packed `cu_seqlens`: FA2 consumes them directly for local layers, and
+xFormers converts them to its block-diagonal causal bias for full layers. Special-token positions
+count toward the 50M budget and loss.
 
 ### Phase 2 and Phase 3: deferred to H100 80GB
 
@@ -156,9 +165,11 @@ end of Phase 3 and is not reset between stages.
 ## 8. Runtime rules
 
 - `.venv/bin/python` is the fixed Python entry point.
-- `torch.compile` and FlashAttention 2 are mandatory.
+- `torch.compile`, FlashAttention 2, and xFormers 0.0.35 CUTLASS are mandatory under the fixed
+  segmented-compile contract above.
 - Paths and parameters come from checked-in configuration or explicit CLI arguments.
 - Environment-variable configuration is forbidden.
 - Missing files, hash or schema drift, malformed chat structure, tokenizer mismatch, non-finite
-  values, compile changes, CUDA errors, OOM, and disk exhaustion terminate loudly.
+  values, compile changes, FA2/xFormers/CUTLASS/CUDA errors, OOM, and disk exhaustion terminate
+  loudly.
 - No backend, dtype, context, data, or batch-size fallback exists.
