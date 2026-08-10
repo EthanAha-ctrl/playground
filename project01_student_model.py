@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BF16 Project01 student model with explicit FA2 varlen attention."""
+"""BF16 Project01 student with explicit kind-specific varlen attention."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ class VarlenAttentionMetadata:
         self._validate_values(token_count)
 
     def validate_for_model_forward(self, token_count: int) -> None:
-        """Avoid data-dependent offset reads inside a strict fullgraph compile."""
+        """Avoid data-dependent offset reads inside compiled graph segments."""
         self._validate_structure(token_count)
         if not torch.compiler.is_compiling():
             self._validate_values(token_count)
@@ -136,6 +136,79 @@ def flash_attn_2_varlen(
         softmax_scale=1.0,
         window_size=window_size,
     )
+
+
+@torch.compiler.disable
+def xformers_cutlass_varlen(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    metadata: VarlenAttentionMetadata,
+    window_size: tuple[int, int],
+) -> torch.Tensor:
+    """Run causal varlen full attention with an explicit xFormers CUTLASS op pair."""
+    if window_size != (-1, -1):
+        raise ValueError("xFormers CUTLASS is reserved for full causal attention")
+    if not q.is_cuda or q.dtype != torch.bfloat16:
+        raise RuntimeError("xFormers CUTLASS student attention requires CUDA BF16 tensors")
+    if k.device != q.device or v.device != q.device:
+        raise RuntimeError("xFormers CUTLASS q, k, and v must share one CUDA device")
+    if k.dtype != torch.bfloat16 or v.dtype != torch.bfloat16:
+        raise TypeError("xFormers CUTLASS q, k, and v must all be BF16")
+    if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+        raise ValueError("xFormers CUTLASS q, k, and v must have shape [tokens, heads, dim]")
+    if k.shape != v.shape or q.shape[0] != k.shape[0] or q.shape[2] != k.shape[2]:
+        raise ValueError("xFormers CUTLASS q, k, and v shapes are incompatible")
+    if q.shape[1] % k.shape[1]:
+        raise ValueError("xFormers CUTLASS query heads must be divisible by KV heads")
+
+    metadata._validate_structure(q.shape[0])
+    boundaries = metadata.cu_seqlens.detach().cpu().tolist()
+    if boundaries[0] != 0 or boundaries[-1] != q.shape[0]:
+        raise ValueError("cu_seqlens must start at zero and end at token_count")
+    if any(right < left for left, right in zip(boundaries, boundaries[1:])):
+        raise ValueError("cu_seqlens must be nondecreasing")
+    sequence_lengths = [
+        right - left
+        for left, right in zip(boundaries, boundaries[1:])
+        if right > left
+    ]
+    if not sequence_lengths:
+        raise ValueError("cu_seqlens must contain at least one positive-length sequence")
+    if max(sequence_lengths) > metadata.max_seqlen:
+        raise ValueError("metadata max_seqlen is smaller than an actual sequence")
+
+    try:
+        import xformers
+        from xformers.ops import memory_efficient_attention
+        from xformers.ops.fmha import cutlass
+        from xformers.ops.fmha.attn_bias import BlockDiagonalMask
+    except ImportError as exc:
+        raise RuntimeError(
+            "xFormers 0.0.35 is required; no full-attention fallback is allowed"
+        ) from exc
+    if xformers.__version__ != "0.0.35":
+        raise RuntimeError(f"Project01 requires xFormers 0.0.35, got {xformers.__version__!r}")
+    if cutlass.FwOp.OPERATOR is None or cutlass.BwOp.OPERATOR is None:
+        raise RuntimeError("xFormers CUTLASS forward/backward operators are unavailable")
+
+    expansion = q.shape[1] // k.shape[1]
+    expanded_k = k.repeat_interleave(expansion, dim=1)
+    expanded_v = v.repeat_interleave(expansion, dim=1)
+    attention_bias = BlockDiagonalMask.from_seqlens(
+        sequence_lengths,
+        device=q.device,
+    ).make_causal()
+    output = memory_efficient_attention(
+        q.unsqueeze(0),
+        expanded_k.unsqueeze(0),
+        expanded_v.unsqueeze(0),
+        attn_bias=attention_bias,
+        p=0.0,
+        scale=1.0,
+        op=(cutlass.FwOp, cutlass.BwOp),
+    )
+    return output.squeeze(0)
 
 
 class Project01Attention(nn.Module):
@@ -282,7 +355,8 @@ class Project01Student(nn.Module):
         architecture: StudentArchitecture = StudentArchitecture(),
         *,
         frozen_embedding: torch.Tensor,
-        attention_impl: AttentionImpl = flash_attn_2_varlen,
+        sliding_attention_impl: AttentionImpl = flash_attn_2_varlen,
+        full_attention_impl: AttentionImpl = xformers_cutlass_varlen,
     ) -> None:
         super().__init__()
         self.architecture = architecture
@@ -294,7 +368,9 @@ class Project01Student(nn.Module):
             Project01Block(
                 architecture,
                 attention_kind=kind,
-                attention_impl=attention_impl,
+                attention_impl=(
+                    full_attention_impl if kind == "full" else sliding_attention_impl
+                ),
             )
             for kind in pattern
         )

@@ -8,7 +8,11 @@ from unittest import mock
 import torch
 
 from project01_student_config import StudentArchitecture
-from project01_student_model import Project01Student, VarlenAttentionMetadata
+from project01_student_model import (
+    Project01Student,
+    VarlenAttentionMetadata,
+    xformers_cutlass_varlen,
+)
 
 
 def fake_varlen_attention(q, _k, v, _metadata, _window_size):
@@ -41,7 +45,63 @@ def frozen_embedding(architecture: StudentArchitecture) -> torch.Tensor:
     )
 
 
+def fake_attention_kwargs() -> dict[str, object]:
+    return {
+        "sliding_attention_impl": fake_varlen_attention,
+        "full_attention_impl": fake_varlen_attention,
+    }
+
+
 class StudentModelTests(unittest.TestCase):
+    def test_xformers_full_attention_rejects_non_full_window(self) -> None:
+        tensor = torch.empty(2, 1, 4, dtype=torch.bfloat16)
+        metadata = VarlenAttentionMetadata(
+            cu_seqlens=torch.tensor([0, 2], dtype=torch.int32),
+            positions=torch.arange(2, dtype=torch.long),
+            max_seqlen=2,
+        )
+        with self.assertRaisesRegex(ValueError, "full causal"):
+            xformers_cutlass_varlen(tensor, tensor, tensor, metadata, (1, 0))
+
+    def test_xformers_full_attention_requires_cuda_bf16(self) -> None:
+        tensor = torch.empty(2, 1, 4, dtype=torch.bfloat16)
+        metadata = VarlenAttentionMetadata(
+            cu_seqlens=torch.tensor([0, 2], dtype=torch.int32),
+            positions=torch.arange(2, dtype=torch.long),
+            max_seqlen=2,
+        )
+        with self.assertRaisesRegex(RuntimeError, "CUDA BF16"):
+            xformers_cutlass_varlen(tensor, tensor, tensor, metadata, (-1, -1))
+
+    def test_attention_dispatches_by_layer_kind(self) -> None:
+        architecture = tiny_architecture()
+        calls: list[str] = []
+
+        def sliding_attention(q, _k, v, _metadata, _window_size):
+            calls.append("sliding")
+            return v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
+
+        def full_attention(q, _k, v, _metadata, _window_size):
+            calls.append("full")
+            return v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
+
+        model = Project01Student(
+            architecture,
+            frozen_embedding=frozen_embedding(architecture),
+            sliding_attention_impl=sliding_attention,
+            full_attention_impl=full_attention,
+        )
+        input_ids = torch.tensor([2, 4, 5], dtype=torch.long)
+        metadata = VarlenAttentionMetadata(
+            cu_seqlens=torch.tensor([0, 3], dtype=torch.int32),
+            positions=torch.arange(3, dtype=torch.long),
+            max_seqlen=3,
+        )
+
+        model(input_ids, metadata)
+
+        self.assertEqual(calls, ["sliding", "sliding", "full"])
+
     def test_compiled_metadata_validation_does_not_read_offset_values(self) -> None:
         metadata = VarlenAttentionMetadata(
             cu_seqlens=torch.tensor([5, 2], dtype=torch.int32),
@@ -64,7 +124,7 @@ class StudentModelTests(unittest.TestCase):
             model = Project01Student(
                 architecture,
                 frozen_embedding=vocabulary,
-                attention_impl=fake_varlen_attention,
+                **fake_attention_kwargs(),
             )
 
         # Hand-derived from 10 sliding blocks, 5 full blocks, 3 FFN matrices,
@@ -85,7 +145,7 @@ class StudentModelTests(unittest.TestCase):
         model = Project01Student(
             architecture,
             frozen_embedding=frozen_embedding(architecture),
-            attention_impl=fake_varlen_attention,
+            **fake_attention_kwargs(),
         )
         sliding = model.blocks[0].attention
         full = model.blocks[2].attention
@@ -102,7 +162,7 @@ class StudentModelTests(unittest.TestCase):
         model = Project01Student(
             architecture,
             frozen_embedding=vocabulary,
-            attention_impl=fake_varlen_attention,
+            **fake_attention_kwargs(),
         )
         input_ids = torch.tensor([2, 4, 5, 2, 7], dtype=torch.long)
         metadata = VarlenAttentionMetadata(
@@ -133,20 +193,20 @@ class StudentModelTests(unittest.TestCase):
             Project01Student(
                 architecture,
                 frozen_embedding=torch.empty(31, 8, dtype=torch.bfloat16),
-                attention_impl=fake_varlen_attention,
+                **fake_attention_kwargs(),
             )
         with self.assertRaisesRegex(TypeError, "BF16"):
             Project01Student(
                 architecture,
                 frozen_embedding=torch.empty(32, 8, dtype=torch.float32),
-                attention_impl=fake_varlen_attention,
+                **fake_attention_kwargs(),
             )
         trainable = torch.empty(32, 8, dtype=torch.bfloat16, requires_grad=True)
         with self.assertRaisesRegex(ValueError, "requires_grad"):
             Project01Student(
                 architecture,
                 frozen_embedding=trainable,
-                attention_impl=fake_varlen_attention,
+                **fake_attention_kwargs(),
             )
 
     def test_ffn_down_is_zero_and_other_matrices_are_nonzero(self) -> None:
@@ -154,7 +214,7 @@ class StudentModelTests(unittest.TestCase):
         model = Project01Student(
             architecture,
             frozen_embedding=frozen_embedding(architecture),
-            attention_impl=fake_varlen_attention,
+            **fake_attention_kwargs(),
         )
         for block in model.blocks:
             self.assertEqual(torch.count_nonzero(block.ffn.down.weight).item(), 0)
@@ -171,7 +231,7 @@ class StudentModelTests(unittest.TestCase):
         model = Project01Student(
             architecture,
             frozen_embedding=frozen_embedding(architecture),
-            attention_impl=fake_varlen_attention,
+            **fake_attention_kwargs(),
         )
         attention = model.blocks[0].attention
         hidden = torch.randn(5, 8, dtype=torch.bfloat16)
@@ -191,7 +251,7 @@ class StudentModelTests(unittest.TestCase):
         model = Project01Student(
             architecture,
             frozen_embedding=vocabulary,
-            attention_impl=fake_varlen_attention,
+            **fake_attention_kwargs(),
         )
         input_ids = torch.tensor([2, 4, 5, 7], dtype=torch.long)
         metadata = VarlenAttentionMetadata(

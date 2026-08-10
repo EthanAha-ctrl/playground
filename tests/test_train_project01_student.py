@@ -19,9 +19,11 @@ from train_project01_student import (
     TokenCosineScheduler,
     TokenWeightedGradientAccumulator,
     _prepare_teacher_cpu_inputs,
+    _require_xformers_cutlass,
     _split_teacher_cpu_sequences,
     _write_optimizer_metric,
     build_optimizer,
+    compile_student_buckets_strict,
     run_short_distill_stage,
 )
 
@@ -145,6 +147,28 @@ class OptimizerTests(unittest.TestCase):
         parameters = [item for group in optimizer.param_groups for item in group["params"]]
         self.assertEqual(parameters, [model.weight])
         self.assertNotIn("frozen_embedding", model.state_dict())
+
+
+class RuntimeDependencyTests(unittest.TestCase):
+    def test_xformers_cutlass_dependency_is_exact_and_available(self) -> None:
+        self.assertEqual(_require_xformers_cutlass(), "0.0.35")
+        with mock.patch("xformers.__version__", "0.0.34"):
+            with self.assertRaisesRegex(RuntimeError, "requires xFormers 0.0.35"):
+                _require_xformers_cutlass()
+
+    def test_static_buckets_allow_only_explicit_attention_graph_breaks(self) -> None:
+        with mock.patch(
+            "train_project01_student.torch.compile",
+            side_effect=lambda module, **_kwargs: module,
+        ) as compile_call:
+            compiled = compile_student_buckets_strict(torch.nn.Identity())
+
+        self.assertEqual(tuple(compiled.runners), (8_192, 16_384, 32_768, 65_536, 131_072))
+        self.assertEqual(compile_call.call_count, 5)
+        for call in compile_call.call_args_list:
+            self.assertEqual(call.kwargs["backend"], "inductor")
+            self.assertFalse(call.kwargs["fullgraph"])
+            self.assertFalse(call.kwargs["dynamic"])
 
 
 class StageSourceContractTests(unittest.TestCase):

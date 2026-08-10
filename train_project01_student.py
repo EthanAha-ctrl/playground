@@ -398,7 +398,7 @@ def compile_student_buckets_strict(model: torch.nn.Module) -> CompiledStudentBuc
                 eager_runners[bucket_tokens],
                 backend="inductor",
                 mode="default",
-                fullgraph=True,
+                fullgraph=False,
                 dynamic=False,
             )
             for bucket_tokens in STATIC_BUCKET_TOKENS
@@ -614,6 +614,22 @@ def _require_fa2() -> str:
     return version
 
 
+def _require_xformers_cutlass() -> str:
+    try:
+        import xformers
+        from xformers.ops.fmha import cutlass
+    except ImportError as error:
+        raise RuntimeError(
+            "xFormers 0.0.35 is not installed in .venv; Project01 has no full-attention fallback"
+        ) from error
+    version = getattr(xformers, "__version__", "")
+    if version != "0.0.35":
+        raise RuntimeError(f"Project01 requires xFormers 0.0.35, got {version!r}")
+    if cutlass.FwOp.OPERATOR is None or cutlass.BwOp.OPERATOR is None:
+        raise RuntimeError("Project01 requires xFormers CUTLASS forward/backward operators")
+    return version
+
+
 def preflight_report(config_path: Path) -> dict[str, Any]:
     config = load_student_config(config_path)
     resolved = validate_runtime_inputs(config)
@@ -623,6 +639,7 @@ def preflight_report(config_path: Path) -> dict[str, Any]:
     if capability[0] < 8:
         raise RuntimeError(f"CUDA device lacks BF16 support: compute capability {capability}")
     fa2_version = _require_fa2()
+    xformers_version = _require_xformers_cutlass()
     return {
         "schema_version": 1,
         "status": "preflight_passed",
@@ -637,6 +654,7 @@ def preflight_report(config_path: Path) -> dict[str, Any]:
         "device": torch.cuda.get_device_name(0),
         "compute_capability": list(capability),
         "flash_attn_version": fa2_version,
+        "xformers_version": xformers_version,
     }
 
 

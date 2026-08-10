@@ -38,4 +38,5 @@ dependencies = [
     "trl==0.13.0",
     "ujson==5.1.0",
     "wandb==0.18.3",
+    "xformers==0.0.35",
 ]
