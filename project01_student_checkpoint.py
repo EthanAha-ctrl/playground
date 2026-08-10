@@ -15,7 +15,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 
-CHECKPOINT_SCHEMA_VERSION = 3
+CHECKPOINT_SCHEMA_VERSION = 4
 ROUTER_STATUS = "deferred"
 FIXED_PROFILES = frozenset({"local_100m", "server_350m", "full_10b"})
 METRIC_FIELDS = frozenset(
@@ -29,6 +29,8 @@ METRIC_FIELDS = frozenset(
         "sequence_count",
         "total_loss",
         "hidden_mse",
+        "hidden_cosine_loss",
+        "hidden_cosine_similarity",
         "learning_rate",
         "gradient_norm",
         "tokens_per_second",
@@ -41,11 +43,14 @@ METRIC_FIELDS = frozenset(
         "rmsnorm_changed_fraction",
     }
     | {f"hidden_layer_{layer}_mse" for layer in range(1, 16)}
+    | {f"hidden_layer_{layer}_cosine_similarity" for layer in range(1, 16)}
 )
-HIDDEN_OBJECTIVE = "full_gemma_direct_hidden_mse_v1"
+HIDDEN_OBJECTIVE = "full_gemma_hidden_mse_cosine_v1"
 TENSORBOARD_SCALARS = {
     "loss/total": "total_loss",
     "loss/hidden_mse": "hidden_mse",
+    "loss/hidden_cosine_loss": "hidden_cosine_loss",
+    "alignment/hidden_cosine_similarity": "hidden_cosine_similarity",
     "optimization/learning_rate": "learning_rate",
     "optimization/gradient_norm": "gradient_norm",
     "performance/tokens_per_second": "tokens_per_second",
@@ -54,6 +59,12 @@ TENSORBOARD_SCALARS = {
     "progress/optimizer_step": "step",
     **{
         f"loss/hidden_layer_{layer}_mse": f"hidden_layer_{layer}_mse"
+        for layer in range(1, 16)
+    },
+    **{
+        f"alignment/hidden_layer_{layer}_cosine_similarity": (
+            f"hidden_layer_{layer}_cosine_similarity"
+        )
         for layer in range(1, 16)
     },
 }
@@ -136,6 +147,30 @@ class CheckpointState:
         for tensor in optimizer_moments:
             if tensor.is_floating_point() and tensor.dtype != torch.bfloat16:
                 raise TypeError(f"optimizer floating state must be BF16, got {tensor.dtype}")
+        expected_scheduler_keys = {
+            "global_eligible_tokens",
+            "optimizer_steps",
+            "elapsed_seconds",
+        }
+        if set(self.scheduler_state) != expected_scheduler_keys:
+            raise ValueError(
+                "checkpoint scheduler_state keys must be exactly "
+                f"{sorted(expected_scheduler_keys)}"
+            )
+        global_tokens = self.scheduler_state["global_eligible_tokens"]
+        optimizer_steps = self.scheduler_state["optimizer_steps"]
+        elapsed_seconds = self.scheduler_state["elapsed_seconds"]
+        if type(global_tokens) is not int or global_tokens != self.cursor.global_eligible_tokens:
+            raise ValueError("checkpoint scheduler_state global tokens differ from cursor")
+        if type(optimizer_steps) is not int or optimizer_steps < 0:
+            raise ValueError("checkpoint scheduler_state optimizer_steps must be nonnegative")
+        if (
+            not isinstance(elapsed_seconds, (int, float))
+            or isinstance(elapsed_seconds, bool)
+            or not math.isfinite(float(elapsed_seconds))
+            or elapsed_seconds < 0
+        ):
+            raise ValueError("checkpoint scheduler_state elapsed_seconds must be finite and nonnegative")
         if not self.provenance or any(
             not isinstance(key, str) or not isinstance(value, str)
             for key, value in self.provenance.items()
@@ -204,6 +239,12 @@ def save_checkpoint_atomic(path: Path, state: CheckpointState) -> None:
         os.fsync(directory_fd)
     finally:
         os.close(directory_fd)
+
+
+def save_short_rolling_checkpoint_atomic(path: Path, state: CheckpointState) -> None:
+    if state.cursor.phase != "short_structured":
+        raise ValueError("short rolling checkpoint phase must be 'short_structured'")
+    save_checkpoint_atomic(path, state)
 
 
 def load_checkpoint_strict(
@@ -357,9 +398,17 @@ def _validate_metrics(metrics: Mapping[str, Any]) -> None:
 
 
 class TensorBoardMetricWriter:
-    def __init__(self, log_dir: Path) -> None:
+    def __init__(self, log_dir: Path, *, purge_step: int | None = None) -> None:
         self.log_dir = Path(log_dir)
-        self._writer = SummaryWriter(log_dir=str(self.log_dir), max_queue=1)
+        if purge_step is not None and (
+            type(purge_step) is not int or purge_step < 0
+        ):
+            raise ValueError("TensorBoard purge_step must be a nonnegative integer")
+        self._writer = SummaryWriter(
+            log_dir=str(self.log_dir),
+            max_queue=1,
+            purge_step=purge_step,
+        )
         self._closed = False
 
     def write(self, metrics: Mapping[str, Any]) -> None:

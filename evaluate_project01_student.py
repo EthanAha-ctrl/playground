@@ -18,10 +18,15 @@ import matplotlib.pyplot as plt
 import numpy as np
 import sentencepiece as spm
 import torch
+from torch.utils.tensorboard import SummaryWriter
 
 from gguf_reader import GGUFReader
 from llama_cpp_gemma4_teacher import LlamaCppGemma4Teacher
 from preflight_project01_teacher_reasoning_prompts import load_special_student_ids
+from project01_eval_logits import (
+    full_vocab_distribution_metrics,
+    select_fixed_prompts,
+)
 from project01_frozen_vocabulary import load_frozen_teacher_embedding
 from project01_student_checkpoint import load_checkpoint_strict
 from project01_student_config import load_student_config
@@ -31,13 +36,12 @@ from project01_student_generation import (
     decode_visible_tokens,
     greedy_student_generation,
 )
-from project01_student_loss import direct_hidden_mse
+from project01_student_loss import TEACHER_LAYERS, direct_hidden_alignment
 from project01_student_model import build_student
-from train_project01_student import collect_teacher_targets
 
 
 FIXED_PROMPTS = Path("prompts/gemma4_26b_a4b_100.jsonl")
-DIRECT_HIDDEN_OBJECTIVE = "full_gemma_direct_hidden_mse_v1"
+DIRECT_HIDDEN_OBJECTIVE = "full_gemma_hidden_mse_cosine_v1"
 REQUIRED_METRIC_FIELDS = frozenset(
     {
         "step",
@@ -68,6 +72,13 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
         "prompt_id",
         "objective",
         "layer_hidden_mse",
+        "teacher_entropy",
+        "student_entropy",
+        "teacher_top1_id",
+        "teacher_top1_piece",
+        "student_top1_id",
+        "student_top1_piece",
+        "top1_agreement",
         "terminated",
         "stop_reason",
         "generated_token_ids",
@@ -77,6 +88,9 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
     }
     layer_values = {str(layer): [] for layer in range(1, 16)}
     generation_records: list[dict[str, Any]] = []
+    teacher_entropies: list[float] = []
+    student_entropies: list[float] = []
+    agreements: list[bool] = []
     for record_index, raw_record in enumerate(records):
         record = dict(raw_record)
         missing = required - set(record)
@@ -96,6 +110,29 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
             raise FloatingPointError(
                 f"evaluation record {record_index} reports non-finite tensors"
             )
+        teacher_entropy = float(record["teacher_entropy"])
+        student_entropy = float(record["student_entropy"])
+        if not math.isfinite(teacher_entropy) or not math.isfinite(student_entropy):
+            raise FloatingPointError(
+                f"evaluation record {record_index} contains non-finite entropy"
+            )
+        for field in ("teacher_top1_id", "student_top1_id"):
+            if type(record[field]) is not int or record[field] < 0 or record[field] >= 262_144:
+                raise ValueError(
+                    f"evaluation record {record_index} has invalid {field}"
+                )
+        if type(record["top1_agreement"]) is not bool:
+            raise TypeError(
+                f"evaluation record {record_index} top1_agreement must be Boolean"
+            )
+        expected_agreement = record["teacher_top1_id"] == record["student_top1_id"]
+        if record["top1_agreement"] != expected_agreement:
+            raise ValueError(
+                f"evaluation record {record_index} has inconsistent top-1 agreement"
+            )
+        teacher_entropies.append(teacher_entropy)
+        student_entropies.append(student_entropy)
+        agreements.append(record["top1_agreement"])
         if record["stop_reason"] not in {"eog", "context_exhausted"}:
             raise ValueError(
                 f"evaluation record {record_index} has invalid generation stop reason"
@@ -112,10 +149,17 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
                 "generated_token_ids": list(record["generated_token_ids"]),
                 "generated_text": str(record["generated_text"]),
                 "markers": list(record["markers"]),
+                "teacher_entropy": teacher_entropy,
+                "student_entropy": student_entropy,
+                "teacher_top1_id": record["teacher_top1_id"],
+                "teacher_top1_piece": str(record["teacher_top1_piece"]),
+                "student_top1_id": record["student_top1_id"],
+                "student_top1_piece": str(record["student_top1_piece"]),
+                "top1_agreement": record["top1_agreement"],
             }
         )
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "objective": DIRECT_HIDDEN_OBJECTIVE,
         "prompt_count": len(records),
         "layer_hidden_mse": {
@@ -128,6 +172,15 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
         ),
         "termination_rate": sum(bool(record["terminated"]) for record in records)
         / len(records),
+        "mean_teacher_entropy": _finite_mean(
+            teacher_entropies,
+            "mean teacher entropy",
+        ),
+        "mean_student_entropy": _finite_mean(
+            student_entropies,
+            "mean student entropy",
+        ),
+        "top1_agreement_rate": sum(agreements) / len(agreements),
         "non_finite_value_count": 0,
         "generation_records": generation_records,
     }
@@ -147,6 +200,32 @@ def write_report_atomic(path: Path, report: Mapping[str, Any]) -> None:
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temporary, path)
+
+
+def write_evaluation_tensorboard(
+    log_dir: Path,
+    report: Mapping[str, Any],
+    *,
+    global_eligible_tokens: int,
+) -> None:
+    if type(global_eligible_tokens) is not int or global_eligible_tokens < 0:
+        raise ValueError("evaluation TensorBoard token step must be a nonnegative integer")
+    fields = {
+        "eval/teacher_entropy": report.get("mean_teacher_entropy"),
+        "eval/student_entropy": report.get("mean_student_entropy"),
+        "eval/top1_agreement": report.get("top1_agreement_rate"),
+    }
+    if any(
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(float(value))
+        for value in fields.values()
+    ):
+        raise FloatingPointError("evaluation TensorBoard metrics are missing or non-finite")
+    with SummaryWriter(log_dir=str(Path(log_dir)), max_queue=1) as writer:
+        for tag, value in fields.items():
+            writer.add_scalar(tag, float(value), global_eligible_tokens)
+        writer.flush()
 
 
 def _read_metrics(path: Path) -> list[dict[str, Any]]:
@@ -176,7 +255,7 @@ def render_summary_png(
     if evaluation_report.get("objective") != DIRECT_HIDDEN_OBJECTIVE:
         raise ValueError("evaluation report must declare direct full-width hidden MSE")
     tokens = np.asarray([row["global_eligible_tokens"] for row in rows], dtype=np.float64)
-    fig, axes = plt.subplots(2, 3, figsize=(16, 9), constrained_layout=True)
+    fig, axes = plt.subplots(2, 4, figsize=(20, 9), constrained_layout=True)
     panels = (
         ("Direct hidden MSE", ("total_loss", "hidden_mse")),
         ("Learning rate", ("learning_rate",)),
@@ -195,6 +274,17 @@ def render_summary_png(
     axes.flat[5].bar(range(1, 16), [layer_report[str(layer)] for layer in range(1, 16)])
     axes.flat[5].set_title("Prompt hidden MSE by layer")
     axes.flat[5].set_xlabel("student layer")
+    axes.flat[6].bar(
+        ("teacher", "student"),
+        (
+            evaluation_report["mean_teacher_entropy"],
+            evaluation_report["mean_student_entropy"],
+        ),
+    )
+    axes.flat[6].set_title("Final-position entropy")
+    axes.flat[7].bar(("top-1 agreement",), (evaluation_report["top1_agreement_rate"],))
+    axes.flat[7].set_ylim(0.0, 1.0)
+    axes.flat[7].set_title("Teacher/student top-1")
     output_path = Path(output_path)
     if output_path.exists():
         raise FileExistsError(f"refusing to overwrite summary PNG: {output_path}")
@@ -212,11 +302,13 @@ def _load_prompts(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+@torch.inference_mode()
 def run_evaluation(
     config_path: Path,
     checkpoint_path: Path,
     metrics_path: Path,
     output_dir: Path,
+    prompt_ids: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     config = load_student_config(config_path)
     raw_checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
@@ -251,22 +343,42 @@ def run_evaluation(
         n_ubatch=512,
         n_seq_max=1,
     ) as teacher:
-        for prompt in _load_prompts(FIXED_PROMPTS):
-            prompt_ids = build_out_of_box_prompt_ids(
+        prompts = select_fixed_prompts(_load_prompts(FIXED_PROMPTS), prompt_ids)
+        for prompt in prompts:
+            prompt_token_ids = build_out_of_box_prompt_ids(
                 tokenizer,
                 prompt["prompt"],
                 chat_template_source=chat_template,
             )
-            sequence = LogicalSequence.from_identity_ids(prompt_ids)
+            sequence = LogicalSequence.from_identity_ids(prompt_token_ids)
             batch = pack_student_batch(
                 [sequence],
                 phase="structured",
-                remaining_eligible_budget=len(prompt_ids),
+                remaining_eligible_budget=len(prompt_token_ids),
             ).to("cuda:0")
-            targets = collect_teacher_targets(teacher, batch)
+            teacher_buffers = teacher.distillation_buffers_for_tokens(
+                prompt_token_ids,
+                hidden_layer_numbers=TEACHER_LAYERS,
+            )
+            teacher_hidden = {
+                layer: teacher_buffers.hidden_states[layer].squeeze(0)
+                for layer in TEACHER_LAYERS
+            }
             output = student(batch.student_ids, batch.attention_metadata, return_logits=False)
-            losses = direct_hidden_mse(targets.hidden, output.layer_hidden, batch.valid_loss_mask)
-            generation = greedy_student_generation(student, prompt_ids, tokenizer)
+            losses = direct_hidden_alignment(
+                teacher_hidden,
+                output.layer_hidden,
+                batch.valid_loss_mask,
+            )
+            teacher_distribution = full_vocab_distribution_metrics(
+                teacher_hidden[30][-1],
+                frozen,
+            )
+            student_distribution = full_vocab_distribution_metrics(
+                output.final_hidden[-1].float(),
+                frozen,
+            )
+            generation = greedy_student_generation(student, prompt_token_ids, tokenizer)
             pieces = [tokenizer.id_to_piece(token_id) for token_id in generation.generated_ids]
             records.append(
                 {
@@ -274,8 +386,21 @@ def run_evaluation(
                     "objective": config.hidden_objective,
                     "layer_hidden_mse": {
                         str(layer): float(value.detach().item())
-                        for layer, value in enumerate(losses.per_layer, start=1)
+                        for layer, value in enumerate(losses.per_layer_mse, start=1)
                     },
+                    "teacher_entropy": teacher_distribution.entropy,
+                    "student_entropy": student_distribution.entropy,
+                    "teacher_top1_id": teacher_distribution.top1_id,
+                    "teacher_top1_piece": tokenizer.id_to_piece(
+                        teacher_distribution.top1_id
+                    ),
+                    "student_top1_id": student_distribution.top1_id,
+                    "student_top1_piece": tokenizer.id_to_piece(
+                        student_distribution.top1_id
+                    ),
+                    "top1_agreement": (
+                        teacher_distribution.top1_id == student_distribution.top1_id
+                    ),
                     "terminated": generation.stop_reason == "eog",
                     "stop_reason": generation.stop_reason,
                     "generated_token_ids": list(generation.generated_ids),
@@ -290,9 +415,25 @@ def run_evaluation(
                     "non_finite_count": 0,
                 }
             )
+            del (
+                generation,
+                student_distribution,
+                teacher_distribution,
+                losses,
+                output,
+                teacher_hidden,
+                teacher_buffers,
+                batch,
+                sequence,
+            )
     report = build_evaluation_report(records)
     write_report_atomic(output_dir / "report.json", report)
     render_summary_png(metrics_path, report, output_dir / "summary.png")
+    write_evaluation_tensorboard(
+        output_dir / "tensorboard",
+        report,
+        global_eligible_tokens=checkpoint.cursor.global_eligible_tokens,
+    )
     return report
 
 
@@ -302,8 +443,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--metrics", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--prompt-id", type=int, action="append")
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
-    report = run_evaluation(args.profile, args.checkpoint, args.metrics, args.output_dir)
+    report = run_evaluation(
+        args.profile,
+        args.checkpoint,
+        args.metrics,
+        args.output_dir,
+        prompt_ids=args.prompt_id,
+    )
     print(json.dumps(report, indent=2, sort_keys=True), flush=True)
     return 0
 

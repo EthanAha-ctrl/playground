@@ -119,6 +119,76 @@ class RawSequenceTests(unittest.TestCase):
 
 
 class StructuredChatStreamTests(unittest.TestCase):
+    @staticmethod
+    def _valid_rows(count: int) -> list[dict[str, object]]:
+        return [
+            {
+                "conversations": [
+                    {"role": "user", "content": f"Question {index}"},
+                    {"role": "assistant", "content": f"Answer {index}"},
+                ]
+            }
+            for index in range(count)
+        ]
+
+    def test_resume_cursor_yields_only_later_physical_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, self._valid_rows(4))
+            stream = StructuredChatTrainingStream(
+                path,
+                FakeGemmaTokenizer(),
+                STRUCTURED_TEMPLATE,
+                required_eligible_positions=1,
+                start_after_physical_row=1,
+            )
+            sequences = list(stream)
+
+        self.assertEqual([sequence.physical_row for sequence in sequences], [2])
+
+    def test_default_resume_cursor_preserves_first_physical_row(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, self._valid_rows(2))
+            sequences = list(
+                StructuredChatTrainingStream(
+                    path,
+                    FakeGemmaTokenizer(),
+                    STRUCTURED_TEMPLATE,
+                    required_eligible_positions=1,
+                )
+            )
+
+        self.assertEqual([sequence.physical_row for sequence in sequences], [0])
+
+    def test_resume_cursor_type_and_range_fail_loudly(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, self._valid_rows(2))
+            for invalid in (True, 1.5, -2):
+                with self.assertRaisesRegex((TypeError, ValueError), "resume cursor"):
+                    StructuredChatTrainingStream(
+                        path,
+                        FakeGemmaTokenizer(),
+                        STRUCTURED_TEMPLATE,
+                        required_eligible_positions=1,
+                        start_after_physical_row=invalid,
+                    )
+
+    def test_resume_cursor_beyond_eof_fails_loudly(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, self._valid_rows(2))
+            stream = StructuredChatTrainingStream(
+                path,
+                FakeGemmaTokenizer(),
+                STRUCTURED_TEMPLATE,
+                required_eligible_positions=1,
+                start_after_physical_row=7,
+            )
+            with self.assertRaisesRegex(RuntimeError, "resume cursor 7.*outside"):
+                list(stream)
+
     def test_multiturn_is_identity_encoded_without_reasoning_and_all_positions_train(self) -> None:
         rows = [
             {

@@ -10,6 +10,7 @@ from pathlib import Path
 from evaluate_project01_student import (
     build_evaluation_report,
     render_summary_png,
+    write_evaluation_tensorboard,
     write_report_atomic,
 )
 
@@ -18,8 +19,15 @@ def fake_records() -> list[dict[str, object]]:
     return [
         {
             "prompt_id": index,
-            "objective": "full_gemma_direct_hidden_mse_v1",
+            "objective": "full_gemma_hidden_mse_cosine_v1",
             "layer_hidden_mse": {str(layer): 1.0 + layer / 100 for layer in range(1, 16)},
+            "teacher_entropy": 2.0 + index / 10,
+            "student_entropy": 3.0 + index / 10,
+            "teacher_top1_id": 100 + index,
+            "teacher_top1_piece": f"teacher-{index}",
+            "student_top1_id": 100 + index if index % 2 == 0 else 200 + index,
+            "student_top1_piece": f"student-{index}",
+            "top1_agreement": index % 2 == 0,
             "terminated": index % 2 == 0,
             "stop_reason": "eog" if index % 2 == 0 else "context_exhausted",
             "generated_token_ids": [2, 3, 4],
@@ -32,6 +40,26 @@ def fake_records() -> list[dict[str, object]]:
 
 
 class EvaluationReportTests(unittest.TestCase):
+    def test_evaluation_tensorboard_writes_entropy_and_top1_at_checkpoint_tokens(self) -> None:
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+        with tempfile.TemporaryDirectory() as temporary:
+            log_dir = Path(temporary) / "tensorboard"
+            report = build_evaluation_report(fake_records())
+            write_evaluation_tensorboard(log_dir, report, global_eligible_tokens=20_000_000)
+            accumulator = EventAccumulator(str(log_dir)).Reload()
+
+        expected = {
+            "eval/teacher_entropy": 2.2,
+            "eval/student_entropy": 3.2,
+            "eval/top1_agreement": 1 / 3,
+        }
+        self.assertEqual(set(accumulator.Tags()["scalars"]), set(expected))
+        for tag, value in expected.items():
+            event = accumulator.Scalars(tag)[0]
+            self.assertEqual(event.step, 20_000_000)
+            self.assertAlmostEqual(event.value, value, places=6)
+
     def test_report_requires_direct_hidden_and_generation_sections(self) -> None:
         report = build_evaluation_report(fake_records())
         self.assertTrue(
@@ -43,6 +71,9 @@ class EvaluationReportTests(unittest.TestCase):
             }.issubset(report)
         )
         self.assertEqual(report["prompt_count"], 3)
+        self.assertAlmostEqual(report["mean_teacher_entropy"], 2.2)
+        self.assertAlmostEqual(report["mean_student_entropy"], 3.2)
+        self.assertAlmostEqual(report["top1_agreement_rate"], 1 / 3)
         self.assertAlmostEqual(report["termination_rate"], 1 / 3)
         self.assertEqual(
             [record["stop_reason"] for record in report["generation_records"]],
@@ -67,10 +98,12 @@ class EvaluationReportTests(unittest.TestCase):
                 row = {
                     "step": step,
                     "phase": phase,
-                    "objective": "full_gemma_direct_hidden_mse_v1",
+                    "objective": "full_gemma_hidden_mse_cosine_v1",
                     "global_eligible_tokens": step * 10,
                     "total_loss": 2.0,
                     "hidden_mse": 2.1,
+                    "hidden_cosine_loss": 0.4,
+                    "hidden_cosine_similarity": 0.6,
                     "learning_rate": 3e-4,
                     "gradient_norm": 0.5,
                     "tokens_per_second": 100.0,
@@ -100,7 +133,7 @@ class EvaluationReportTests(unittest.TestCase):
             rows = [
                 {
                     **common,
-                    "objective": "full_gemma_direct_hidden_mse_v1",
+                    "objective": "full_gemma_hidden_mse_cosine_v1",
                     "hidden_mse": 2.1,
                     **{f"hidden_layer_{layer}_mse": 2.0 for layer in range(1, 16)},
                 },

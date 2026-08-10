@@ -12,11 +12,68 @@ from run_project01_student_100m import (
     PHASE1_STAGES,
     STAGES,
     build_stage_commands,
+    parse_cli,
     run_controller,
 )
 
 
 class ControllerTests(unittest.TestCase):
+    def test_resume_checkpoint_is_forwarded_only_to_short_stage(self) -> None:
+        checkpoint = Path("artifacts/project01/run/checkpoints/short-rolling.pt")
+        commands = build_stage_commands(
+            profile=Path("configs/project01_student_100m.json"),
+            gate_report=Path("reports/gate.json"),
+            output_dir=Path("artifacts/project01/run"),
+            resume_checkpoint=checkpoint,
+        )
+        self.assertEqual(
+            commands["short-distill"][commands["short-distill"].index("--resume-checkpoint") + 1],
+            str(checkpoint),
+        )
+        for stage in H100_STAGES:
+            self.assertNotIn("--resume-checkpoint", commands[stage])
+
+    def test_controller_resume_accepts_existing_directory_and_interrupted_child(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir = Path(temporary) / "run"
+            checkpoint = output_dir / "checkpoints" / "short-rolling.pt"
+            checkpoint.parent.mkdir(parents=True)
+            checkpoint.write_bytes(b"checkpoint")
+            (output_dir / "metrics.jsonl").write_text("{}\n", encoding="utf-8")
+
+            def command_runner(command: list[str]) -> subprocess.CompletedProcess[str]:
+                self.assertIn("--resume-checkpoint", command)
+                (output_dir / "short_distill_interrupted_report.json").write_text(
+                    '{"status":"interrupted"}\n',
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(command, 130, stdout="", stderr="")
+
+            report = run_controller(
+                profile=Path("configs/project01_student_100m.json"),
+                gate_report=Path("reports/gate.json"),
+                output_dir=output_dir,
+                resume_checkpoint=checkpoint,
+                command_runner=command_runner,
+                stage_validator=lambda *_: None,
+                gpu_release_checker=lambda: None,
+            )
+
+        self.assertEqual(report["status"], "interrupted")
+        self.assertEqual(report["completed_stages"], [])
+
+    def test_controller_cli_resume_conflicts_with_h100_modes(self) -> None:
+        common = [
+            "--profile", "configs/project01_student_100m.json",
+            "--gate-report", "reports/gate.json",
+            "--output-dir", "artifacts/project01/run",
+            "--resume-checkpoint", "artifacts/project01/run/checkpoints/short-rolling.pt",
+        ]
+        parsed = parse_cli(common)
+        self.assertEqual(parsed.resume_checkpoint.name, "short-rolling.pt")
+        with self.assertRaisesRegex(ValueError, "resume"):
+            parse_cli(common + ["--include-deferred-h100-stages"])
+
     def test_commands_use_fixed_venv_python_and_stage_order(self) -> None:
         commands = build_stage_commands(
             profile=Path("configs/project01_student_100m.json"),

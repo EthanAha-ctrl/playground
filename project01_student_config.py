@@ -231,7 +231,7 @@ def load_student_config(path: Path) -> Project01StudentConfig:
     hidden_objective = str(loss_payload["hidden_objective"])
     _require_exact(
         hidden_objective,
-        "full_gemma_direct_hidden_mse_v1",
+        "full_gemma_hidden_mse_cosine_v1",
         "loss.hidden_objective",
     )
     return Project01StudentConfig(

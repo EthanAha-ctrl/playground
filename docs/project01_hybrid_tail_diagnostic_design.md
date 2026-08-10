@@ -1,7 +1,7 @@
 # Project01 Student-Prefix / Teacher-Tail Hybrid Diagnostic
 
 Date: 2026-08-10
-Status: approved design; implementation pending
+Status: implemented; failed on student hidden14; tail-only training halted
 
 ## 1. Purpose
 
@@ -128,3 +128,20 @@ student's shared-only two-block tail.
 If the hybrid produces repeated special tokens, empty output, unreadable text, or unrelated answers,
 Project01 does not start tail-only retraining. Investigation returns to student hidden14 alignment,
 the hidden-MSE objective, the exact injection boundary, and the generation path.
+
+## 8. Result
+
+The CUDA intervention positive control passed on the first fixed prompt. Normal teacher inference
+selected token ID `818`; replacing teacher layer 28 output with the teacher's own captured layer-28
+hidden state through the new intervention API also selected token ID `818`.
+
+Replacing teacher layer 28 output with completed student hidden14 then produced token ID `101`
+(`<channel|>`) for 291 consecutive autoregressive positions. The run was manually interrupted
+because the repeated-special-token failure criterion was already satisfied; running to the 128K
+context limit or repeating the same collapse over the remaining prompts would only consume GPU
+time.
+
+The intervention path is therefore not the source of the collapse. Tail-only retraining is halted.
+The replacement training objective is `0.5 * raw MSE + 0.5 * (1 - cosine similarity)` over all
+matched layers and valid positions. The complete current student is randomly initialized and
+trained uniformly; the teacher-faithful dual-block tail remains in the architecture.

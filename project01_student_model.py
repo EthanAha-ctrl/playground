@@ -349,6 +349,39 @@ class Project01Block(nn.Module):
         return (x + self.post_ffn_norm(ffn_output)) * self.layer_output_scale
 
 
+class TeacherFaithfulTailBlock(nn.Module):
+    """Gemma 4 block with the routed branch removed after the shared-path norms."""
+
+    def __init__(
+        self,
+        architecture: StudentArchitecture,
+        *,
+        attention_kind: str,
+        attention_impl: AttentionImpl,
+    ) -> None:
+        super().__init__()
+        self.attention_kind = attention_kind
+        self.pre_attention_norm = RMSNorm(architecture.hidden_size)
+        self.attention = Project01Attention(
+            architecture,
+            attention_kind=attention_kind,
+            attention_impl=attention_impl,
+        )
+        self.post_attention_norm = RMSNorm(architecture.hidden_size)
+        self.pre_ffn_norm = RMSNorm(architecture.hidden_size)
+        self.ffn = GatedFFN(architecture)
+        self.shared_post_ffn_norm = RMSNorm(architecture.hidden_size)
+        self.combined_post_ffn_norm = RMSNorm(architecture.hidden_size)
+        self.layer_output_scale = nn.Parameter(torch.ones((), dtype=torch.bfloat16))
+
+    def forward(self, x: torch.Tensor, metadata: VarlenAttentionMetadata) -> torch.Tensor:
+        attention_output = self.attention(self.pre_attention_norm(x), metadata)
+        x = x + self.post_attention_norm(attention_output)
+        shared_output = self.ffn(self.pre_ffn_norm(x))
+        shared_output = self.shared_post_ffn_norm(shared_output)
+        return (x + self.combined_post_ffn_norm(shared_output)) * self.layer_output_scale
+
+
 class Project01Student(nn.Module):
     def __init__(
         self,
@@ -364,6 +397,7 @@ class Project01Student(nn.Module):
         pattern = (["sliding", "sliding", "full"] * 5)[: architecture.layers]
         if len(pattern) != architecture.layers:
             raise ValueError("student architecture cannot exceed the 15-layer teacher pull-down")
+        prefix_pattern = pattern[:-1] if architecture.layers == 15 else pattern
         self.blocks = nn.ModuleList(
             Project01Block(
                 architecture,
@@ -372,7 +406,17 @@ class Project01Student(nn.Module):
                     full_attention_impl if kind == "full" else sliding_attention_impl
                 ),
             )
-            for kind in pattern
+            for kind in prefix_pattern
+        )
+        self.tail_blocks = nn.ModuleList(
+            TeacherFaithfulTailBlock(
+                architecture,
+                attention_kind=kind,
+                attention_impl=(
+                    full_attention_impl if kind == "full" else sliding_attention_impl
+                ),
+            )
+            for kind in (("sliding", "full") if architecture.layers == 15 else ())
         )
         self.final_norm = RMSNorm(architecture.hidden_size)
         self.reset_parameters()
@@ -381,7 +425,7 @@ class Project01Student(nn.Module):
         std = 0.5 / math.sqrt(self.architecture.hidden_size)
         bound = math.sqrt(3.0) * std
         with torch.no_grad():
-            for block in self.blocks:
+            for block in (*self.blocks, *self.tail_blocks):
                 for projection in (
                     block.attention.q_proj,
                     block.attention.k_proj,
@@ -393,6 +437,46 @@ class Project01Student(nn.Module):
                     nn.init.uniform_(projection.weight, -bound, bound)
                 nn.init.zeros_(block.ffn.down.weight)
                 block.layer_output_scale.fill_(1.0)
+
+    def freeze_prefix_for_tail_retraining(self) -> None:
+        if self.architecture.layers != 15 or len(self.blocks) != 14 or len(self.tail_blocks) != 2:
+            raise RuntimeError("tail retraining requires 14 prefix blocks and two tail blocks")
+        for block in self.blocks:
+            block.requires_grad_(False)
+        for block in self.tail_blocks:
+            block.requires_grad_(True)
+        self.final_norm.requires_grad_(True)
+        frozen_prefix = [
+            parameter.requires_grad
+            for block in self.blocks
+            for parameter in block.parameters()
+        ]
+        trainable_tail = [
+            parameter.requires_grad
+            for module in (*self.tail_blocks, self.final_norm)
+            for parameter in module.parameters()
+        ]
+        if not frozen_prefix or any(frozen_prefix):
+            raise RuntimeError("student prefix freeze did not cover every prefix parameter")
+        if not trainable_tail or not all(trainable_tail):
+            raise RuntimeError("student tail freeze left a tail parameter non-trainable")
+
+    def forward_prefix14(
+        self,
+        input_ids: torch.Tensor,
+        attention_metadata: VarlenAttentionMetadata,
+    ) -> torch.Tensor:
+        if self.architecture.layers != 15 or len(self.blocks) != 14:
+            raise RuntimeError("prefix14 forward requires exactly 14 student prefix blocks")
+        if input_ids.ndim != 1 or input_ids.dtype != torch.long:
+            raise TypeError("input_ids must be one-dimensional int64")
+        attention_metadata.validate_for_model_forward(input_ids.numel())
+        if input_ids.numel() > self.architecture.max_physical_tokens:
+            raise ValueError("student physical batch exceeds 131072 tokens")
+        hidden = self.embedding(input_ids) * math.sqrt(self.architecture.hidden_size)
+        for block in self.blocks:
+            hidden = block(hidden, attention_metadata)
+        return hidden
 
     def forward(
         self,
@@ -421,6 +505,16 @@ class Project01Student(nn.Module):
                 x = block(x, attention_metadata)
             if layer_number < self.architecture.layers:
                 layer_hidden[layer_number] = x
+        for block in self.tail_blocks:
+            if activation_checkpointing and torch.is_grad_enabled():
+                x = checkpoint(
+                    block,
+                    x,
+                    attention_metadata,
+                    use_reentrant=False,
+                )
+            else:
+                x = block(x, attention_metadata)
         x = self.final_norm(x)
         layer_hidden[self.architecture.layers] = x
         logits = None

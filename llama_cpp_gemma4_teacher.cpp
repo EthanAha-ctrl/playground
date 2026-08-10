@@ -52,6 +52,14 @@ struct project01_llama_teacher {
         std::string error;
     } hidden_capture;
 
+    struct hidden_injection_state {
+        bool active = false;
+        const void * cuda_input = nullptr;
+        int32_t expected_tokens = 0;
+        int32_t copied_tokens = 0;
+        std::string error;
+    } hidden_injection;
+
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
     const llama_vocab * vocab = nullptr;
@@ -66,6 +74,8 @@ struct project01_llama_teacher {
     int32_t hidden_next_position = 0;
     bool hidden_batch_stream_active = false;
     std::vector<int32_t> hidden_batch_next_positions;
+    bool hybrid_stream_active = false;
+    int32_t hybrid_next_position = 0;
 
     ~project01_llama_teacher() {
         if (ctx != nullptr) {
@@ -113,23 +123,93 @@ bool hidden_capture_fail(project01_llama_teacher * teacher, const std::string & 
     return false;
 }
 
+bool hidden_injection_fail(project01_llama_teacher * teacher, const std::string & message) {
+    teacher->hidden_injection.error = message;
+    return false;
+}
+
 bool hidden_eval_callback(ggml_tensor * tensor, bool ask, void * user_data) {
     auto * teacher = static_cast<project01_llama_teacher *>(user_data);
-    if (teacher == nullptr || !teacher->hidden_capture.active) {
+    if (teacher == nullptr) {
         return false;
     }
 
     const int32_t layer_number = hidden_layer_number_for_tensor(teacher, tensor->name);
+    const bool inject = teacher->hidden_injection.active && layer_number == 28;
     auto target_it = std::find_if(
         teacher->hidden_capture.targets.begin(),
         teacher->hidden_capture.targets.end(),
         [layer_number](const project01_llama_teacher::hidden_target & target) {
             return target.layer_number == layer_number;
         });
-    if (target_it == teacher->hidden_capture.targets.end()) {
+    const bool capture = teacher->hidden_capture.active
+        && target_it != teacher->hidden_capture.targets.end();
+    if (!inject && !capture) {
         return false;
     }
     if (ask) {
+        return true;
+    }
+    if (inject) {
+        auto & injection = teacher->hidden_injection;
+        if (!injection.error.empty()) {
+            return false;
+        }
+        if (tensor->type != GGML_TYPE_F32) {
+            return hidden_injection_fail(
+                teacher,
+                "teacher layer 28 injection tensor must be F32, got "
+                    + std::string(ggml_type_name(tensor->type)));
+        }
+        if (!ggml_is_contiguous(tensor)) {
+            return hidden_injection_fail(teacher, "teacher layer 28 injection tensor is not contiguous");
+        }
+        if (tensor->ne[0] != teacher->hidden_size || tensor->ne[2] != 1 || tensor->ne[3] != 1) {
+            return hidden_injection_fail(teacher, "teacher layer 28 injection tensor has unexpected shape");
+        }
+        if (tensor->buffer == nullptr || tensor->data == nullptr) {
+            return hidden_injection_fail(teacher, "teacher layer 28 injection tensor has no backend buffer");
+        }
+        const int64_t rows = tensor->ne[1];
+        if (rows <= 0 || injection.copied_tokens + rows > injection.expected_tokens) {
+            return hidden_injection_fail(teacher, "teacher layer 28 injection rows exceed supplied input");
+        }
+        const size_t row_bytes = (size_t) teacher->hidden_size * sizeof(float);
+        const char * source = static_cast<const char *>(injection.cuda_input)
+            + (size_t) injection.copied_tokens * row_bytes;
+        cudaPointerAttributes source_attributes{};
+        cudaPointerAttributes destination_attributes{};
+        cudaError_t cuda_status = cudaPointerGetAttributes(&source_attributes, source);
+        if (cuda_status != cudaSuccess || source_attributes.type != cudaMemoryTypeDevice) {
+            return hidden_injection_fail(
+                teacher,
+                "student layer 14 injection source is not CUDA device memory: "
+                    + std::string(cudaGetErrorString(cuda_status)));
+        }
+        cuda_status = cudaPointerGetAttributes(&destination_attributes, tensor->data);
+        if (cuda_status != cudaSuccess || destination_attributes.type != cudaMemoryTypeDevice) {
+            return hidden_injection_fail(
+                teacher,
+                "teacher layer 28 injection destination is not CUDA device memory: "
+                    + std::string(cudaGetErrorString(cuda_status)));
+        }
+        if (source_attributes.device != destination_attributes.device) {
+            return hidden_injection_fail(
+                teacher,
+                "student layer 14 and teacher layer 28 injection use different CUDA devices");
+        }
+        cuda_status = cudaMemcpy(
+            tensor->data,
+            source,
+            (size_t) rows * row_bytes,
+            cudaMemcpyDeviceToDevice);
+        if (cuda_status != cudaSuccess) {
+            return hidden_injection_fail(
+                teacher,
+                "student-to-teacher layer 28 CUDA copy failed: "
+                    + std::string(cudaGetErrorString(cuda_status)));
+        }
+        injection.copied_tokens += (int32_t) rows;
         return true;
     }
     if (!teacher->hidden_capture.error.empty()) {
@@ -273,6 +353,7 @@ int32_t execute_hidden_batch(
     } batch_guard{batch};
 
     auto & capture = teacher->hidden_capture;
+    teacher->hybrid_stream_active = false;
     if (capture.active) {
         return fail("a teacher hidden capture is already active");
     }
@@ -328,6 +409,57 @@ int32_t execute_hidden_batch(
                     + " copied " + std::to_string(target.copied_tokens)
                     + " of " + std::to_string(batch.n_tokens) + " tokens");
         }
+    }
+    return 0;
+}
+
+int32_t execute_hybrid_batch(
+        project01_llama_teacher * teacher,
+        llama_batch batch,
+        bool clear_kv,
+        const void * cuda_layer28_input) {
+    struct batch_scope {
+        llama_batch & batch;
+        ~batch_scope() {
+            llama_batch_free(batch);
+        }
+    } batch_guard{batch};
+
+    if (teacher->hidden_capture.active || teacher->hidden_injection.active) {
+        return fail("a teacher hidden callback operation is already active");
+    }
+    if (cuda_layer28_input == nullptr) {
+        return fail("student layer 14 CUDA injection pointer is null");
+    }
+    auto & injection = teacher->hidden_injection;
+    injection.active = true;
+    injection.cuda_input = cuda_layer28_input;
+    injection.expected_tokens = batch.n_tokens;
+    injection.copied_tokens = 0;
+    injection.error.clear();
+    struct injection_scope {
+        project01_llama_teacher::hidden_injection_state & state;
+        ~injection_scope() {
+            state.active = false;
+            state.cuda_input = nullptr;
+        }
+    } injection_guard{injection};
+
+    if (clear_kv) {
+        llama_memory_clear(llama_get_memory(teacher->ctx), true);
+    }
+    const int32_t decode_rc = llama_decode(teacher->ctx, batch);
+    llama_synchronize(teacher->ctx);
+    if (!injection.error.empty()) {
+        return fail(injection.error);
+    }
+    if (decode_rc != 0) {
+        return fail("hybrid llama_decode failed with code " + std::to_string(decode_rc));
+    }
+    if (injection.copied_tokens != injection.expected_tokens) {
+        return fail(
+            "hybrid layer 28 injection copied " + std::to_string(injection.copied_tokens)
+                + " of " + std::to_string(injection.expected_tokens) + " tokens");
     }
     return 0;
 }
@@ -707,6 +839,119 @@ int32_t project01_llama_teacher_hidden_cuda_batch_chunk(
     }
 }
 
+int32_t project01_llama_teacher_hybrid_prefill_argmax(
+        project01_llama_teacher * teacher,
+        const int32_t * tokens,
+        int32_t n_tokens,
+        const void * cuda_layer28_input,
+        int32_t * next_token_out) {
+    try {
+        g_last_error.clear();
+        validate_teacher(teacher);
+        if (tokens == nullptr || n_tokens <= 0) {
+            return fail("hybrid prefill tokens must be non-null and non-empty");
+        }
+        if (cuda_layer28_input == nullptr || next_token_out == nullptr) {
+            return fail("hybrid prefill injection and output pointers must be non-null");
+        }
+        if (n_tokens > teacher->n_ctx || n_tokens > teacher->n_batch) {
+            return fail("hybrid prefill token count exceeds llama.cpp context or batch capacity");
+        }
+        teacher->hidden_stream_active = false;
+        teacher->hidden_batch_stream_active = false;
+        teacher->hybrid_stream_active = false;
+        llama_batch batch = make_prefill_batch(tokens, n_tokens, teacher->vocab_size);
+        for (int32_t index = 0; index < n_tokens; ++index) {
+            batch.logits[index] = index == n_tokens - 1 ? 1 : 0;
+        }
+        const int32_t rc = execute_hybrid_batch(
+            teacher,
+            batch,
+            true,
+            cuda_layer28_input);
+        if (rc != 0) {
+            teacher->hybrid_stream_active = false;
+            return rc;
+        }
+        const float * logits = llama_get_logits_ith(teacher->ctx, n_tokens - 1);
+        if (logits == nullptr) {
+            return fail("hybrid prefill returned null final logits");
+        }
+        *next_token_out = greedy_argmax(logits, teacher->vocab_size);
+        teacher->hybrid_stream_active = true;
+        teacher->hybrid_next_position = n_tokens;
+        return 0;
+    } catch (const std::exception & ex) {
+        if (teacher != nullptr) {
+            teacher->hidden_injection.active = false;
+            teacher->hybrid_stream_active = false;
+        }
+        return fail(ex.what());
+    } catch (...) {
+        if (teacher != nullptr) {
+            teacher->hidden_injection.active = false;
+            teacher->hybrid_stream_active = false;
+        }
+        return fail("unknown exception during hybrid prefill");
+    }
+}
+
+int32_t project01_llama_teacher_hybrid_decode_argmax(
+        project01_llama_teacher * teacher,
+        int32_t token,
+        int32_t position,
+        const void * cuda_layer28_input,
+        int32_t * next_token_out) {
+    try {
+        g_last_error.clear();
+        validate_teacher(teacher);
+        if (token < 0 || token >= teacher->vocab_size) {
+            return fail("hybrid decode token id is out of range");
+        }
+        if (cuda_layer28_input == nullptr || next_token_out == nullptr) {
+            return fail("hybrid decode injection and output pointers must be non-null");
+        }
+        if (!teacher->hybrid_stream_active) {
+            return fail("hybrid decode has no active prefill KV stream");
+        }
+        if (position != teacher->hybrid_next_position || position >= teacher->n_ctx) {
+            return fail(
+                "hybrid decode position is discontinuous: expected "
+                    + std::to_string(teacher->hybrid_next_position)
+                    + ", got " + std::to_string(position));
+        }
+        llama_batch batch = make_decode_batch(token, position, teacher->vocab_size);
+        const int32_t rc = execute_hybrid_batch(
+            teacher,
+            batch,
+            false,
+            cuda_layer28_input);
+        if (rc != 0) {
+            teacher->hybrid_stream_active = false;
+            return rc;
+        }
+        const float * logits = llama_get_logits_ith(teacher->ctx, 0);
+        if (logits == nullptr) {
+            return fail("hybrid decode returned null logits");
+        }
+        *next_token_out = greedy_argmax(logits, teacher->vocab_size);
+        teacher->hybrid_next_position = position + 1;
+        return 0;
+    } catch (const std::exception & ex) {
+        if (teacher != nullptr) {
+            teacher->hidden_injection.active = false;
+            teacher->hybrid_stream_active = false;
+        }
+        return fail(ex.what());
+    } catch (...) {
+        if (teacher != nullptr) {
+            teacher->hidden_injection.active = false;
+            teacher->hybrid_stream_active = false;
+        }
+        return fail("unknown exception during hybrid decode");
+    }
+}
+
 int32_t project01_llama_teacher_generation_gate(
         project01_llama_teacher * teacher,
         const int32_t * tokens,
@@ -741,6 +986,7 @@ int32_t project01_llama_teacher_generation_gate(
         }
 
         teacher->hidden_stream_active = false;
+        teacher->hybrid_stream_active = false;
         llama_memory_clear(llama_get_memory(teacher->ctx), true);
 
         llama_batch prompt_batch = make_prefill_batch(tokens, n_tokens, teacher->vocab_size);
@@ -849,6 +1095,7 @@ int32_t project01_llama_teacher_generate(
         *generated_count_out = 0;
         *stopped_on_eog_out = false;
         teacher->hidden_stream_active = false;
+        teacher->hybrid_stream_active = false;
         llama_memory_clear(llama_get_memory(teacher->ctx), true);
 
         llama_batch prompt_batch = make_prefill_batch(tokens, n_tokens, teacher->vocab_size);

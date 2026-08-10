@@ -43,10 +43,11 @@ def build_stage_commands(
     profile: Path,
     gate_report: Path,
     output_dir: Path,
+    resume_checkpoint: Path | None = None,
 ) -> dict[str, list[str]]:
     if not VENV_PYTHON.is_file():
         raise FileNotFoundError(f"fixed Project01 Python is missing: {VENV_PYTHON}")
-    return {
+    commands = {
         stage: [
             str(VENV_PYTHON),
             "train_project01_student.py",
@@ -61,6 +62,11 @@ def build_stage_commands(
         ]
         for stage in STAGES
     }
+    if resume_checkpoint is not None:
+        commands["short-distill"].extend(
+            ["--resume-checkpoint", str(Path(resume_checkpoint))]
+        )
+    return commands
 
 
 def _run_child(command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -121,6 +127,7 @@ def run_controller(
     stage_validator: Callable[[str, Path], None] = _validate_stage_artifact,
     gpu_release_checker: Callable[[], None] = _verify_gpu_released,
     stages: Sequence[str] = PHASE1_STAGES,
+    resume_checkpoint: Path | None = None,
 ) -> dict[str, Any]:
     selected_stages = tuple(stages)
     if not selected_stages or any(stage not in STAGES for stage in selected_stages):
@@ -130,7 +137,18 @@ def run_controller(
             "Project01 stages must be Phase 1, deferred H100 continuation, or all stages"
         )
     output_dir = Path(output_dir)
-    if selected_stages == H100_STAGES:
+    resume_checkpoint = None if resume_checkpoint is None else Path(resume_checkpoint)
+    if resume_checkpoint is not None:
+        if selected_stages != PHASE1_STAGES:
+            raise ValueError("short resume cannot be combined with deferred H100 stages")
+        if not output_dir.is_dir():
+            raise FileNotFoundError(f"short resume output directory is missing: {output_dir}")
+        if not resume_checkpoint.is_file():
+            raise FileNotFoundError(f"short resume checkpoint is missing: {resume_checkpoint}")
+        if not (output_dir / "metrics.jsonl").is_file():
+            raise FileNotFoundError("short resume output directory lacks metrics.jsonl")
+        completed_stages = []
+    elif selected_stages == H100_STAGES:
         if not output_dir.is_dir():
             raise FileNotFoundError(
                 f"deferred H100 continuation output directory is missing: {output_dir}"
@@ -152,6 +170,7 @@ def run_controller(
         profile=profile,
         gate_report=gate_report,
         output_dir=output_dir,
+        resume_checkpoint=resume_checkpoint,
     )
     report: dict[str, Any] = {
         "schema_version": 1,
@@ -164,6 +183,20 @@ def run_controller(
     try:
         for stage in selected_stages:
             result = command_runner(commands[stage])
+            if result.returncode == 130 and stage == "short-distill":
+                interrupted_path = output_dir / "short_distill_interrupted_report.json"
+                if not interrupted_path.is_file():
+                    raise FileNotFoundError(
+                        "interrupted short stage did not publish its interrupted report"
+                    )
+                interrupted = json.loads(interrupted_path.read_text(encoding="utf-8"))
+                if interrupted.get("status") != "interrupted":
+                    raise RuntimeError("short interrupted report has an invalid status")
+                gpu_release_checker()
+                report["status"] = "interrupted"
+                report["interrupted_stage"] = stage
+                _atomic_json(status_path, report)
+                return report
             if result.returncode != 0:
                 details = result.stderr.strip() or result.stdout.strip() or "no child output"
                 raise RuntimeError(
@@ -200,7 +233,13 @@ def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
         action="store_true",
         help="continue Phase 2 and Phase 3 in an existing Phase-1 output directory",
     )
-    return parser.parse_args(argv)
+    parser.add_argument("--resume-checkpoint", type=Path)
+    args = parser.parse_args(argv)
+    if args.resume_checkpoint is not None and (
+        args.include_deferred_h100_stages or args.continue_deferred_h100_stages
+    ):
+        raise ValueError("short resume cannot be combined with deferred H100 stages")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -216,6 +255,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.continue_deferred_h100_stages
             else PHASE1_STAGES
         ),
+        resume_checkpoint=args.resume_checkpoint,
     )
     print(json.dumps(report, sort_keys=True, indent=2), flush=True)
     return 0

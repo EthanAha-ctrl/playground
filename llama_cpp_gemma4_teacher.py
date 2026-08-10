@@ -635,6 +635,22 @@ def _load_cdll(config: LlamaCppBuildConfig | None = None) -> ctypes.CDLL:
         ctypes.c_int32,
     ]
     lib.project01_llama_teacher_hidden_cuda_batch_chunk.restype = ctypes.c_int32
+    lib.project01_llama_teacher_hybrid_prefill_argmax.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.project01_llama_teacher_hybrid_prefill_argmax.restype = ctypes.c_int32
+    lib.project01_llama_teacher_hybrid_decode_argmax.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.project01_llama_teacher_hybrid_decode_argmax.restype = ctypes.c_int32
     lib.project01_llama_teacher_generation_gate.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_int32),
@@ -684,6 +700,28 @@ def _normalize_tokens(tokens: torch.Tensor | np.ndarray | list[int] | list[list[
     if arr.shape[1] == 0:
         raise ValueError("tokens must not be empty")
     return np.ascontiguousarray(arr[0], dtype=np.int32)
+
+
+def _validate_hybrid_layer28_input(
+    hidden: torch.Tensor,
+    *,
+    token_count: int,
+    hidden_size: int,
+) -> torch.Tensor:
+    if not isinstance(hidden, torch.Tensor):
+        raise TypeError("hybrid layer28 input must be a torch.Tensor")
+    if hidden.device.type != "cuda" or hidden.device.index not in (None, 0):
+        raise RuntimeError("hybrid layer28 input must reside on CUDA device 0")
+    if hidden.dtype != torch.float32:
+        raise TypeError(f"hybrid layer28 input must be FP32, got {hidden.dtype}")
+    expected_shape = (int(token_count), int(hidden_size))
+    if hidden.shape != expected_shape:
+        raise ValueError(
+            f"hybrid layer28 input must have shape {expected_shape}, got {tuple(hidden.shape)}"
+        )
+    if not hidden.is_contiguous():
+        raise ValueError("hybrid layer28 input must be contiguous")
+    return hidden
 
 
 def _resolve_batch_sizes(
@@ -1311,6 +1349,66 @@ class LlamaCppGemma4Teacher:
             "Project01 teacher logits are gate-only; use generation_gate_for_tokens(). "
             + DISTILLATION_BACKEND_ERROR
         )
+
+    @torch.inference_mode()
+    def hybrid_prefill_argmax(
+        self,
+        tokens: torch.Tensor | np.ndarray | list[int] | list[list[int]],
+        layer28_input: torch.Tensor,
+    ) -> int:
+        token_ids = _normalize_tokens(tokens)
+        if token_ids.shape[0] > self.n_batch or token_ids.shape[0] > self.n_ctx:
+            raise ValueError("hybrid prompt exceeds llama.cpp context or batch capacity")
+        hidden = _validate_hybrid_layer28_input(
+            layer28_input,
+            token_count=token_ids.shape[0],
+            hidden_size=self.hidden_size,
+        )
+        next_token = ctypes.c_int32()
+        rc = self._lib.project01_llama_teacher_hybrid_prefill_argmax(
+            self._handle,
+            token_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.c_int32(token_ids.shape[0]),
+            ctypes.c_void_p(hidden.data_ptr()),
+            ctypes.byref(next_token),
+        )
+        if rc != 0:
+            raise RuntimeError(_last_error(self._lib))
+        result = int(next_token.value)
+        if result < 0 or result >= self.vocab_size:
+            raise RuntimeError(f"hybrid prefill returned out-of-range token id {result}")
+        return result
+
+    @torch.inference_mode()
+    def hybrid_decode_argmax(
+        self,
+        token_id: int,
+        position: int,
+        layer28_input: torch.Tensor,
+    ) -> int:
+        if type(token_id) is not int or token_id < 0 or token_id >= self.vocab_size:
+            raise ValueError("hybrid decode token id is out of range")
+        if type(position) is not int or position < 0 or position >= self.n_ctx:
+            raise ValueError("hybrid decode position is outside the llama.cpp context")
+        hidden = _validate_hybrid_layer28_input(
+            layer28_input,
+            token_count=1,
+            hidden_size=self.hidden_size,
+        )
+        next_token = ctypes.c_int32()
+        rc = self._lib.project01_llama_teacher_hybrid_decode_argmax(
+            self._handle,
+            ctypes.c_int32(token_id),
+            ctypes.c_int32(position),
+            ctypes.c_void_p(hidden.data_ptr()),
+            ctypes.byref(next_token),
+        )
+        if rc != 0:
+            raise RuntimeError(_last_error(self._lib))
+        result = int(next_token.value)
+        if result < 0 or result >= self.vocab_size:
+            raise RuntimeError(f"hybrid decode returned out-of-range token id {result}")
+        return result
 
     @torch.inference_mode()
     def generate_for_tokens(

@@ -51,7 +51,7 @@ class StudentConfigTests(unittest.TestCase):
                 self.assertEqual(config.architecture.sliding_window, 1_024)
                 self.assertEqual(
                     config.hidden_objective,
-                    "full_gemma_direct_hidden_mse_v1",
+                    "full_gemma_hidden_mse_cosine_v1",
                 )
                 self.assertEqual(
                     set(config.paths.__dict__),
@@ -126,7 +126,7 @@ class StudentConfigTests(unittest.TestCase):
                         "hidden_objective": "hidden_channel_ce_v1",
                     },
                 },
-                "loss.hidden_objective must be 'full_gemma_direct_hidden_mse_v1'",
+                "loss.hidden_objective must be 'full_gemma_hidden_mse_cosine_v1'",
             ),
         )
         for label, invalid, message in cases:

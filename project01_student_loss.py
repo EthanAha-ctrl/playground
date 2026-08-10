@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Direct teacher/student hidden-state MSE for Project01."""
+"""Direct teacher/student hidden-state alignment loss for Project01."""
 
 from __future__ import annotations
 
@@ -17,9 +17,12 @@ STUDENT_LAYERS = tuple(range(1, 16))
 
 
 @dataclasses.dataclass(frozen=True)
-class HiddenMSEOutput:
+class HiddenAlignmentOutput:
     total: torch.Tensor
-    per_layer: tuple[torch.Tensor, ...]
+    mse: torch.Tensor
+    cosine_loss: torch.Tensor
+    per_layer_mse: tuple[torch.Tensor, ...]
+    per_layer_cosine_loss: tuple[torch.Tensor, ...]
 
 
 def _validate_finite(label: str, tensor: torch.Tensor) -> None:
@@ -65,12 +68,12 @@ def _validate_layer_contracts(
     return token_count, hidden_width, device
 
 
-def direct_hidden_mse(
+def direct_hidden_alignment(
     teacher_hidden: Mapping[int, torch.Tensor | ScaledFP8Tensor],
     student_hidden: Mapping[int, torch.Tensor],
     valid_mask: torch.Tensor,
-) -> HiddenMSEOutput:
-    """Compute the literal FP32 mean MSE across 15 matched layers."""
+) -> HiddenAlignmentOutput:
+    """Compute 0.5 raw MSE + 0.5 cosine loss across all matched positions."""
 
     token_count, _hidden_width, device = _validate_layer_contracts(
         teacher_hidden,
@@ -78,7 +81,8 @@ def direct_hidden_mse(
         valid_mask,
     )
     mask = valid_mask.to(device=device)
-    losses: list[torch.Tensor] = []
+    mse_losses: list[torch.Tensor] = []
+    cosine_losses: list[torch.Tensor] = []
     for teacher_layer, student_layer in zip(TEACHER_LAYERS, STUDENT_LAYERS):
         raw_target = teacher_hidden[teacher_layer]
         target = raw_target.to_fp32() if isinstance(raw_target, ScaledFP8Tensor) else raw_target
@@ -88,14 +92,33 @@ def direct_hidden_mse(
         _validate_finite(f"teacher_hidden[{teacher_layer}]", target)
         student = student_hidden[student_layer]
         _validate_finite(f"student_hidden[{student_layer}]", student)
-        per_position = (student.float() - target).square().mean(dim=-1)
-        if per_position.shape != (token_count,):
-            raise RuntimeError("hidden MSE produced an invalid per-position shape")
-        losses.append(per_position[mask].mean())
-    per_layer = tuple(losses)
-    total = torch.stack(per_layer).mean()
-    _validate_finite("total_hidden_mse", total)
-    return HiddenMSEOutput(total=total, per_layer=per_layer)
+        student_fp32 = student.float()
+        per_position_mse = (student_fp32 - target).square().mean(dim=-1)
+        per_position_cosine_loss = 1.0 - torch.nn.functional.cosine_similarity(
+            student_fp32,
+            target,
+            dim=-1,
+            eps=1e-8,
+        )
+        if per_position_mse.shape != (token_count,) or per_position_cosine_loss.shape != (
+            token_count,
+        ):
+            raise RuntimeError("hidden alignment produced an invalid per-position shape")
+        mse_losses.append(per_position_mse[mask].mean())
+        cosine_losses.append(per_position_cosine_loss[mask].mean())
+    per_layer_mse = tuple(mse_losses)
+    per_layer_cosine_loss = tuple(cosine_losses)
+    mse = torch.stack(per_layer_mse).mean()
+    cosine_loss = torch.stack(per_layer_cosine_loss).mean()
+    total = 0.5 * mse + 0.5 * cosine_loss
+    _validate_finite("total_hidden_alignment", total)
+    return HiddenAlignmentOutput(
+        total=total,
+        mse=mse,
+        cosine_loss=cosine_loss,
+        per_layer_mse=per_layer_mse,
+        per_layer_cosine_loss=per_layer_cosine_loss,
+    )
 
 
 def _target_parts(
@@ -117,12 +140,12 @@ def _target_parts(
     )
 
 
-def _hidden_chunk_numerator(
+def _hidden_chunk_numerators(
     student_hidden: torch.Tensor,
     teacher_values: torch.Tensor,
     teacher_scales: torch.Tensor,
     valid_mask: torch.Tensor,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     teacher = (
         teacher_values.float()
         if teacher_scales.numel() == 0
@@ -130,19 +153,29 @@ def _hidden_chunk_numerator(
     )
     if teacher.shape != student_hidden.shape:
         raise ValueError("chunked hidden teacher/student shapes differ")
-    per_position = (student_hidden.float() - teacher).square().mean(dim=-1)
-    return per_position[valid_mask].sum()
+    student_fp32 = student_hidden.float()
+    per_position_mse = (student_fp32 - teacher).square().mean(dim=-1)
+    per_position_cosine_loss = 1.0 - torch.nn.functional.cosine_similarity(
+        student_fp32,
+        teacher,
+        dim=-1,
+        eps=1e-8,
+    )
+    return (
+        per_position_mse[valid_mask].sum(),
+        per_position_cosine_loss[valid_mask].sum(),
+    )
 
 
-def chunked_project01_hidden_mse(
+def chunked_project01_hidden_alignment(
     teacher_hidden: Mapping[int, torch.Tensor | ScaledFP8Tensor],
     student_hidden: Mapping[int, torch.Tensor],
     valid_mask: torch.Tensor,
     *,
     chunk_size: int = 2_048,
     checkpoint_chunks: bool = True,
-) -> HiddenMSEOutput:
-    """Compute direct hidden MSE while decoding only one target slice at a time."""
+) -> HiddenAlignmentOutput:
+    """Compute hidden alignment while decoding only one target slice at a time."""
 
     token_count, _hidden_width, device = _validate_layer_contracts(
         teacher_hidden,
@@ -151,7 +184,12 @@ def chunked_project01_hidden_mse(
     )
     if chunk_size <= 0:
         raise ValueError("loss chunk size must be positive")
-    numerators: dict[int, list[torch.Tensor]] = {layer: [] for layer in STUDENT_LAYERS}
+    mse_numerators: dict[int, list[torch.Tensor]] = {
+        layer: [] for layer in STUDENT_LAYERS
+    }
+    cosine_numerators: dict[int, list[torch.Tensor]] = {
+        layer: [] for layer in STUDENT_LAYERS
+    }
     valid_count = 0
     for start in range(0, token_count, chunk_size):
         end = min(start + chunk_size, token_count)
@@ -174,18 +212,31 @@ def chunked_project01_hidden_mse(
                 scales,
                 mask_cuda,
             )
-            numerator = (
-                checkpoint(_hidden_chunk_numerator, *arguments, use_reentrant=False)
+            mse_numerator, cosine_numerator = (
+                checkpoint(_hidden_chunk_numerators, *arguments, use_reentrant=False)
                 if checkpoint_chunks
-                else _hidden_chunk_numerator(*arguments)
+                else _hidden_chunk_numerators(*arguments)
             )
-            numerators[student_layer].append(numerator)
+            mse_numerators[student_layer].append(mse_numerator)
+            cosine_numerators[student_layer].append(cosine_numerator)
     if valid_count <= 0:
         raise RuntimeError("chunked hidden MSE produced no valid positions")
-    per_layer = tuple(
-        torch.stack(numerators[layer]).sum() / valid_count
+    per_layer_mse = tuple(
+        torch.stack(mse_numerators[layer]).sum() / valid_count
         for layer in STUDENT_LAYERS
     )
-    total = torch.stack(per_layer).mean()
-    _validate_finite("chunked_total_hidden_mse", total)
-    return HiddenMSEOutput(total=total, per_layer=per_layer)
+    per_layer_cosine_loss = tuple(
+        torch.stack(cosine_numerators[layer]).sum() / valid_count
+        for layer in STUDENT_LAYERS
+    )
+    mse = torch.stack(per_layer_mse).mean()
+    cosine_loss = torch.stack(per_layer_cosine_loss).mean()
+    total = 0.5 * mse + 0.5 * cosine_loss
+    _validate_finite("chunked_total_hidden_alignment", total)
+    return HiddenAlignmentOutput(
+        total=total,
+        mse=mse,
+        cosine_loss=cosine_loss,
+        per_layer_mse=per_layer_mse,
+        per_layer_cosine_loss=per_layer_cosine_loss,
+    )

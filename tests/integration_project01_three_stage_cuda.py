@@ -23,7 +23,7 @@ from project01_student_data import (
     pack_static_student_bucket,
     pack_student_batch,
 )
-from project01_student_loss import chunked_project01_hidden_mse
+from project01_student_loss import chunked_project01_hidden_alignment
 from project01_frozen_vocabulary import load_frozen_teacher_embedding
 from project01_student_model import build_student
 from project01_teacher_target_parquet import (
@@ -91,7 +91,7 @@ def _student_backward(
     if output.logits is not None:
         raise RuntimeError("CUDA gate student constructed forbidden full logits")
     real_tokens = valid_mask.numel()
-    loss = chunked_project01_hidden_mse(
+    loss = chunked_project01_hidden_alignment(
         teacher_hidden,
         {layer: value[:real_tokens] for layer, value in output.layer_hidden.items()},
         valid_mask,

@@ -1,7 +1,7 @@
 # Project01 Short-Stage Checkpoint and Evaluation Design
 
 Date: 2026-08-10
-Status: approved for implementation
+Status: implemented and verified
 
 ## Scope
 
@@ -39,7 +39,10 @@ directory state, and metrics presence before loading model or optimizer state.
 The structured stream starts strictly after the checkpoint's last consumed physical row and is
 given the exact remaining eligible-token budget. Model state, AdamW moments, optimizer-step count,
 global scheduler position, phase progress, and cumulative elapsed time resume from the checkpoint.
-JSONL metrics append to the existing file and TensorBoard writes into the existing log directory.
+Before append, JSONL metrics must contain the exact checkpoint token and optimizer-step boundary.
+Rows after that boundary are atomically removed, and TensorBoard receives the matching purge step so
+crash-era events after the checkpoint do not survive as valid history. New metrics append to the
+existing file and TensorBoard writes into the existing log directory.
 Any cursor regression, duplicate row, missing file, schema drift, hash drift, non-finite state, or
 unsupported phase is fatal.
 
@@ -76,6 +79,7 @@ softcap, prompt ID, non-finite logits, invalid probabilities, or out-of-range to
 Unit tests cover rolling-threshold decisions, atomic rolling replacement, signal-stop state,
 resume cursor/budget behavior, provenance rejection, model/optimizer/scheduler restoration,
 full-vocabulary entropy/top-1 calculations, report aggregation, prompt-ID selection, and failure on
-invalid inputs. The existing complete unit suite must remain green. A short CUDA integration gate
-must demonstrate checkpoint creation, explicit resume, and one further optimizer step without
-loading a teacher or student fallback. GPU evaluation waits for a real compatible checkpoint.
+invalid inputs. Verification on 2026-08-10 passed 228 unit tests with 4 hardware-conditioned skips,
+the real 8,192-token teacher/student CUDA forward-backward gate, and a CUDA
+save/release/explicit-resume/second-step continuity gate. GPU evaluation waits for a real compatible
+checkpoint.

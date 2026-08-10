@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -43,7 +44,10 @@ from project01_student_data import (
     pack_static_student_bucket,
     pack_student_batch,
 )
-from project01_student_loss import HiddenMSEOutput, chunked_project01_hidden_mse
+from project01_student_loss import (
+    HiddenAlignmentOutput,
+    chunked_project01_hidden_alignment,
+)
 from project01_student_model import (
     Project01Student,
     VarlenAttentionMetadata,
@@ -81,6 +85,7 @@ from project01_student_checkpoint import (
     TrainingCursor,
     load_checkpoint_strict,
     save_checkpoint_atomic,
+    save_short_rolling_checkpoint_atomic,
 )
 
 
@@ -139,6 +144,152 @@ class GradientStepResult:
     eligible_positions: int
     learning_rate: float
     gradient_norm: float
+
+
+@dataclasses.dataclass
+class ShortStageStopController:
+    stop_requested: bool = False
+    signal_number: int | None = None
+
+    def request(self, signum: int) -> None:
+        if type(signum) is not int or signum <= 0:
+            raise ValueError("stop signal number must be a positive integer")
+        if self.stop_requested:
+            raise KeyboardInterrupt(
+                f"second stop signal {signum} aborts without another checkpoint attempt"
+            )
+        self.stop_requested = True
+        self.signal_number = signum
+
+
+def rolling_checkpoint_due(
+    global_eligible_tokens: int,
+    last_checkpoint_tokens: int,
+    interval_tokens: int,
+) -> bool:
+    values = (global_eligible_tokens, last_checkpoint_tokens, interval_tokens)
+    if any(type(value) is not int for value in values):
+        raise TypeError("rolling checkpoint counters must be integers")
+    if global_eligible_tokens < 0 or last_checkpoint_tokens < 0:
+        raise ValueError("rolling checkpoint counters must be nonnegative")
+    if global_eligible_tokens < last_checkpoint_tokens:
+        raise ValueError("rolling checkpoint progress must be monotonic")
+    if interval_tokens <= 0:
+        raise ValueError("rolling checkpoint interval must be positive")
+    return global_eligible_tokens >= last_checkpoint_tokens + interval_tokens
+
+
+@dataclasses.dataclass(frozen=True)
+class ShortStageResume:
+    state: CheckpointState
+    optimizer_steps: int
+    elapsed_seconds: float
+    remaining_structured_tokens: int
+    last_checkpoint_tokens: int
+
+
+def load_short_resume_checkpoint(
+    path: Path,
+    *,
+    expected_provenance: Mapping[str, str],
+    expected_profile_name: str,
+    structured_token_budget: int,
+) -> ShortStageResume:
+    if type(structured_token_budget) is not int or structured_token_budget <= 0:
+        raise ValueError("structured resume token budget must be a positive integer")
+    state = load_checkpoint_strict(Path(path), expected_provenance)
+    if state.profile_name != expected_profile_name:
+        raise RuntimeError(
+            f"resume checkpoint profile {state.profile_name!r} does not match "
+            f"{expected_profile_name!r}"
+        )
+    if state.cursor.phase != "short_structured":
+        raise RuntimeError(
+            f"short resume checkpoint phase must be 'short_structured', got {state.cursor.phase!r}"
+        )
+    if state.cursor.global_eligible_tokens != state.cursor.phase_eligible_tokens:
+        raise RuntimeError("short resume global and phase token progress must match")
+    remaining = structured_token_budget - state.cursor.phase_eligible_tokens
+    if remaining <= 0:
+        raise RuntimeError(
+            f"short resume has no remaining structured tokens: {remaining}"
+        )
+    optimizer_steps = state.scheduler_state["optimizer_steps"]
+    elapsed_seconds = float(state.scheduler_state["elapsed_seconds"])
+    return ShortStageResume(
+        state=state,
+        optimizer_steps=optimizer_steps,
+        elapsed_seconds=elapsed_seconds,
+        remaining_structured_tokens=remaining,
+        last_checkpoint_tokens=state.cursor.global_eligible_tokens,
+    )
+
+
+def reconcile_short_resume_metrics(
+    path: Path,
+    *,
+    checkpoint_global_tokens: int,
+    checkpoint_optimizer_steps: int,
+) -> None:
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"short resume metrics are missing: {path}")
+    if type(checkpoint_global_tokens) is not int or checkpoint_global_tokens < 0:
+        raise ValueError("checkpoint metric token boundary must be a nonnegative integer")
+    if type(checkpoint_optimizer_steps) is not int or checkpoint_optimizer_steps < 0:
+        raise ValueError("checkpoint metric optimizer step must be a nonnegative integer")
+    raw_lines = path.read_text(encoding="utf-8").splitlines()
+    if not raw_lines:
+        raise RuntimeError("short resume metrics file is empty")
+    rows: list[dict[str, Any]] = []
+    previous_tokens = -1
+    previous_step = -1
+    boundary_index: int | None = None
+    for index, line in enumerate(raw_lines):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as error:
+            raise RuntimeError(f"short resume metric row {index} is invalid JSON") from error
+        if not isinstance(row, dict):
+            raise RuntimeError(f"short resume metric row {index} must be an object")
+        tokens = row.get("global_eligible_tokens")
+        step = row.get("step")
+        if type(tokens) is not int or type(step) is not int:
+            raise RuntimeError(
+                f"short resume metric row {index} lacks integer token/step progress"
+            )
+        if tokens <= previous_tokens or step <= previous_step:
+            raise RuntimeError("short resume metrics progress must be strictly increasing")
+        previous_tokens = tokens
+        previous_step = step
+        if tokens == checkpoint_global_tokens:
+            if step != checkpoint_optimizer_steps:
+                raise RuntimeError(
+                    "short resume checkpoint boundary optimizer step differs from metrics"
+                )
+            boundary_index = index
+        rows.append(row)
+    if boundary_index is None:
+        raise RuntimeError("short resume metrics do not contain the checkpoint boundary")
+    if boundary_index == len(rows) - 1:
+        return
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    if temporary.exists():
+        raise FileExistsError(f"stale resume-metrics temporary file exists: {temporary}")
+    encoded = "".join(
+        json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
+        for row in rows[: boundary_index + 1]
+    ).encode("utf-8")
+    with temporary.open("xb") as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+    directory_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 class TokenWeightedGradientAccumulator:
@@ -239,8 +390,13 @@ def build_optimizer(
     if config.name != "AdamW":
         raise ValueError(f"Project01 requires vanilla AdamW, got {config.name!r}")
     assert_bf16_training_state(model)
+    trainable_parameters = tuple(
+        parameter for parameter in model.parameters() if parameter.requires_grad
+    )
+    if not trainable_parameters:
+        raise RuntimeError("Project01 optimizer requires at least one trainable parameter")
     return torch.optim.AdamW(
-        model.parameters(),
+        trainable_parameters,
         lr=config.peak_lr,
         betas=config.betas,
         eps=config.eps,
@@ -749,6 +905,7 @@ def _save_stage_checkpoint(
     provenance: dict[str, str],
     cursor: TrainingCursor,
     optimizer_steps: int,
+    elapsed_seconds: float = 0.0,
     deferred_manifest_sha256: str | None = None,
     target_manifest_sha256: str | None = None,
 ) -> None:
@@ -760,6 +917,7 @@ def _save_stage_checkpoint(
         scheduler_state={
             "global_eligible_tokens": cursor.global_eligible_tokens,
             "optimizer_steps": optimizer_steps,
+            "elapsed_seconds": float(elapsed_seconds),
         },
         cursor=cursor,
         profile_name=config.profile.name,
@@ -776,6 +934,38 @@ def _save_stage_checkpoint(
     save_checkpoint_atomic(path, state)
 
 
+def _save_short_rolling_checkpoint(
+    path: Path,
+    *,
+    student: Project01Student,
+    optimizer: torch.optim.AdamW,
+    config: Project01StudentConfig,
+    provenance: dict[str, str],
+    cursor: TrainingCursor,
+    optimizer_steps: int,
+    elapsed_seconds: float,
+) -> None:
+    state = CheckpointState(
+        model_state=dict(student.state_dict()),
+        optimizer_state=optimizer.state_dict(),
+        scheduler_state={
+            "global_eligible_tokens": cursor.global_eligible_tokens,
+            "optimizer_steps": optimizer_steps,
+            "elapsed_seconds": float(elapsed_seconds),
+        },
+        cursor=cursor,
+        profile_name=config.profile.name,
+        provenance=provenance,
+        software_versions={
+            "python": sys.version.split()[0],
+            "torch": torch.__version__,
+            "cuda": str(torch.version.cuda),
+        },
+        pending_gradient_positions=0,
+    )
+    save_short_rolling_checkpoint_atomic(path, state)
+
+
 def _write_optimizer_metric(
     jsonl_writer: JsonlMetricWriter,
     tensorboard_writer: TensorBoardMetricWriter,
@@ -785,7 +975,7 @@ def _write_optimizer_metric(
     phase: str,
     step: GradientStepResult,
     global_eligible_tokens: int,
-    loss: HiddenMSEOutput,
+    loss: HiddenAlignmentOutput,
     phase_eligible_tokens: int,
     started: float,
 ) -> None:
@@ -798,7 +988,9 @@ def _write_optimizer_metric(
         "phase_eligible_tokens": phase_eligible_tokens,
         "physical_tokens": step.valid_positions,
         "total_loss": float(loss.total.detach().item()),
-        "hidden_mse": float(loss.total.detach().item()),
+        "hidden_mse": float(loss.mse.detach().item()),
+        "hidden_cosine_loss": float(loss.cosine_loss.detach().item()),
+        "hidden_cosine_similarity": float(1.0 - loss.cosine_loss.detach().item()),
         "learning_rate": step.learning_rate,
         "gradient_norm": step.gradient_norm,
         "tokens_per_second": global_eligible_tokens / max(elapsed, 1e-9),
@@ -809,7 +1001,15 @@ def _write_optimizer_metric(
     metrics.update(
         {
             f"hidden_layer_{layer}_mse": float(layer_loss.detach().item())
-            for layer, layer_loss in enumerate(loss.per_layer, start=1)
+            for layer, layer_loss in enumerate(loss.per_layer_mse, start=1)
+        }
+    )
+    metrics.update(
+        {
+            f"hidden_layer_{layer}_cosine_similarity": float(
+                1.0 - layer_loss.detach().item()
+            )
+            for layer, layer_loss in enumerate(loss.per_layer_cosine_loss, start=1)
         }
     )
     jsonl_writer.write(metrics)
@@ -823,7 +1023,7 @@ def _train_short_batch(
     student: Project01Student,
     compiled: CompiledStudentBuckets,
     accumulator: TokenWeightedGradientAccumulator,
-) -> tuple[HiddenMSEOutput, GradientStepResult | None]:
+) -> tuple[HiddenAlignmentOutput, GradientStepResult | None]:
     cuda_batch = batch.to("cuda:0")
     targets = collect_teacher_targets(
         teacher,
@@ -832,7 +1032,7 @@ def _train_short_batch(
     output = compiled(cuda_batch)
     if output.logits is not None:
         raise RuntimeError("compiled student unexpectedly materialized full logits")
-    loss = chunked_project01_hidden_mse(
+    loss = chunked_project01_hidden_alignment(
         targets.hidden,
         output.layer_hidden,
         cuda_batch.valid_loss_mask,
@@ -851,6 +1051,7 @@ def run_short_distill_stage(
     config_path: Path,
     gate_report_path: Path,
     output_dir: Path,
+    resume_checkpoint_path: Path | None = None,
 ) -> dict[str, Any]:
     config_path = Path(config_path)
     gate_report_path = Path(gate_report_path)
@@ -862,8 +1063,13 @@ def run_short_distill_stage(
     checkpoints = output_dir / "checkpoints"
     checkpoints.mkdir(parents=True, exist_ok=True)
     metrics_path = output_dir / "metrics.jsonl"
-    if metrics_path.exists():
+    resume_checkpoint_path = (
+        None if resume_checkpoint_path is None else Path(resume_checkpoint_path)
+    )
+    if resume_checkpoint_path is None and metrics_path.exists():
         raise FileExistsError("short-distill artifacts already exist")
+    if resume_checkpoint_path is not None and not metrics_path.is_file():
+        raise FileNotFoundError("short-distill resume requires the existing metrics.jsonl")
 
     dummy_student_id = int(tokenizer.bos_id())
     dummy_teacher_id = dummy_student_id
@@ -878,7 +1084,6 @@ def run_short_distill_stage(
         frozen_embedding=frozen_embedding,
         device="cuda:0",
     )
-    compiled = compile_student_buckets_strict(student)
     optimizer = build_optimizer(student, config.optimizer)
     scheduler = TokenCosineScheduler(
         config.profile.total_tokens,
@@ -886,87 +1091,194 @@ def run_short_distill_stage(
         config.optimizer.peak_lr,
         config.schedule.final_lr_fraction,
     )
+    if resume_checkpoint_path is None:
+        optimizer_steps = 0
+        elapsed_before_resume = 0.0
+        structured_phase_tokens = 0
+        structured_physical_row = -1
+        last_checkpoint_tokens = 0
+        remaining_structured_tokens = config.profile.structured_tokens
+    else:
+        resume = load_short_resume_checkpoint(
+            resume_checkpoint_path,
+            expected_provenance=provenance,
+            expected_profile_name=config.profile.name,
+            structured_token_budget=config.profile.structured_tokens,
+        )
+        student.load_state_dict(resume.state.model_state, strict=True)
+        optimizer.load_state_dict(resume.state.optimizer_state)
+        assert_bf16_optimizer_moments(optimizer)
+        optimizer_steps = resume.optimizer_steps
+        elapsed_before_resume = resume.elapsed_seconds
+        structured_phase_tokens = resume.state.cursor.phase_eligible_tokens
+        structured_physical_row = resume.state.cursor.structured_physical_row
+        last_checkpoint_tokens = resume.last_checkpoint_tokens
+        remaining_structured_tokens = resume.remaining_structured_tokens
+        reconcile_short_resume_metrics(
+            metrics_path,
+            checkpoint_global_tokens=structured_phase_tokens,
+            checkpoint_optimizer_steps=optimizer_steps,
+        )
+    compiled = compile_student_buckets_strict(student)
     accumulator = TokenWeightedGradientAccumulator(
         parameters=tuple(student.parameters()),
         optimizer=optimizer,
         scheduler=scheduler,
         grad_clip_norm=config.optimizer.grad_clip_norm,
+        global_eligible_tokens=structured_phase_tokens,
     )
     structured_stream = StructuredChatTrainingStream(
         config.paths.structured_corpus,
         tokenizer,
         chat_template_source,
-        required_eligible_positions=config.profile.structured_tokens,
+        required_eligible_positions=remaining_structured_tokens,
+        start_after_physical_row=structured_physical_row,
     )
-    started = time.monotonic()
-    optimizer_steps = 0
-    last_loss: HiddenMSEOutput | None = None
-    structured_phase_tokens = 0
-    structured_physical_row = -1
+    started = time.monotonic() - elapsed_before_resume
+    last_loss: HiddenAlignmentOutput | None = None
+    rolling_path = checkpoints / "short-rolling.pt"
+    stop_controller = ShortStageStopController()
+    interrupted_result: dict[str, Any] | None = None
 
-    with LlamaCppGemma4Teacher(
-        config.paths.teacher_gguf,
-        n_ctx=8_192,
-        n_batch=4_096,
-        n_ubatch=512,
-        n_seq_max=1,
-    ) as teacher, JsonlMetricWriter(metrics_path) as metric_writer, TensorBoardMetricWriter(
-        output_dir / "tensorboard"
-    ) as tensorboard_writer:
-        for batch in iter_static_short_batches(
-            structured_stream,
+    def signal_handler(signum: int, _frame: Any) -> None:
+        stop_controller.request(signum)
+
+    previous_handlers = {
+        signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)
+    }
+    for signum in previous_handlers:
+        signal.signal(signum, signal_handler)
+
+    def write_step_metric(
+        metric_writer: JsonlMetricWriter,
+        tensorboard_writer: TensorBoardMetricWriter,
+        step: GradientStepResult,
+    ) -> None:
+        nonlocal optimizer_steps
+        if last_loss is None:
+            raise RuntimeError("short optimizer step lacks a hidden-alignment loss")
+        optimizer_steps += 1
+        assert_bf16_optimizer_moments(optimizer)
+        _write_optimizer_metric(
+            metric_writer,
+            tensorboard_writer,
+            objective=config.hidden_objective,
+            step_number=optimizer_steps,
             phase="short_structured",
-            dummy_student_id=dummy_student_id,
-            dummy_teacher_id=dummy_teacher_id,
-        ):
-            last_loss, step = _train_short_batch(
-                batch=batch,
-                teacher=teacher,
-                student=student,
-                compiled=compiled,
-                accumulator=accumulator,
-            )
-            structured_phase_tokens += batch.eligible_positions
-            structured_physical_row = max(row for row in batch.physical_rows if row >= 0)
-            if step is not None:
-                optimizer_steps += 1
-                assert_bf16_optimizer_moments(optimizer)
-                _write_optimizer_metric(
-                    metric_writer,
-                    tensorboard_writer,
-                    objective=config.hidden_objective,
-                    step_number=optimizer_steps,
-                    phase="short_structured",
-                    step=step,
-                    global_eligible_tokens=accumulator.global_eligible_tokens,
-                    loss=last_loss,
-                    phase_eligible_tokens=structured_phase_tokens,
-                    started=started,
-                )
-        partial = accumulator.force_partial_step()
-        if partial is not None:
-            if last_loss is None:
-                raise RuntimeError("structured partial step lacks a loss")
-            optimizer_steps += 1
-            assert_bf16_optimizer_moments(optimizer)
-            _write_optimizer_metric(
-                metric_writer,
-                tensorboard_writer,
-                objective=config.hidden_objective,
-                step_number=optimizer_steps,
+            step=step,
+            global_eligible_tokens=accumulator.global_eligible_tokens,
+            loss=last_loss,
+            phase_eligible_tokens=structured_phase_tokens,
+            started=started,
+        )
+
+    def save_rolling() -> None:
+        nonlocal last_checkpoint_tokens
+        if accumulator.pending_valid_positions != 0:
+            raise RuntimeError("short rolling checkpoint cannot contain pending gradients")
+        if accumulator.global_eligible_tokens != structured_phase_tokens:
+            raise RuntimeError("short rolling checkpoint token counters differ")
+        _save_short_rolling_checkpoint(
+            rolling_path,
+            student=student,
+            optimizer=optimizer,
+            config=config,
+            provenance=provenance,
+            cursor=TrainingCursor(
                 phase="short_structured",
-                step=partial,
                 global_eligible_tokens=accumulator.global_eligible_tokens,
-                loss=last_loss,
                 phase_eligible_tokens=structured_phase_tokens,
-                started=started,
-            )
-        if structured_phase_tokens != config.profile.structured_tokens:
-            raise RuntimeError(
-                "short-distill structured phase did not consume its exact token budget"
-            )
-        if accumulator.global_eligible_tokens != config.profile.structured_tokens:
-            raise RuntimeError("short-distill global progress differs from structured budget")
+                structured_physical_row=structured_physical_row,
+                reasoning_physical_row=-1,
+            ),
+            optimizer_steps=optimizer_steps,
+            elapsed_seconds=time.monotonic() - started,
+        )
+        last_checkpoint_tokens = accumulator.global_eligible_tokens
+
+    try:
+        with LlamaCppGemma4Teacher(
+            config.paths.teacher_gguf,
+            n_ctx=8_192,
+            n_batch=4_096,
+            n_ubatch=512,
+            n_seq_max=1,
+        ) as teacher, JsonlMetricWriter(
+            metrics_path,
+            resume=resume_checkpoint_path is not None,
+        ) as metric_writer, TensorBoardMetricWriter(
+            output_dir / "tensorboard",
+            purge_step=(
+                structured_phase_tokens + 1
+                if resume_checkpoint_path is not None
+                else None
+            ),
+        ) as tensorboard_writer:
+            for batch in iter_static_short_batches(
+                structured_stream,
+                phase="short_structured",
+                dummy_student_id=dummy_student_id,
+                dummy_teacher_id=dummy_teacher_id,
+            ):
+                last_loss, step = _train_short_batch(
+                    batch=batch,
+                    teacher=teacher,
+                    student=student,
+                    compiled=compiled,
+                    accumulator=accumulator,
+                )
+                structured_phase_tokens += batch.eligible_positions
+                structured_physical_row = max(row for row in batch.physical_rows if row >= 0)
+                if step is not None:
+                    write_step_metric(metric_writer, tensorboard_writer, step)
+                    if (
+                        structured_phase_tokens < config.profile.structured_tokens
+                        and rolling_checkpoint_due(
+                            accumulator.global_eligible_tokens,
+                            last_checkpoint_tokens,
+                            config.profile.rolling_checkpoint_tokens,
+                        )
+                    ):
+                        save_rolling()
+                if stop_controller.stop_requested:
+                    partial = accumulator.force_partial_step()
+                    if partial is not None:
+                        write_step_metric(metric_writer, tensorboard_writer, partial)
+                    if last_checkpoint_tokens != accumulator.global_eligible_tokens:
+                        save_rolling()
+                    interrupted_result = {
+                        "schema_version": 1,
+                        "status": "interrupted",
+                        "stage": "short-distill",
+                        "signal": stop_controller.signal_number,
+                        "global_eligible_tokens": accumulator.global_eligible_tokens,
+                        "structured_eligible_tokens": structured_phase_tokens,
+                        "optimizer_steps": optimizer_steps,
+                        "checkpoint": str(rolling_path),
+                    }
+                    _atomic_json(
+                        output_dir / "short_distill_interrupted_report.json",
+                        interrupted_result,
+                    )
+                    break
+            if interrupted_result is None:
+                partial = accumulator.force_partial_step()
+                if partial is not None:
+                    write_step_metric(metric_writer, tensorboard_writer, partial)
+                if structured_phase_tokens != config.profile.structured_tokens:
+                    raise RuntimeError(
+                        "short-distill structured phase did not consume its exact token budget"
+                    )
+                if accumulator.global_eligible_tokens != config.profile.structured_tokens:
+                    raise RuntimeError(
+                        "short-distill global progress differs from structured budget"
+                    )
+    finally:
+        for signum, previous in previous_handlers.items():
+            signal.signal(signum, previous)
+
+    if interrupted_result is not None:
+        return interrupted_result
 
     _save_stage_checkpoint(
         checkpoints / "short-complete.pt",
@@ -982,6 +1294,7 @@ def run_short_distill_stage(
             reasoning_physical_row=-1,
         ),
         optimizer_steps=optimizer_steps,
+        elapsed_seconds=time.monotonic() - started,
     )
     result = {
         "schema_version": 1,
@@ -1401,7 +1714,7 @@ def run_long_distill_stage(
     dummy_teacher_id = dummy_student_id
     metrics_path = output_dir / "metrics.jsonl"
     started = time.monotonic()
-    last_loss: HiddenMSEOutput | None = None
+    last_loss: HiddenAlignmentOutput | None = None
     last_physical_row = state.cursor.reasoning_physical_row
     prefetch_stats = TeacherTargetPrefetchStats()
     with JsonlMetricWriter(metrics_path, resume=True) as metric_writer, TensorBoardMetricWriter(
@@ -1437,7 +1750,7 @@ def run_long_distill_stage(
             student_hidden = {
                 layer: hidden[:real_tokens] for layer, hidden in output.layer_hidden.items()
             }
-            last_loss = chunked_project01_hidden_mse(
+            last_loss = chunked_project01_hidden_alignment(
                 dict(record.hidden),
                 student_hidden,
                 record.valid_loss_mask,
@@ -1707,7 +2020,11 @@ def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
         help="explicitly run the 131072-token Phase 2/3 CUDA gates",
     )
     parser.add_argument("--output-dir", type=Path)
-    return parser.parse_args(argv)
+    parser.add_argument("--resume-checkpoint", type=Path)
+    args = parser.parse_args(argv)
+    if args.resume_checkpoint is not None and args.stage != "short-distill":
+        raise ValueError("--resume-checkpoint is valid only with --stage short-distill")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1733,9 +2050,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         "materialize-long": run_materialize_long_stage,
         "long-distill": run_long_distill_stage,
     }
-    report = stage_functions[args.stage](args.profile, args.gate_report, args.output_dir)
+    if args.stage == "short-distill":
+        report = run_short_distill_stage(
+            args.profile,
+            args.gate_report,
+            args.output_dir,
+            resume_checkpoint_path=args.resume_checkpoint,
+        )
+    else:
+        report = stage_functions[args.stage](args.profile, args.gate_report, args.output_dir)
     print(json.dumps(report, indent=2, sort_keys=True), flush=True)
-    return 0
+    return 130 if report.get("status") == "interrupted" else 0
 
 
 if __name__ == "__main__":

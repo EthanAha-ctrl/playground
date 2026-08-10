@@ -1,7 +1,7 @@
 # Project01 Foundation Model
 
-Date: 2026-08-09
-Status: full-width direct-hidden distillation design approved; runtime implementation in progress
+Date: 2026-08-10
+Status: Phase-1 stopped at 29,430,203 tokens; no training process active
 
 The active detailed contract is `docs/project01_student_distillation_design.md`. The active code
 plan is `docs/project01_full_width_student_implementation_plan.md`. Older 8K-tokenizer, PCA,
@@ -48,12 +48,14 @@ projection. The table is not trainable and is not duplicated inside checkpoints.
 ## 4. Student
 
 ```text
-layers:                 15
+semantic hidden stages: 15
+physical blocks:        16
 hidden size:            2816
 Q heads:                16
 local attention:        8 KV heads, head dim 256
 full attention:         2 KV heads, head dim 512
-pattern:                [local, local, full] x 5
+prefix pattern:         [local, local, full] x 4 + [local, local]
+tail pattern:           [local, full]
 sliding window:         1024
 FFN:                    2816 -> 2112 -> 2816 gated GELU-tanh
 routed MoE/router:      absent
@@ -61,7 +63,10 @@ local backend:          FlashAttention 2 varlen
 full backend:           xFormers 0.0.35 CUTLASS varlen
 ```
 
-Student layer `i` corresponds to teacher layer `2i`. RoPE, Q/K/V normalization, attention scale,
+Student semantic stages `1..14` correspond to teacher layers `2,4,...,28`. Semantic stage 15 is a
+two-block tail corresponding to teacher layers `29 → 30`: sliding attention followed by full
+attention. Both tail blocks preserve the teacher shared FFN path's inner and combined-output
+post-RMSNorms. Their routed branches are absent. RoPE, Q/K/V normalization, attention scale,
 RMSNorm/residual order, layer-output scale, final RMSNorm, embedding scale, and logit softcap follow
 the teacher.
 
@@ -76,8 +81,8 @@ Approximate size:
 
 ```text
 frozen vocabulary:      738.2M parameters
-trainable dense body:    873,367,311 parameters
-complete scalar count:  1.597B
+student body:            925,829,904 parameters
+complete scalar count:  1,664,027,408
 ```
 
 ## 5. Distillation loss
@@ -85,20 +90,36 @@ complete scalar count:  1.597B
 Every student layer is compared directly with its teacher layer in 2816-dimensional space:
 
 ```python
-loss_i = MSE(student_hidden[i], teacher_hidden[2 * i])
+mse_i = raw_MSE(student_hidden[i], teacher_hidden[2 * i])
+cosine_i = 1 - cosine_similarity(student_hidden[i], teacher_hidden[2 * i])
+loss_i = 0.5 * mse_i + 0.5 * cosine_i
 total_loss = mean(loss_i for i in range(1, 16))
 ```
 
-The MSE uses FP32 arithmetic. All real positions participate, including BOS, channel, turn,
-reasoning, and EOG tokens. Dummy padding and the exact post-budget suffix are excluded.
+Both terms use FP32 arithmetic and are averaged over every valid position before the 15 layer means
+are averaged. The raw MSE has no teacher-energy normalization. All real positions participate,
+including BOS, channel, turn, reasoning, and EOG tokens. Dummy padding and the exact post-budget
+suffix are excluded.
 
 The active run has no PCA, hidden projector, hidden softmax, output KD, next-token CE, KL, or
 training-time logits. The frozen common vocabulary projection converts the matched final hidden
 state to logits during inference.
 
+The verified hybrid diagnostic reused the original teacher layers 29–30 after injecting completed
+student hidden14 at the teacher layer-29 input. The CUDA intervention positive control preserved the
+teacher first token (`818 → 818`), while student hidden14 generated 291 consecutive `<channel|>`
+tokens. That result retired the tail-only repair plan.
+
+The replacement Phase-1 experiment randomly initialized the complete current student body, kept the
+teacher-faithful two-block tail, and trained all 16 physical blocks plus final RMSNorm together. It
+was deliberately stopped on 2026-08-10 after 29,430,203 eligible tokens. The old trainer had no
+rolling checkpoint, so that run has metrics and TensorBoard history but no recoverable model state.
+Its ignored output directory is `artifacts/project01/student_full_random_mse_cosine_50m/`. No formal
+training process is active.
+
 ## 6. Data and stages
 
-### Phase 1: current RTX 6000 Ada run
+### Phase 1: RTX 6000 Ada profile
 
 ```text
 budget:          50,000,000 eligible Gemma tokens
@@ -173,3 +194,24 @@ end of Phase 3 and is not reset between stages.
   values, compile changes, FA2/xFormers/CUTLASS/CUDA errors, OOM, and disk exhaustion terminate
   loudly.
 - No backend, dtype, context, data, or batch-size fallback exists.
+
+## 9. Phase-1 checkpoint and evaluation contract
+
+Phase 1 atomically replaces `checkpoints/short-rolling.pt` at optimizer boundaries whenever
+eligible-token progress advances by the profile's checked-in interval. The local profile uses
+10,000,000 tokens. `SIGINT` or `SIGTERM` requests a controlled stop: finish the current physical
+microbatch, commit any partial accumulation, write metrics, save the rolling checkpoint, publish
+`short_distill_interrupted_report.json`, and release the teacher and GPU. A second signal aborts
+immediately.
+
+Resume is always explicit. The controller accepts `--resume-checkpoint PATH`, verifies the complete
+checkpoint provenance and profile, restores model/AdamW/scheduler/token/row/elapsed state, and
+continues strictly after the saved physical JSONL row. If metrics contain optimizer rows newer than
+the selected checkpoint, resume atomically trims them to the exact checkpoint boundary and tells
+TensorBoard to purge the corresponding later events. Missing or inconsistent boundaries are fatal.
+There is no automatic checkpoint discovery.
+
+Checkpoint evaluation computes teacher and student full-vocabulary logits in FP32 from the exact
+final hidden position through the same frozen `token_embd.weight`, applies the teacher's logit
+softcap, and reports entropy, top-1 token ID/piece, and top-1 agreement. These are evaluation-only
+metrics; formal training still does not construct vocabulary logits.

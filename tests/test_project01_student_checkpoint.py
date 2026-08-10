@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import torch
 
@@ -17,6 +18,7 @@ from project01_student_checkpoint import (
     changed_fraction,
     load_checkpoint_strict,
     save_checkpoint_atomic,
+    save_short_rolling_checkpoint_atomic,
 )
 
 
@@ -33,7 +35,11 @@ def fixture_state() -> CheckpointState:
             },
             "param_groups": [{"params": [0], "lr": 3e-4}],
         },
-        scheduler_state={"global_eligible_tokens": 12},
+        scheduler_state={
+            "global_eligible_tokens": 12,
+            "optimizer_steps": 1,
+            "elapsed_seconds": 3.5,
+        },
         cursor=TrainingCursor(
             phase="short_structured",
             global_eligible_tokens=12,
@@ -48,6 +54,65 @@ def fixture_state() -> CheckpointState:
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_short_rolling_checkpoint_atomically_replaces_older_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "short-rolling.pt"
+            first = fixture_state()
+            save_short_rolling_checkpoint_atomic(path, first)
+            second = CheckpointState(
+                **{
+                    **first.__dict__,
+                    "scheduler_state": {
+                        **first.scheduler_state,
+                        "global_eligible_tokens": 20,
+                        "optimizer_steps": 2,
+                        "elapsed_seconds": 7.0,
+                    },
+                    "cursor": TrainingCursor(
+                        phase="short_structured",
+                        global_eligible_tokens=20,
+                        phase_eligible_tokens=20,
+                        structured_physical_row=11,
+                        reasoning_physical_row=-1,
+                    ),
+                }
+            )
+            save_short_rolling_checkpoint_atomic(path, second)
+            loaded = load_checkpoint_strict(path, second.provenance)
+
+        self.assertEqual(loaded.cursor.global_eligible_tokens, 20)
+        self.assertEqual(loaded.scheduler_state["optimizer_steps"], 2)
+
+    def test_short_rolling_checkpoint_rejects_complete_or_long_phase(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "short-rolling.pt"
+            state = fixture_state()
+            complete = CheckpointState(
+                **{
+                    **state.__dict__,
+                    "cursor": TrainingCursor(
+                        phase="short_complete",
+                        global_eligible_tokens=12,
+                        phase_eligible_tokens=12,
+                        structured_physical_row=7,
+                        reasoning_physical_row=-1,
+                    ),
+                }
+            )
+            with self.assertRaisesRegex(ValueError, "short_structured"):
+                save_short_rolling_checkpoint_atomic(path, complete)
+
+    def test_scheduler_state_requires_resume_complete_fields(self) -> None:
+        state = fixture_state()
+        invalid = CheckpointState(
+            **{
+                **state.__dict__,
+                "scheduler_state": {"global_eligible_tokens": 12},
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "scheduler_state"):
+            invalid.validate()
+
     def test_round_trip_preserves_bf16_adam_state(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "step.pt"
@@ -124,6 +189,10 @@ class CheckpointTests(unittest.TestCase):
             **{
                 **short.__dict__,
                 "deferred_manifest_sha256": "c" * 64,
+                "scheduler_state": {
+                    **short.scheduler_state,
+                    "global_eligible_tokens": 20,
+                },
                 "cursor": TrainingCursor(
                     phase="long_complete",
                     global_eligible_tokens=20,
@@ -165,10 +234,12 @@ class UpdateAndMetricsTests(unittest.TestCase):
                     {
                         "step": 1,
                         "phase": "short_structured",
-                        "objective": "full_gemma_direct_hidden_mse_v1",
+                        "objective": "full_gemma_hidden_mse_cosine_v1",
                         "global_eligible_tokens": 10,
                         "total_loss": 2.0,
                         "hidden_mse": 2.1,
+                        "hidden_cosine_loss": 0.4,
+                        "hidden_cosine_similarity": 0.6,
                         "learning_rate": 3e-4,
                         "gradient_norm": 0.5,
                     }
@@ -185,12 +256,14 @@ class UpdateAndMetricsTests(unittest.TestCase):
         metrics = {
             "step": 7,
             "phase": "short_structured",
-            "objective": "full_gemma_direct_hidden_mse_v1",
+            "objective": "full_gemma_hidden_mse_cosine_v1",
             "global_eligible_tokens": 917_504,
             "phase_eligible_tokens": 917_504,
             "physical_tokens": 131_072,
             "total_loss": 1.25,
             "hidden_mse": 0.75,
+            "hidden_cosine_loss": 0.5,
+            "hidden_cosine_similarity": 0.5,
             "learning_rate": 3e-4,
             "gradient_norm": 1.5,
             "tokens_per_second": 2_000.0,
@@ -198,10 +271,16 @@ class UpdateAndMetricsTests(unittest.TestCase):
             "gpu_memory_allocated_mib": 800.0,
             "gpu_memory_reserved_mib": 2_400.0,
             **{f"hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)},
+            **{
+                f"hidden_layer_{layer}_cosine_similarity": 1.0 - layer / 100
+                for layer in range(1, 16)
+            },
         }
         expected = {
             "loss/total": 1.25,
             "loss/hidden_mse": 0.75,
+            "loss/hidden_cosine_loss": 0.5,
+            "alignment/hidden_cosine_similarity": 0.5,
             "optimization/learning_rate": 3e-4,
             "optimization/gradient_norm": 1.5,
             "performance/tokens_per_second": 2_000.0,
@@ -209,6 +288,10 @@ class UpdateAndMetricsTests(unittest.TestCase):
             "memory/reserved_mib": 2_400.0,
             "progress/optimizer_step": 7.0,
             **{f"loss/hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)},
+            **{
+                f"alignment/hidden_layer_{layer}_cosine_similarity": 1.0 - layer / 100
+                for layer in range(1, 16)
+            },
         }
         with tempfile.TemporaryDirectory() as temporary:
             log_dir = Path(temporary) / "tensorboard"
@@ -239,6 +322,22 @@ class UpdateAndMetricsTests(unittest.TestCase):
                             "total_loss": float("nan"),
                         }
                     )
+
+    def test_tensorboard_resume_passes_the_explicit_purge_boundary(self) -> None:
+        with mock.patch("project01_student_checkpoint.SummaryWriter") as writer_type:
+            writer = TensorBoardMetricWriter(
+                Path("events"),
+                purge_step=20_000_001,
+            )
+            writer.close()
+
+        writer_type.assert_called_once_with(
+            log_dir="events",
+            max_queue=1,
+            purge_step=20_000_001,
+        )
+        with self.assertRaisesRegex(ValueError, "purge_step"):
+            TensorBoardMetricWriter(Path("events"), purge_step=-1)
 
 
 if __name__ == "__main__":

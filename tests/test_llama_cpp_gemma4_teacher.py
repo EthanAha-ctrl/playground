@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import ctypes
+import types
 import unittest
 from unittest import mock
 
 import numpy as np
 import torch
+
+import llama_cpp_gemma4_teacher as teacher_module
 
 from llama_cpp_gemma4_teacher import (
     CudaHiddenPCAAccumulator,
@@ -93,6 +97,74 @@ class HiddenChunkContractTests(unittest.TestCase):
                         n_batch=4096,
                         **values,
                     )
+
+
+class HybridLayer28ContractTests(unittest.TestCase):
+    def test_injection_rejects_host_tensor(self) -> None:
+        validator = getattr(teacher_module, "_validate_hybrid_layer28_input", None)
+        self.assertTrue(callable(validator), "hybrid layer28 validator is missing")
+        with self.assertRaisesRegex(RuntimeError, "CUDA"):
+            validator(
+                torch.zeros((2, 8), dtype=torch.float32),
+                token_count=2,
+                hidden_size=8,
+            )
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
+    def test_injection_requires_exact_cuda_fp32_contiguous_shape(self) -> None:
+        validator = teacher_module._validate_hybrid_layer28_input
+        valid = torch.zeros((2, 8), dtype=torch.float32, device="cuda:0")
+        self.assertIs(validator(valid, token_count=2, hidden_size=8), valid)
+        invalid = (
+            torch.zeros((2, 8), dtype=torch.bfloat16, device="cuda:0"),
+            torch.zeros((2, 9), dtype=torch.float32, device="cuda:0"),
+            torch.zeros((8, 2), dtype=torch.float32, device="cuda:0").T,
+        )
+        for tensor in invalid:
+            with self.subTest(dtype=tensor.dtype, shape=tuple(tensor.shape), device=tensor.device):
+                with self.assertRaises((TypeError, ValueError, RuntimeError)):
+                    validator(tensor, token_count=2, hidden_size=8)
+
+    def test_prefill_and_decode_return_c_argmax_and_keep_exact_positions(self) -> None:
+        class CFunction:
+            def __init__(self, token_id: int) -> None:
+                self.token_id = token_id
+                self.calls: list[tuple[object, ...]] = []
+
+            def __call__(self, *args):
+                self.calls.append(args)
+                args[-1]._obj.value = self.token_id
+                return 0
+
+        prefill = CFunction(41)
+        decode = CFunction(42)
+        teacher = object.__new__(LlamaCppGemma4Teacher)
+        teacher._handle = ctypes.c_void_p(1)
+        teacher._lib = types.SimpleNamespace(
+            project01_llama_teacher_hybrid_prefill_argmax=prefill,
+            project01_llama_teacher_hybrid_decode_argmax=decode,
+        )
+        teacher.hidden_size = 8
+        teacher.vocab_size = 64
+        teacher.n_ctx = 16
+        teacher.n_batch = 16
+        prompt_hidden = torch.zeros((3, 8), dtype=torch.float32)
+        decode_hidden = torch.zeros((1, 8), dtype=torch.float32)
+
+        prefill_method = getattr(teacher, "hybrid_prefill_argmax", None)
+        decode_method = getattr(teacher, "hybrid_decode_argmax", None)
+        self.assertTrue(callable(prefill_method), "hybrid prefill method is missing")
+        self.assertTrue(callable(decode_method), "hybrid decode method is missing")
+        with mock.patch.object(
+            teacher_module,
+            "_validate_hybrid_layer28_input",
+            side_effect=lambda tensor, **_kwargs: tensor,
+            create=True,
+        ):
+            self.assertEqual(prefill_method([1, 2, 3], prompt_hidden), 41)
+            self.assertEqual(decode_method(41, 3, decode_hidden), 42)
+        self.assertEqual(prefill.calls[0][2].value, 3)
+        self.assertEqual(decode.calls[0][2].value, 3)
 
 
 class MultiSequenceHiddenContractTests(unittest.TestCase):

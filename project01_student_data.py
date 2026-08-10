@@ -536,6 +536,7 @@ class StructuredChatTrainingStream:
         chat_template_source: str,
         *,
         required_eligible_positions: int,
+        start_after_physical_row: int = -1,
     ) -> None:
         self.jsonl_path = Path(jsonl_path)
         if not self.jsonl_path.is_file():
@@ -544,9 +545,14 @@ class StructuredChatTrainingStream:
             raise ValueError("GGUF chat template source must be a nonempty string")
         if type(required_eligible_positions) is not int or required_eligible_positions <= 0:
             raise ValueError("required structured capacity must be a positive integer")
+        if type(start_after_physical_row) is not int:
+            raise TypeError("structured resume cursor must be an integer")
+        if start_after_physical_row < -1:
+            raise ValueError("structured resume cursor must be at least -1")
         self.tokenizer = tokenizer
         self.template = Template(chat_template_source)
         self.required_eligible_positions = required_eligible_positions
+        self.start_after_physical_row = start_after_physical_row
         self.bos_id = int(tokenizer.bos_id())
         self.bos_piece = tokenizer.id_to_piece(self.bos_id)
         if self.bos_id < 0 or not isinstance(self.bos_piece, str) or not self.bos_piece:
@@ -650,8 +656,12 @@ class StructuredChatTrainingStream:
     def __iter__(self) -> Iterator[LogicalSequence]:
         self.rejection_counts = {}
         accepted = 0
+        last_physical_row = -1
         with self.jsonl_path.open("r", encoding="utf-8") as handle:
             for physical_row, line in enumerate(handle):
+                last_physical_row = physical_row
+                if physical_row <= self.start_after_physical_row:
+                    continue
                 try:
                     row = json.loads(line)
                 except json.JSONDecodeError as error:
@@ -681,6 +691,11 @@ class StructuredChatTrainingStream:
                 yield sequence
                 if accepted == self.required_eligible_positions:
                     return
+        if self.start_after_physical_row > last_physical_row:
+            raise RuntimeError(
+                f"structured resume cursor {self.start_after_physical_row} is outside "
+                f"the JSONL physical row range ending at {last_physical_row}"
+            )
         raise RuntimeError(
             "structured SFT file exhausted before required eligible-position capacity: "
             f"accepted={accepted}, required={self.required_eligible_positions}, "
