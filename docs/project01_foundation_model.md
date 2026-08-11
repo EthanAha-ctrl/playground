@@ -116,10 +116,15 @@ The replacement Phase-1 experiment randomly initialized the complete current stu
 teacher-faithful two-block tail, and trained all 16 physical blocks plus final RMSNorm together. It
 was deliberately stopped on 2026-08-10 after 29,430,203 eligible tokens. The old trainer had no
 rolling checkpoint, so that run has metrics and TensorBoard history but no recoverable model state.
-Its ignored output directory is `artifacts/project01/student_full_random_mse_cosine_50m/`. No formal
-training process is active. The subsequent resumable run was stopped at 2,223,817 eligible tokens;
-its recovery boundary is
+Its ignored output directory is `artifacts/project01/student_full_random_mse_cosine_50m/`. The
+subsequent resumable run was stopped at 2,223,817 eligible tokens; its recovery boundary is
 `artifacts/project01/student_full_random_mse_cosine_50m_resumable/checkpoints/short-rolling.pt`.
+
+The pre-final-RMSNorm replacement run started from random initialization at token zero using commit
+`78948d8`. Its active output directory is
+`artifacts/project01/student_full_random_pre_final_norm_mse_cosine_50m_78948d8/`. Hidden loss uses
+teacher layer 30 and student semantic layer 15 before their final RMSNorm. Inference applies the
+copied, frozen teacher `output_norm.weight` afterward.
 
 ## 6. Data and stages
 

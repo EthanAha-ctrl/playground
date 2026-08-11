@@ -70,4 +70,4 @@
 - [x] Replace every claim that semantic layer 15/layer 30 is post-final-RMSNorm.
 - [x] Run all Project01 unit tests.
 - [x] Rebuild the wrapper and run the real CUDA teacher/student gate with fatal error behavior.
-- [ ] Start a new Phase 1 training run from token zero and verify initial metrics are written.
+- [x] Start a new Phase 1 training run from token zero and verify initial metrics are written.
