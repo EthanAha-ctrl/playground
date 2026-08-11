@@ -7,10 +7,70 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import project01_student_config
 from project01_student_config import load_student_config, validate_runtime_inputs
 
 
 class StudentConfigTests(unittest.TestCase):
+    def test_canonical_phase1_uses_one_pass_schedule_and_10m_checkpoints(self) -> None:
+        config = load_student_config(Path("configs/project01_student_phase1.json"))
+
+        self.assertEqual(config.profile.name, "unified_phase1")
+        self.assertEqual(config.profile.phase1_schedule_tokens, 1_870_000_000)
+        self.assertEqual(config.profile.reasoning_tokens, 0)
+        self.assertEqual(config.profile.total_tokens, 1_870_000_000)
+        self.assertEqual(config.profile.rolling_checkpoint_tokens, 10_000_000)
+        self.assertEqual(
+            int(config.profile.total_tokens * config.schedule.warmup_fraction),
+            37_400_000,
+        )
+
+    def test_phase1_guard_rejects_every_legacy_profile(self) -> None:
+        canonical = load_student_config(Path("configs/project01_student_phase1.json"))
+        project01_student_config.require_unified_phase1_profile(canonical)
+
+        for filename in (
+            "project01_student_100m.json",
+            "project01_student_350m.json",
+            "project01_student_10b.json",
+        ):
+            with self.subTest(filename=filename):
+                legacy = load_student_config(Path("configs") / filename)
+                with self.assertRaisesRegex(ValueError, "unified_phase1"):
+                    project01_student_config.require_unified_phase1_profile(legacy)
+
+    def test_phase1_runtime_inputs_do_not_require_deferred_reasoning_manifest(self) -> None:
+        payload = json.loads(Path("configs/project01_student_phase1.json").read_text())
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            required = {
+                name: root / name
+                for name in ("teacher_gguf", "tokenizer_model", "structured_corpus")
+            }
+            for path in required.values():
+                path.write_text("fixture", encoding="utf-8")
+            config_path = root / "phase1.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        **payload,
+                        "paths": {
+                            **{name: str(path) for name, path in required.items()},
+                            "reasoning_corpus": str(root / "missing-reasoning.json"),
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config = load_student_config(config_path)
+
+            resolved = project01_student_config.validate_phase1_runtime_inputs(config)
+
+        self.assertEqual(
+            resolved,
+            {name: str(path.resolve()) for name, path in required.items()},
+        )
+
     def test_three_profiles_have_exact_fixed_contracts(self) -> None:
         expected = {
             "project01_student_100m.json": (
@@ -31,7 +91,7 @@ class StudentConfigTests(unittest.TestCase):
                 config = load_student_config(Path("configs") / filename)
                 self.assertEqual(
                     (
-                        config.profile.structured_tokens,
+                        config.profile.phase1_schedule_tokens,
                         config.profile.reasoning_tokens,
                         config.profile.rolling_checkpoint_tokens,
                     ),
@@ -141,7 +201,7 @@ class StudentConfigTests(unittest.TestCase):
         expected_keys = {
             "profile": {
                 "name",
-                "structured_tokens",
+                "phase1_schedule_tokens",
                 "reasoning_tokens",
                 "rolling_checkpoint_tokens",
             },

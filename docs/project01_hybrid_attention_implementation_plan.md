@@ -14,7 +14,7 @@
 - Sliding attention must use FlashAttention 2.8.3.
 - All dependency, device, dtype, shape, compile, CUDA, and OOM errors terminate loudly.
 - `torch.compile` uses static shapes, `fullgraph=False`, `dynamic=False`, `suppress_errors=False`, and `error_on_recompile=True`.
-- The old reduced-tokenizer experiment files remain untracked and must not enter the commit.
+- The retired tokenizer/PCA runtime must remain absent.
 
 ---
 

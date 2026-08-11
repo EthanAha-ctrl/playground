@@ -194,7 +194,7 @@ def run_short(config_path: Path, workspace: Path) -> dict[str, object]:
         config.paths.structured_corpus,
         tokenizer,
         chat_template,
-        required_eligible_positions=config.profile.structured_tokens,
+        required_eligible_positions=config.profile.phase1_schedule_tokens,
     )
     batch = next(
         iter_static_short_batches(

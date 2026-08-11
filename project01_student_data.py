@@ -12,37 +12,16 @@ from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
-import pyarrow as pa
-import pyarrow.parquet as pq
 import torch
 from jinja2 import Template
 
-from build_project01_tokenizer import (
-    CORPUS_ROOT,
-    SOURCE_WEIGHTS,
-    allocate_token_quotas,
-    striped_row_group_order,
-)
 from project01_student_model import VarlenAttentionMetadata
 
 
-RAW_MAX_SEQUENCE_TOKENS = 2_048
 PHYSICAL_BATCH_TOKENS = 131_072
-RAW_MAX_SEQUENCES = 64
 SHORT_SEQUENCE_TOKENS = 8_192
 STATIC_SEQUENCE_SLOTS = 64
 STATIC_BUCKET_TOKENS = (8_192, 16_384, 32_768, 65_536, 131_072)
-
-
-def _validate_mapping(new_to_gemma: np.ndarray) -> np.ndarray:
-    mapping = np.asarray(new_to_gemma)
-    if mapping.ndim != 1 or not np.issubdtype(mapping.dtype, np.integer):
-        raise TypeError("new_to_gemma must be a one-dimensional integer array")
-    if mapping.size != 8_000:
-        raise ValueError(f"new_to_gemma must contain 8,000 entries, got {mapping.size}")
-    if np.any(mapping < 0):
-        raise ValueError("new_to_gemma contains a negative teacher token id")
-    return mapping.astype(np.int64, copy=False)
 
 
 def _budget_mask(
@@ -123,35 +102,6 @@ class LogicalSequence:
         return sum(
             eligible and valid
             for eligible, valid in zip(self.eligible_mask, self.valid_loss_mask)
-        )
-
-    @classmethod
-    def from_student_ids(
-        cls,
-        student_ids: Sequence[int],
-        new_to_gemma: np.ndarray,
-        *,
-        special_student_ids: frozenset[int],
-        source: str | None = None,
-        physical_row: int | None = None,
-        valid_loss_mask: Sequence[bool] | None = None,
-    ) -> "LogicalSequence":
-        mapping = np.asarray(new_to_gemma)
-        if mapping.ndim != 1 or not np.issubdtype(mapping.dtype, np.integer):
-            raise TypeError("new_to_gemma must be a one-dimensional integer array")
-        ids = tuple(int(token_id) for token_id in student_ids)
-        if not ids or min(ids) < 0 or max(ids) >= mapping.size:
-            raise ValueError("student token id is outside new_to_gemma")
-        special = frozenset(int(token_id) for token_id in special_student_ids)
-        eligible = tuple(token_id not in special for token_id in ids)
-        valid = (True,) * len(ids) if valid_loss_mask is None else tuple(valid_loss_mask)
-        return cls(
-            student_ids=ids,
-            teacher_ids=tuple(int(mapping[token_id]) for token_id in ids),
-            eligible_mask=eligible,
-            valid_loss_mask=valid,
-            source=source,
-            physical_row=physical_row,
         )
 
     @classmethod
@@ -349,30 +299,6 @@ def pack_static_student_bucket(
         raise RuntimeError("static bucket packer did not produce exactly 64 sequence slots")
     return packed
 
-def build_raw_training_sequence(
-    text: str,
-    tokenizer: Any,
-    new_to_gemma: np.ndarray,
-    *,
-    special_student_ids: frozenset[int],
-    source: str | None = None,
-    physical_row: int | None = None,
-) -> LogicalSequence:
-    if not isinstance(text, str):
-        raise TypeError("raw corpus text must be a string")
-    mapping = _validate_mapping(new_to_gemma)
-    bos_id = int(tokenizer.bos_id())
-    encoded = tokenizer.encode(text, out_type=int, add_bos=False, add_eos=False)
-    ids = [bos_id, *(int(token_id) for token_id in encoded[: RAW_MAX_SEQUENCE_TOKENS - 1])]
-    return LogicalSequence.from_student_ids(
-        ids,
-        mapping,
-        special_student_ids=special_student_ids,
-        source=source,
-        physical_row=physical_row,
-    )
-
-
 def pack_student_batch(
     sequences: Sequence[LogicalSequence],
     *,
@@ -380,26 +306,17 @@ def pack_student_batch(
     max_tokens: int = PHYSICAL_BATCH_TOKENS,
     remaining_eligible_budget: int,
 ) -> StudentPhysicalBatch:
-    if phase not in {"raw", "structured", "short_structured", "reasoning"}:
+    if phase not in {"structured", "short_structured", "reasoning"}:
         raise ValueError(f"invalid training phase: {phase!r}")
     if not sequences:
         raise ValueError("cannot pack an empty sequence list")
     if max_tokens <= 0 or max_tokens > PHYSICAL_BATCH_TOKENS:
         raise ValueError(f"invalid physical token limit: {max_tokens}")
-    if phase == "raw" and len(sequences) > RAW_MAX_SEQUENCES:
-        raise ValueError(f"raw batch has more than {RAW_MAX_SEQUENCES} logical sequences")
     total_tokens = sum(len(sequence.student_ids) for sequence in sequences)
     if total_tokens > max_tokens:
         raise ValueError(
             f"physical token count {total_tokens} exceeds configured limit {max_tokens}"
         )
-    if phase == "raw" and any(
-        len(sequence.student_ids) > RAW_MAX_SEQUENCE_TOKENS
-        for sequence in sequences
-        if not sequence.is_dummy
-    ):
-        raise ValueError("raw logical sequence exceeds 2,048 tokens")
-
     student_ids: list[int] = []
     teacher_ids: list[int] = []
     positions: list[int] = []
@@ -446,83 +363,6 @@ def pack_student_batch(
     )
 
 
-class RawTrainingStream:
-    """Replay SmolLM2 parquet row groups in the tokenizer-reduction order."""
-
-    def __init__(
-        self,
-        tokenizer: Any,
-        new_to_gemma: np.ndarray,
-        *,
-        special_student_ids: frozenset[int],
-        target_eligible_positions: int,
-        corpus_root: Path = CORPUS_ROOT,
-        source_weights: Mapping[str, int] = SOURCE_WEIGHTS,
-    ) -> None:
-        if target_eligible_positions <= 0:
-            raise ValueError("raw target eligible positions must be positive")
-        self.tokenizer = tokenizer
-        self.new_to_gemma = _validate_mapping(new_to_gemma)
-        self.special_student_ids = frozenset(int(x) for x in special_student_ids)
-        self.target_eligible_positions = int(target_eligible_positions)
-        self.source_quotas = allocate_token_quotas(
-            self.target_eligible_positions,
-            source_weights,
-        )
-        data_dir = Path(corpus_root) / "data"
-        expected = [data_dir / f"train-{index:05d}-of-00085.parquet" for index in range(85)]
-        if any(not path.is_file() for path in expected):
-            missing = next(path for path in expected if not path.is_file())
-            raise FileNotFoundError(f"required raw corpus shard is missing: {missing}")
-        self.shards = tuple(expected)
-
-    def __iter__(self) -> Iterator[LogicalSequence]:
-        parquet_files = [pq.ParquetFile(path) for path in self.shards]
-        for path, parquet_file in zip(self.shards, parquet_files):
-            schema = parquet_file.schema_arrow
-            if schema.names != ["text", "source"] or any(
-                schema.field(name).type != pa.string() for name in ("text", "source")
-            ):
-                raise RuntimeError(f"unexpected raw parquet schema: {path}")
-        remaining = dict(self.source_quotas)
-        physical_row = 0
-        counts = [parquet_file.num_row_groups for parquet_file in parquet_files]
-        for shard_index, row_group_index in striped_row_group_order(counts):
-            table = parquet_files[shard_index].read_row_group(
-                row_group_index,
-                columns=["text", "source"],
-            )
-            for text, source in zip(table["text"].to_pylist(), table["source"].to_pylist()):
-                row = physical_row
-                physical_row += 1
-                if not isinstance(text, str) or not isinstance(source, str):
-                    raise RuntimeError(f"null raw corpus value at striped physical row {row}")
-                if source not in remaining:
-                    raise RuntimeError(f"unexpected raw corpus source {source!r} at row {row}")
-                if remaining[source] == 0:
-                    continue
-                sequence = build_raw_training_sequence(
-                    text,
-                    self.tokenizer,
-                    self.new_to_gemma,
-                    special_student_ids=self.special_student_ids,
-                    source=source,
-                    physical_row=row,
-                )
-                if sequence.eligible_count == 0:
-                    continue
-                valid, taken = _budget_mask(
-                    sequence.eligible_mask,
-                    sequence.valid_loss_mask,
-                    remaining[source],
-                )
-                remaining[source] -= taken
-                yield dataclasses.replace(sequence, valid_loss_mask=valid)
-                if not any(remaining.values()):
-                    return
-        raise RuntimeError(f"raw corpus exhausted before exact source quotas: {remaining}")
-
-
 class StructuredChatTrainingStream:
     """Deterministic Gemma-formatted non-thinking SFT replay in physical row order."""
 
@@ -535,24 +375,33 @@ class StructuredChatTrainingStream:
         tokenizer: Any,
         chat_template_source: str,
         *,
-        required_eligible_positions: int,
+        required_eligible_positions: int | None,
         start_after_physical_row: int = -1,
+        stop_at_eof: bool = False,
     ) -> None:
         self.jsonl_path = Path(jsonl_path)
         if not self.jsonl_path.is_file():
             raise FileNotFoundError(f"structured SFT JSONL is missing: {self.jsonl_path}")
         if not isinstance(chat_template_source, str) or not chat_template_source:
             raise ValueError("GGUF chat template source must be a nonempty string")
-        if type(required_eligible_positions) is not int or required_eligible_positions <= 0:
+        if required_eligible_positions is not None and (
+            type(required_eligible_positions) is not int
+            or required_eligible_positions <= 0
+        ):
             raise ValueError("required structured capacity must be a positive integer")
         if type(start_after_physical_row) is not int:
             raise TypeError("structured resume cursor must be an integer")
         if start_after_physical_row < -1:
             raise ValueError("structured resume cursor must be at least -1")
+        if type(stop_at_eof) is not bool:
+            raise TypeError("structured stop_at_eof must be Boolean")
+        if required_eligible_positions is None and not stop_at_eof:
+            raise ValueError("unbounded structured replay requires stop_at_eof=True")
         self.tokenizer = tokenizer
         self.template = Template(chat_template_source)
         self.required_eligible_positions = required_eligible_positions
         self.start_after_physical_row = start_after_physical_row
+        self.stop_at_eof = stop_at_eof
         self.bos_id = int(tokenizer.bos_id())
         self.bos_piece = tokenizer.id_to_piece(self.bos_id)
         if self.bos_id < 0 or not isinstance(self.bos_piece, str) or not self.bos_piece:
@@ -561,6 +410,8 @@ class StructuredChatTrainingStream:
         if tokenizer.id_to_piece(self.turn_end_id) != "<turn|>":
             raise RuntimeError("Gemma tokenizer does not preserve <turn|> as one token")
         self.rejection_counts: dict[str, int] = {}
+        self.source_exhausted = False
+        self.accepted_eligible_positions = 0
 
     @staticmethod
     def _has_tool_payload(record: Mapping[str, Any]) -> bool:
@@ -655,6 +506,8 @@ class StructuredChatTrainingStream:
 
     def __iter__(self) -> Iterator[LogicalSequence]:
         self.rejection_counts = {}
+        self.source_exhausted = False
+        self.accepted_eligible_positions = 0
         accepted = 0
         last_physical_row = -1
         with self.jsonl_path.open("r", encoding="utf-8") as handle:
@@ -682,20 +535,30 @@ class StructuredChatTrainingStream:
                         self.rejection_counts.get("overlength", 0) + 1
                     )
                     continue
-                remaining = self.required_eligible_positions - accepted
-                sequence, taken = apply_sequence_budget(
-                    sequence,
-                    remaining_eligible_budget=remaining,
-                )
+                if self.required_eligible_positions is None:
+                    taken = sequence.eligible_count
+                else:
+                    remaining = self.required_eligible_positions - accepted
+                    sequence, taken = apply_sequence_budget(
+                        sequence,
+                        remaining_eligible_budget=remaining,
+                    )
                 accepted += taken
+                self.accepted_eligible_positions = accepted
                 yield sequence
-                if accepted == self.required_eligible_positions:
+                if (
+                    self.required_eligible_positions is not None
+                    and accepted == self.required_eligible_positions
+                ):
                     return
         if self.start_after_physical_row > last_physical_row:
             raise RuntimeError(
                 f"structured resume cursor {self.start_after_physical_row} is outside "
                 f"the JSONL physical row range ending at {last_physical_row}"
             )
+        self.source_exhausted = True
+        if self.stop_at_eof:
+            return
         raise RuntimeError(
             "structured SFT file exhausted before required eligible-position capacity: "
             f"accepted={accepted}, required={self.required_eligible_positions}, "

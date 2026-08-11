@@ -18,11 +18,14 @@ from project01_periodic_eval import (
     PERIODIC_EVAL_FIELDS,
     validate_periodic_eval_metrics,
 )
+from project01_student_config import UNIFIED_PHASE1_PROFILE_NAME
 
 
 CHECKPOINT_SCHEMA_VERSION = 4
 ROUTER_STATUS = "deferred"
-FIXED_PROFILES = frozenset({"local_100m", "server_350m", "full_10b"})
+FIXED_PROFILES = frozenset(
+    {UNIFIED_PHASE1_PROFILE_NAME, "local_100m", "server_350m", "full_10b"}
+)
 METRIC_FIELDS = frozenset(
     {
         "step",

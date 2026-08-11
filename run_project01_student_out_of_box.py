@@ -10,15 +10,15 @@ import sentencepiece as spm
 import torch
 
 from gguf_reader import GGUFReader
-from preflight_project01_teacher_reasoning_prompts import load_special_student_ids
 from project01_out_of_box_prompts import OUT_OF_BOX_PROMPTS
 from project01_student_checkpoint import load_checkpoint_strict
-from project01_student_config import load_student_config
+from project01_student_config import UNIFIED_PHASE1_CONFIG_PATH, load_student_config
 from project01_student_generation import (
     MAX_CONTEXT_TOKENS,
     build_out_of_box_prompt_ids,
     decode_visible_tokens,
     greedy_student_generation,
+    load_special_student_ids,
 )
 from project01_student_model import build_student
 from project01_frozen_vocabulary import (
@@ -27,7 +27,7 @@ from project01_frozen_vocabulary import (
 )
 
 
-CONFIG_PATH = Path("configs/project01_student_100m.json")
+CONFIG_PATH = UNIFIED_PHASE1_CONFIG_PATH
 CHECKPOINT_PATH = Path(
     "artifacts/project01/student_full_width_100m/checkpoints/short-complete.pt"
 )

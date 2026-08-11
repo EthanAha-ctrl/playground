@@ -29,7 +29,10 @@ from llama_cpp_gemma4_teacher import LlamaCppGemma4Teacher
 from project01_student_config import (
     OptimizerConfig,
     Project01StudentConfig,
+    UNIFIED_PHASE1_CONFIG_PATH,
     load_student_config,
+    require_unified_phase1_profile,
+    validate_phase1_runtime_inputs,
     validate_runtime_inputs,
 )
 from project01_student_data import (
@@ -127,16 +130,16 @@ class TokenCosineScheduler:
 
     def lr_at(self, global_eligible_tokens: int) -> float:
         progress = int(global_eligible_tokens)
-        if progress < 0 or progress > self.total_tokens:
-            raise ValueError(
-                f"scheduler progress {progress} is outside [0, {self.total_tokens}]"
-            )
+        if progress < 0:
+            raise ValueError(f"scheduler progress {progress} must be nonnegative")
         if progress < self.warmup_tokens:
             return self.peak_lr * progress / self.warmup_tokens
+        minimum = self.peak_lr * self.final_lr_fraction
+        if progress >= self.total_tokens:
+            return minimum
         cosine_progress = (progress - self.warmup_tokens) / (
             self.total_tokens - self.warmup_tokens
         )
-        minimum = self.peak_lr * self.final_lr_fraction
         return minimum + 0.5 * (self.peak_lr - minimum) * (
             1.0 + math.cos(math.pi * cosine_progress)
         )
@@ -188,7 +191,6 @@ def short_periodic_eval_due_after_step(
     *,
     stop_requested: bool,
     phase_eligible_tokens: int,
-    structured_token_budget: int,
     global_eligible_tokens: int,
     last_checkpoint_tokens: int,
     last_eval_tokens: int,
@@ -196,10 +198,10 @@ def short_periodic_eval_due_after_step(
 ) -> bool:
     if type(stop_requested) is not bool:
         raise TypeError("short periodic stop_requested must be Boolean")
-    if type(phase_eligible_tokens) is not int or type(structured_token_budget) is not int:
-        raise TypeError("short periodic phase counters must be integers")
-    if structured_token_budget <= 0 or not 0 <= phase_eligible_tokens <= structured_token_budget:
-        raise ValueError("short periodic phase progress is outside its token budget")
+    if type(phase_eligible_tokens) is not int:
+        raise TypeError("short periodic phase counter must be an integer")
+    if phase_eligible_tokens < 0:
+        raise ValueError("short periodic phase progress must be nonnegative")
     if global_eligible_tokens != phase_eligible_tokens:
         raise ValueError("short periodic global and phase token progress must match")
     checkpoint_due = rolling_checkpoint_due(
@@ -218,7 +220,6 @@ def short_periodic_eval_due_after_step(
         )
     return (
         not stop_requested
-        and phase_eligible_tokens < structured_token_budget
         and checkpoint_due
     )
 
@@ -240,12 +241,37 @@ def short_resume_tensorboard_purge_step(
     )
 
 
+def resolve_short_completion(
+    *,
+    phase_eligible_tokens: int,
+    global_eligible_tokens: int,
+    source_exhausted: bool,
+) -> str:
+    if any(
+        type(value) is not int
+        for value in (
+            phase_eligible_tokens,
+            global_eligible_tokens,
+        )
+    ):
+        raise TypeError("short completion token counters must be integers")
+    if type(source_exhausted) is not bool:
+        raise TypeError("short completion source_exhausted must be Boolean")
+    if phase_eligible_tokens <= 0:
+        raise RuntimeError("short completion has no eligible tokens")
+    if global_eligible_tokens != phase_eligible_tokens:
+        raise RuntimeError("short completion global and phase token counters differ")
+    if source_exhausted:
+        return "source_exhausted"
+    raise RuntimeError("short-distill ended without reaching source EOF")
+
+
 @dataclasses.dataclass(frozen=True)
 class ShortStageResume:
     state: CheckpointState
     optimizer_steps: int
     elapsed_seconds: float
-    remaining_structured_tokens: int
+    remaining_structured_tokens: int | None
     last_checkpoint_tokens: int
 
 
@@ -254,9 +280,11 @@ def load_short_resume_checkpoint(
     *,
     expected_provenance: Mapping[str, str],
     expected_profile_name: str,
-    structured_token_budget: int,
+    structured_token_budget: int | None,
 ) -> ShortStageResume:
-    if type(structured_token_budget) is not int or structured_token_budget <= 0:
+    if structured_token_budget is not None and (
+        type(structured_token_budget) is not int or structured_token_budget <= 0
+    ):
         raise ValueError("structured resume token budget must be a positive integer")
     state = load_checkpoint_strict(Path(path), expected_provenance)
     if state.profile_name != expected_profile_name:
@@ -270,11 +298,13 @@ def load_short_resume_checkpoint(
         )
     if state.cursor.global_eligible_tokens != state.cursor.phase_eligible_tokens:
         raise RuntimeError("short resume global and phase token progress must match")
-    remaining = structured_token_budget - state.cursor.phase_eligible_tokens
-    if remaining <= 0:
-        raise RuntimeError(
-            f"short resume has no remaining structured tokens: {remaining}"
-        )
+    remaining = (
+        None
+        if structured_token_budget is None
+        else structured_token_budget - state.cursor.phase_eligible_tokens
+    )
+    if remaining is not None and remaining <= 0:
+        raise RuntimeError(f"short resume has no remaining structured tokens: {remaining}")
     optimizer_steps = state.scheduler_state["optimizer_steps"]
     elapsed_seconds = float(state.scheduler_state["elapsed_seconds"])
     return ShortStageResume(
@@ -1122,8 +1152,9 @@ def run_short_distill_stage(
     gate_report_path = Path(gate_report_path)
     output_dir = Path(output_dir)
     config = load_student_config(config_path)
+    require_unified_phase1_profile(config)
     _load_passing_gate(gate_report_path, config_path, require_h100=False)
-    validate_runtime_inputs(config)
+    validate_phase1_runtime_inputs(config)
     tokenizer, chat_template_source = _load_training_data_contracts(config)
     checkpoints = output_dir / "checkpoints"
     checkpoints.mkdir(parents=True, exist_ok=True)
@@ -1171,7 +1202,7 @@ def run_short_distill_stage(
         structured_phase_tokens = 0
         structured_physical_row = -1
         last_checkpoint_tokens = 0
-        remaining_structured_tokens = config.profile.structured_tokens
+        remaining_structured_tokens = None
         last_eval_tokens = 0
         resume_boundary_metric: dict[str, Any] | None = None
         tensorboard_purge_step: int | None = None
@@ -1180,7 +1211,7 @@ def run_short_distill_stage(
             resume_checkpoint_path,
             expected_provenance=provenance,
             expected_profile_name=config.profile.name,
-            structured_token_budget=config.profile.structured_tokens,
+            structured_token_budget=None,
         )
         student.load_state_dict(resume.state.model_state, strict=True)
         optimizer.load_state_dict(resume.state.optimizer_state)
@@ -1221,12 +1252,14 @@ def run_short_distill_stage(
         chat_template_source,
         required_eligible_positions=remaining_structured_tokens,
         start_after_physical_row=structured_physical_row,
+        stop_at_eof=True,
     )
     started = time.monotonic() - elapsed_before_resume
     last_loss: HiddenAlignmentOutput | None = None
     rolling_path = checkpoints / "short-rolling.pt"
     stop_controller = ShortStageStopController()
     interrupted_result: dict[str, Any] | None = None
+    completion_reason: str | None = None
 
     def signal_handler(signum: int, _frame: Any) -> None:
         stop_controller.request(signum)
@@ -1357,7 +1390,6 @@ def run_short_distill_stage(
                     if short_periodic_eval_due_after_step(
                         stop_requested=stop_controller.stop_requested,
                         phase_eligible_tokens=structured_phase_tokens,
-                        structured_token_budget=config.profile.structured_tokens,
                         global_eligible_tokens=accumulator.global_eligible_tokens,
                         last_checkpoint_tokens=last_checkpoint_tokens,
                         last_eval_tokens=last_eval_tokens,
@@ -1389,19 +1421,12 @@ def run_short_distill_stage(
                 partial = accumulator.force_partial_step()
                 if partial is not None:
                     write_step_metric(metric_writer, tensorboard_writer, partial)
-                if structured_phase_tokens != config.profile.structured_tokens:
-                    raise RuntimeError(
-                        "short-distill structured phase did not consume its exact token budget"
-                    )
-                if accumulator.global_eligible_tokens != config.profile.structured_tokens:
-                    raise RuntimeError(
-                        "short-distill global progress differs from structured budget"
-                    )
-                if periodic_milestone_due(
-                    accumulator.global_eligible_tokens,
-                    last_eval_tokens,
-                    config.profile.rolling_checkpoint_tokens,
-                ):
+                completion_reason = resolve_short_completion(
+                    phase_eligible_tokens=structured_phase_tokens,
+                    global_eligible_tokens=accumulator.global_eligible_tokens,
+                    source_exhausted=structured_stream.source_exhausted,
+                )
+                if last_eval_tokens != accumulator.global_eligible_tokens:
                     run_periodic_eval(save_checkpoint=False)
     finally:
         for signum, previous in previous_handlers.items():
@@ -1409,6 +1434,8 @@ def run_short_distill_stage(
 
     if interrupted_result is not None:
         return interrupted_result
+    if completion_reason is None:
+        raise RuntimeError("short-distill completion reason was not recorded")
 
     _save_stage_checkpoint(
         checkpoints / "short-complete.pt",
@@ -1430,6 +1457,7 @@ def run_short_distill_stage(
         "schema_version": 1,
         "status": "complete",
         "stage": "short-distill",
+        "completion_reason": completion_reason,
         "global_eligible_tokens": accumulator.global_eligible_tokens,
         "structured_eligible_tokens": structured_phase_tokens,
         "optimizer_steps": optimizer_steps,
@@ -2140,7 +2168,7 @@ def _load_passing_gate(
 
 def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", type=Path, required=True)
+    parser.add_argument("--profile", type=Path, default=UNIFIED_PHASE1_CONFIG_PATH)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--gate-only", action="store_true")
     action.add_argument(

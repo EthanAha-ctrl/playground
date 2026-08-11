@@ -1,7 +1,7 @@
 # Project01 Full-Width Student Distillation Design
 
-Date: 2026-08-10
-Status: Phase-1 stopped at 2,223,817 tokens with a resumable rolling checkpoint; no training process active
+Date: 2026-08-11
+Status: the legacy 50M experiment is complete; the unified Phase 1 trajectory has not started
 
 ## Goal
 
@@ -143,14 +143,16 @@ preserved the teacher's first token exactly (`818 → 818`). Student hidden14 pr
 `<channel|>` tokens. This failure is the reason cosine alignment was added to every layer and every
 valid token position.
 
-The current resumable replacement run was stopped at 2,223,817 eligible tokens. Its model, BF16
+The earlier resumable replacement run was stopped at 2,223,817 eligible tokens. Its model, BF16
 AdamW moments, scheduler position, physical-row cursor, and elapsed time are preserved in
 `artifacts/project01/student_full_random_mse_cosine_50m_resumable/checkpoints/short-rolling.pt`.
 
-## Phase 1: 50M structured non-thinking tokens
+## Phase 1: unified structured non-thinking trajectory
 
-Phase 1 consumes exactly `50,000,000` eligible Gemma tokens. It contains no raw documents and no
-thinking trajectories.
+Phase 1 consumes the complete structured source exactly once. Its estimated schedule length is
+`1,870,000,000` eligible Gemma tokens; the former 50M and 300M budgets are observation or
+manual-stop points on this trajectory. It contains no unstructured documents and no thinking
+trajectories.
 
 ```text
 source: /mnt/s8t/dataset-corpus/jingyaogong/minimind_dataset/sft_t2t.jsonl
@@ -168,13 +170,13 @@ rendering must produce the GGUF role, channel, turn, and EOG tokens. Rows with m
 non-string content, invalid alternation, missing terminators, or over-8192 serialization are
 rejected with a counted reason. JSON or schema corruption is fatal. Traversal follows physical
 JSONL row order with no shuffle, random augmentation, repeat, or replacement. Exhausting the file
-before 50M tokens is fatal.
+completes Phase 1 at the actual accumulated token count.
 
 Logical conversations remain separate causal sequences. Packed `cu_seqlens` drive both FA2 local
 attention and the xFormers block-diagonal full-attention bias; positions restart at zero. Multiple
 conversations fill one static 8192-token physical microbatch, and isolated dummy sequences fill
 unused slots. Gradient accumulation targets 131072 real positions per optimizer step.
-Special-token positions count toward the exact 50M budget and hidden loss.
+Special-token positions count toward the unified token count and hidden loss.
 
 ## Phase 2 and Phase 3
 
@@ -202,12 +204,17 @@ Current RTX 6000 Ada work stops after Phase 1. Before H100 execution, a 131072-t
 must run and terminate loudly on OOM. It may not reduce context, precision, token budget, or batch
 shape automatically.
 
-The controller defaults to Phase 1 only. Later H100 continuation reuses the same output directory
+The controller defaults to Phase 1 and `configs/project01_student_phase1.json`. Later H100
+continuation reuses the same output directory
 and its `short-complete.pt` checkpoint through the explicit
 `--continue-deferred-h100-stages` flag. Starting all three stages in a fresh H100 run requires the
 separate `--include-deferred-h100-stages` flag. Neither mode is selected implicitly.
 The CUDA gate command follows the same boundary: `--gate-only` runs the 8192-token Phase-1 gate;
 the 131072-token Phase-2/3 gates require `--include-deferred-h100-gates`.
+
+`short-distill` accepts only the `unified_phase1` profile. The old `local_100m`, `server_350m`, and
+`full_10b` configs remain for Phase 2/3 continuation from checkpoints with their exact legacy
+provenance. They cannot start or resume the canonical Phase 1 trajectory.
 
 ## Optimizer and runtime
 
@@ -218,7 +225,8 @@ betas:                     (0.9, 0.95)
 epsilon:                   1e-8
 weight decay:              0.01
 global grad clip:          1.0
-warmup:                    first 2% of complete 100M profile
+schedule horizon:          1,870,000,000 estimated tokens
+warmup:                    first 37,400,000 tokens
 final LR:                  10% of peak
 trainable parameters:      BF16
 gradients:                 BF16
@@ -247,13 +255,13 @@ Per-optimizer-step output entropy, top-1 agreement, and output-KD metrics are ab
 training objective constructs no logits. Fixed periodic evaluation constructs logits only for ten
 short prefill prompts.
 
-Phase-1 completion publishes `short-complete.pt` at exactly 50M eligible tokens. The checkpoint
+Phase-1 completion publishes `short-complete.pt` at source EOF. The checkpoint
 contains only trainable student state, BF16 AdamW state, scheduler/cursor state, configuration and
 source hashes, GGUF/tokenizer provenance, and `router_status: deferred`.
 
 During Phase 1, `checkpoints/short-rolling.pt` is atomically replaced when progress crosses each
-global-zero-anchored rolling boundary at an optimizer step; the local boundaries are 10M, 20M, 30M,
-and 40M eligible tokens. An early controlled-stop checkpoint does not shift them. `SIGINT` and
+global-zero-anchored 10M boundary at an optimizer step for the full trajectory. An early
+controlled-stop checkpoint does not shift them. `SIGINT` and
 `SIGTERM` request a controlled stop after the current physical microbatch, including a partial
 optimizer step when needed, followed by metrics flush, rolling checkpoint publication, an explicit
 interrupted report, and GPU release. A second signal aborts immediately.
@@ -265,8 +273,8 @@ schemas. Metrics newer than the selected checkpoint are atomically removed befor
 TensorBoard resume writer purges those same later token steps. Any mismatch is fatal, and checkpoint
 discovery is never automatic.
 
-Every non-final rolling checkpoint is followed by resident, prefill-only evaluation of fixed prompt
-IDs `1..10`; the 50M evaluation precedes `short-complete.pt`. Prompts use the GGUF structured
+Every rolling checkpoint is followed by resident, prefill-only evaluation of fixed prompt IDs
+`1..10`; a final evaluation at the exact completion count precedes `short-complete.pt`. Prompts use the GGUF structured
 non-thinking template. Results append to `periodic_eval_metrics.jsonl` and the active training
 TensorBoard stream under `eval/*` at the actual checkpoint token step. They include teacher/student
 full-vocabulary entropy, top-1 agreement, aggregate hidden MSE/cosine, and all 15 per-layer

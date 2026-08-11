@@ -48,12 +48,20 @@ def fixture_state() -> CheckpointState:
             reasoning_physical_row=-1,
         ),
         profile_name="local_100m",
-        provenance={"config_sha256": "a" * 64, "pca_sha256": "b" * 64},
+        provenance={"config_sha256": "a" * 64, "teacher_gguf_sha256": "b" * 64},
         software_versions={"torch": torch.__version__},
     )
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_unified_phase1_checkpoint_profile_is_valid(self) -> None:
+        state = fixture_state()
+        unified = CheckpointState(
+            **{**state.__dict__, "profile_name": "unified_phase1"}
+        )
+
+        unified.validate()
+
     def test_short_rolling_checkpoint_atomically_replaces_older_progress(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "short-rolling.pt"

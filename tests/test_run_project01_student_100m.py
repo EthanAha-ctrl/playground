@@ -18,6 +18,18 @@ from run_project01_student_100m import (
 
 
 class ControllerTests(unittest.TestCase):
+    def test_controller_defaults_to_canonical_phase1_profile(self) -> None:
+        parsed = parse_cli(
+            [
+                "--gate-report",
+                "reports/gate.json",
+                "--output-dir",
+                "artifacts/project01/run",
+            ]
+        )
+
+        self.assertEqual(parsed.profile, Path("configs/project01_student_phase1.json"))
+
     def test_resume_checkpoint_is_forwarded_only_to_short_stage(self) -> None:
         checkpoint = Path("artifacts/project01/run/checkpoints/short-rolling.pt")
         commands = build_stage_commands(

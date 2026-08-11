@@ -12,6 +12,8 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from project01_student_config import UNIFIED_PHASE1_CONFIG_PATH
+
 
 STAGES = ("short-distill", "materialize-long", "long-distill")
 PHASE1_STAGES = ("short-distill",)
@@ -219,7 +221,7 @@ def run_controller(
 
 def parse_cli(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", required=True, type=Path)
+    parser.add_argument("--profile", type=Path, default=UNIFIED_PHASE1_CONFIG_PATH)
     parser.add_argument("--gate-report", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     deferred = parser.add_mutually_exclusive_group()

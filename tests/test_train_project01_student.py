@@ -94,6 +94,21 @@ class SchedulerAndMetricTests(unittest.TestCase):
         self.assertEqual(resume.last_checkpoint_tokens, 20_000_000)
         self.assertEqual(resume.state.cursor.structured_physical_row, 91)
 
+    def test_epoch_driven_resume_has_no_synthetic_remaining_token_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "short-rolling.pt"
+            provenance = self._resume_checkpoint(path)
+
+            resume = load_short_resume_checkpoint(
+                path,
+                expected_provenance=provenance,
+                expected_profile_name="local_100m",
+                structured_token_budget=None,
+            )
+
+        self.assertIsNone(resume.remaining_structured_tokens)
+        self.assertEqual(resume.state.cursor.structured_physical_row, 91)
+
     def test_short_resume_rejects_profile_phase_and_completed_budget(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "short-rolling.pt"
@@ -177,7 +192,6 @@ class SchedulerAndMetricTests(unittest.TestCase):
     def test_stop_signal_defers_crossed_milestone_evaluation_to_resume(self) -> None:
         common = {
             "phase_eligible_tokens": 10_100_000,
-            "structured_token_budget": 50_000_000,
             "global_eligible_tokens": 10_100_000,
             "last_checkpoint_tokens": 2_223_817,
             "last_eval_tokens": 0,
@@ -219,9 +233,33 @@ class SchedulerAndMetricTests(unittest.TestCase):
         self.assertLess(abs(scheduler.lr_at(50_000_000) - scheduler.lr_at(49_999_999)), 1e-10)
         self.assertEqual(scheduler.lr_at(0), 0.0)
         self.assertAlmostEqual(scheduler.lr_at(100_000_000), 3e-5)
-        for invalid in (-1, 100_000_001):
-            with self.assertRaises(ValueError):
-                scheduler.lr_at(invalid)
+        with self.assertRaises(ValueError):
+            scheduler.lr_at(-1)
+
+    def test_scheduler_holds_final_lr_after_estimated_one_pass_horizon(self) -> None:
+        scheduler = TokenCosineScheduler(1_870_000_000, 0.02, 3e-4, 0.1)
+
+        self.assertEqual(scheduler.warmup_tokens, 37_400_000)
+        self.assertAlmostEqual(scheduler.lr_at(1_870_000_000), 3e-5)
+        self.assertAlmostEqual(scheduler.lr_at(1_950_000_000), 3e-5)
+        with self.assertRaises(ValueError):
+            scheduler.lr_at(-1)
+
+    def test_short_completion_requires_source_eof(self) -> None:
+        self.assertEqual(
+            train_project01_student.resolve_short_completion(
+                phase_eligible_tokens=1_860_000_000,
+                global_eligible_tokens=1_860_000_000,
+                source_exhausted=True,
+            ),
+            "source_exhausted",
+        )
+        with self.assertRaisesRegex(RuntimeError, "source EOF"):
+            train_project01_student.resolve_short_completion(
+                phase_eligible_tokens=1_870_000_000,
+                global_eligible_tokens=1_870_000_000,
+                source_exhausted=False,
+            )
 
     def test_metric_contains_mse_and_cosine_alignment(self) -> None:
         class Capture:
@@ -418,6 +456,21 @@ class RuntimeDependencyTests(unittest.TestCase):
 
 
 class StageSourceContractTests(unittest.TestCase):
+    def test_training_cli_defaults_to_canonical_phase1_profile(self) -> None:
+        parsed = parse_cli(["--gate-only"])
+
+        self.assertEqual(parsed.profile, Path("configs/project01_student_phase1.json"))
+
+    def test_short_distill_rejects_legacy_profile_before_gate_or_cuda(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(ValueError, "unified_phase1"):
+                run_short_distill_stage(
+                    Path("configs/project01_student_100m.json"),
+                    root / "missing-gate.json",
+                    root / "output",
+                )
+
     def test_resume_checkpoint_cli_is_valid_only_for_short_distill(self) -> None:
         common = [
             "--profile",
@@ -439,12 +492,11 @@ class StageSourceContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "short-distill"):
             parse_cli(invalid)
 
-    def test_phase1_source_has_no_pca_output_kd_or_raw_stream(self) -> None:
+    def test_phase1_source_has_no_pca_or_output_kd(self) -> None:
         source = inspect.getsource(run_short_distill_stage)
         for retired in (
             "load_teacher_pca_bases",
             "load_selected_teacher_embedding",
-            "RawTrainingStream",
             "ReasoningTrainingStream",
             "teacher_logits_8k",
             "output_kd",
@@ -453,7 +505,7 @@ class StageSourceContractTests(unittest.TestCase):
         ):
             self.assertNotIn(retired, source)
         self.assertIn("StructuredChatTrainingStream", source)
-        self.assertIn("structured_tokens", source)
+        self.assertIn("stop_at_eof=True", source)
         self.assertIn('phase="short_structured"', source)
 
     def test_phase1_source_integrates_periodic_eval_and_history_repair(self) -> None:

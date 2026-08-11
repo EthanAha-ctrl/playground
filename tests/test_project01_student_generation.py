@@ -13,9 +13,9 @@ from project01_student_generation import (
     MAX_CONTEXT_TOKENS,
     build_out_of_box_prompt_ids,
     decode_visible_tokens,
+    load_special_student_ids,
     run_autoregressive_loop,
 )
-from preflight_project01_teacher_reasoning_prompts import load_special_student_ids
 
 
 TOKENIZER_PATH = Path("cache/gemma/tokenizer/tokenizer_gemma4.model")

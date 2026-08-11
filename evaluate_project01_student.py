@@ -22,7 +22,6 @@ from torch.utils.tensorboard import SummaryWriter
 
 from gguf_reader import GGUFReader
 from llama_cpp_gemma4_teacher import LlamaCppGemma4Teacher
-from preflight_project01_teacher_reasoning_prompts import load_special_student_ids
 from project01_eval_logits import (
     full_vocab_distribution_metrics,
     select_fixed_prompts,
@@ -38,6 +37,7 @@ from project01_student_generation import (
     build_out_of_box_prompt_ids,
     decode_visible_tokens,
     greedy_student_generation,
+    load_special_student_ids,
 )
 from project01_student_loss import TEACHER_LAYERS, direct_hidden_alignment
 from project01_student_model import build_student

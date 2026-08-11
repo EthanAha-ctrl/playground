@@ -18,21 +18,11 @@ from project01_student_data import (
     ReasoningTrainingStream,
     STATIC_BUCKET_TOKENS,
     StructuredChatTrainingStream,
-    build_raw_training_sequence,
     pack_student_batch,
     pack_static_student_bucket,
     route_reasoning_sequences,
     select_static_bucket,
 )
-
-
-class FakeTokenizer:
-    def bos_id(self) -> int:
-        return 2
-
-    def encode(self, text: str, *, out_type: type[int], add_bos: bool, add_eos: bool) -> list[int]:
-        self.options = (out_type, add_bos, add_eos)
-        return [4] * len(text)
 
 
 class FakeGemmaTokenizer:
@@ -97,25 +87,14 @@ def write_jsonl(path: Path, rows: list[object]) -> None:
 
 
 def sequence(ids: list[int], *, special: frozenset[int] = frozenset({2})) -> LogicalSequence:
-    mapping = np.arange(32, dtype=np.int64) + 100
-    return LogicalSequence.from_student_ids(ids, mapping, special_student_ids=special)
-
-
-class RawSequenceTests(unittest.TestCase):
-    def test_raw_sequence_uses_bos_and_discards_tail(self) -> None:
-        tokenizer = FakeTokenizer()
-        mapping = np.arange(8000, dtype=np.int64) + 100
-        result = build_raw_training_sequence(
-            "x" * 5000,
-            tokenizer,
-            mapping,
-            special_student_ids=frozenset({2}),
-        )
-        self.assertEqual(result.student_ids[0], 2)
-        self.assertEqual(len(result.student_ids), 2048)
-        self.assertEqual(result.positions.tolist(), list(range(2048)))
-        self.assertEqual(tokenizer.options, (int, False, False))
-        self.assertEqual(result.teacher_ids[0], 102)
+    token_ids = tuple(ids)
+    eligible = tuple(token_id not in special for token_id in token_ids)
+    return LogicalSequence(
+        student_ids=token_ids,
+        teacher_ids=token_ids,
+        eligible_mask=eligible,
+        valid_loss_mask=(True,) * len(token_ids),
+    )
 
 
 class StructuredChatStreamTests(unittest.TestCase):
@@ -396,12 +375,31 @@ class StructuredChatStreamTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "capacity"):
                 list(stream)
 
+    def test_phase1_ceiling_mode_completes_cleanly_at_source_eof(self) -> None:
+        rows = self._valid_rows(2)
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, rows)
+            stream = StructuredChatTrainingStream(
+                path,
+                FakeGemmaTokenizer(),
+                STRUCTURED_TEMPLATE,
+                required_eligible_positions=None,
+                stop_at_eof=True,
+            )
+
+            sequences = list(stream)
+
+        self.assertEqual([sequence.physical_row for sequence in sequences], [0, 1])
+        self.assertTrue(stream.source_exhausted)
+        self.assertGreater(stream.accepted_eligible_positions, 0)
+        self.assertLess(stream.accepted_eligible_positions, 100_000)
 
 class PackingTests(unittest.TestCase):
     def test_packed_sequences_restart_positions_and_never_cross(self) -> None:
         batch = pack_student_batch(
             [sequence([2, 4, 5]), sequence([2, 7])],
-            phase="raw",
+            phase="structured",
             max_tokens=8,
             remaining_eligible_budget=10,
         )
@@ -426,7 +424,7 @@ class PackingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "physical token"):
             pack_student_batch(
                 [sequence([2, 4, 5])],
-                phase="raw",
+                phase="structured",
                 max_tokens=2,
                 remaining_eligible_budget=2,
             )
@@ -542,7 +540,7 @@ class StaticBucketPackingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "padding slot"):
             pack_static_student_bucket(
                 [sequence([4]) for _ in range(64)],
-                phase="raw",
+                phase="structured",
                 remaining_eligible_budget=64,
                 dummy_student_id=2,
                 dummy_teacher_id=102,

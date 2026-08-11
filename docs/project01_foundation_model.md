@@ -1,7 +1,7 @@
 # Project01 Foundation Model
 
-Date: 2026-08-10
-Status: Phase-1 stopped at 2,223,817 tokens with a resumable rolling checkpoint; no training process active
+Date: 2026-08-11
+Status: the legacy 50M experiment is complete; the unified Phase 1 trajectory has not started
 
 The active detailed contract is `docs/project01_student_distillation_design.md`. The active code
 plan is `docs/project01_full_width_student_implementation_plan.md`. Older 8K-tokenizer, PCA,
@@ -121,31 +121,35 @@ subsequent resumable run was stopped at 2,223,817 eligible tokens; its recovery 
 `artifacts/project01/student_full_random_mse_cosine_50m_resumable/checkpoints/short-rolling.pt`.
 
 The pre-final-RMSNorm replacement run started from random initialization at token zero using commit
-`78948d8`. Its active output directory is
+`78948d8` and completed its legacy 50M budget. Its output directory is
 `artifacts/project01/student_full_random_pre_final_norm_mse_cosine_50m_78948d8/`. Hidden loss uses
 teacher layer 30 and student semantic layer 15 before their final RMSNorm. Inference applies the
 copied, frozen teacher `output_norm.weight` afterward.
 
 ## 6. Data and stages
 
-### Phase 1: RTX 6000 Ada profile
+### Phase 1: unified structured trajectory
 
 ```text
-budget:          50,000,000 eligible Gemma tokens
+source passes:   1
+schedule tokens: 1,870,000,000 estimated eligible Gemma tokens
 composition:     100% structured non-thinking conversations
 source:          /mnt/s8t/dataset-corpus/jingyaogong/minimind_dataset/sft_t2t.jsonl
 template:        embedded GGUF chat template, enable_thinking=false
 sequence limit:  8192
 ```
 
-Phase 1 contains no raw SmolLM2 text. Raw text was removed after direct teacher tests showed that
-Gemma 4 IT does not provide the desired out-of-box behavior on that input form.
+Phase 1 uses only rows that already contain explicit system/user/assistant roles.
 
 Accepted rows preserve complete system/user/assistant conversations. Tool samples and stored
 reasoning fields are excluded. Physical JSONL order is deterministic. Complete conversations stay
 attention-isolated through packed `cu_seqlens`: FA2 consumes them directly for local layers, and
 xFormers converts them to its block-diagonal causal bias for full layers. Special-token positions
-count toward the 50M budget and loss.
+count toward the unified token count and loss.
+
+The source is consumed once. Its 5,109,432 rows are estimated from the completed 50M prefix to hold
+roughly 1.87B eligible Gemma tokens. Reaching JSONL EOF completes Phase 1 normally, without
+repeating rows. The final report records the actual count and `completion_reason: source_exhausted`.
 
 ### Phase 2 and Phase 3: deferred to H100 80GB
 
@@ -170,8 +174,10 @@ three stages in a fresh H100 output directory.
 Likewise, `--gate-only` checks Phase 1 by default, while `--include-deferred-h100-gates` explicitly
 adds the 131072-token Phase-2/3 gates.
 
-Larger future profiles remain configurable after the 100M sanity run demonstrates healthy loss
-and usable generation. Any future data ratio must be checked in explicitly.
+Phase 1 always uses `configs/project01_student_phase1.json`. The former 50M and 300M boundaries are
+observation or manual-stop points on this one trajectory. Passing `local_100m`, `server_350m`, or
+`full_10b` to `short-distill` terminates before gate or CUDA work. The old configs remain usable
+only with matching legacy checkpoints in the deferred Phase 2/3 paths.
 
 ## 7. Optimization and precision
 
@@ -189,8 +195,9 @@ loss arithmetic:          FP32
 optimizer-step target:    131072 real positions
 ```
 
-Warmup covers the first 2% of the complete 100M profile. Cosine decay reaches 10% of peak at the
-end of Phase 3 and is not reset between stages.
+The scheduler horizon is the estimated one-pass count of 1.87B tokens. Warmup covers its first 2%,
+exactly 37.4M tokens. Cosine decay reaches 10% of peak at 1.87B, then holds that final rate if the
+actual pass is longer. A controlled stop or resume does not reset it.
 
 ## 8. Runtime rules
 
@@ -207,8 +214,8 @@ end of Phase 3 and is not reset between stages.
 ## 9. Phase-1 checkpoint and evaluation contract
 
 Phase 1 atomically replaces `checkpoints/short-rolling.pt` at optimizer boundaries whenever global
-eligible-token progress crosses a checked-in interval boundary. The local profile uses boundaries
-10M, 20M, 30M, and 40M; an early signal checkpoint does not shift them. `SIGINT` or `SIGTERM`
+eligible-token progress crosses a checked-in interval boundary. The canonical interval is 10M from
+global token zero for the entire trajectory; an early signal checkpoint does not shift it. `SIGINT` or `SIGTERM`
 requests a controlled stop: finish the current physical
 microbatch, commit any partial accumulation, write metrics, save the rolling checkpoint, publish
 `short_distill_interrupted_report.json`, and release the teacher and GPU. A second signal aborts
@@ -223,8 +230,9 @@ There is no automatic checkpoint discovery.
 
 After each non-final rolling checkpoint is safely published, the resident teacher and student run
 a prefill-only evaluation on fixed prompt IDs `1..10` using structured non-thinking formatting.
-The 50M evaluation runs before immutable `short-complete.pt` publication. Aggregate teacher/student
-entropy, top-1 agreement, hidden MSE/cosine, and all 15 per-layer MSE/cosine values append to
+Evaluation runs at every 10M boundary. The final completion evaluation runs before immutable
+`short-complete.pt` publication. Aggregate teacher/student entropy, top-1 agreement, hidden
+MSE/cosine, and all 15 per-layer MSE/cosine values append to
 `periodic_eval_metrics.jsonl` and the existing training TensorBoard stream at the actual global-token
 step. Resume reconciles this history to the selected checkpoint and completes a missing
 checkpoint-boundary evaluation before reading another training batch. Evaluation failure terminates

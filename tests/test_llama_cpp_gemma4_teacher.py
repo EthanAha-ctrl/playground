@@ -11,18 +11,15 @@ import torch
 import llama_cpp_gemma4_teacher as teacher_module
 
 from llama_cpp_gemma4_teacher import (
-    CudaHiddenPCAAccumulator,
     LlamaCppDistillationBuffers,
     LlamaCppGemma4Teacher,
     LlamaCppGenerationResult,
     NUM_LAYERS,
-    _merge_mean_m2,
     _normalize_eligible_mask,
     _normalize_hidden_layer_numbers,
     _normalize_packed_hidden_metadata,
     _llama_split_equal_output_order,
     _resolve_batch_sizes,
-    _token_chunk_ranges,
     _validate_hidden_chunk_request,
     _validate_generation_parameters,
 )
@@ -266,7 +263,7 @@ class MultiSequenceHiddenContractTests(unittest.TestCase):
                     )
 
 
-class StreamingPCAContractTests(unittest.TestCase):
+class PackedMetadataMaskContractTests(unittest.TestCase):
     def test_boolean_eligible_mask_is_normalized_without_integer_coercion(self) -> None:
         expected = np.asarray([True, False, True], dtype=np.bool_)
         np.testing.assert_array_equal(
@@ -293,72 +290,6 @@ class StreamingPCAContractTests(unittest.TestCase):
                 with self.assertRaises((TypeError, ValueError)):
                     _normalize_eligible_mask(mask, token_count=token_count)
 
-    def test_chunk_ranges_are_contiguous_and_complete(self) -> None:
-        self.assertEqual(
-            _token_chunk_ranges(1025, 512),
-            ((0, 512), (512, 1024), (1024, 1025)),
-        )
-        for values in ((0, 512), (1, 0), (513, 513)):
-            with self.subTest(values=values):
-                with self.assertRaises(ValueError):
-                    _token_chunk_ranges(*values)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required")
-    def test_masked_accumulator_matches_direct_selected_statistics(self) -> None:
-        accumulator = CudaHiddenPCAAccumulator([2], hidden_size=3)
-        hidden = torch.tensor(
-            [[[1.0, 2.0, 3.0], [4.0, 8.0, 2.0], [7.0, 1.0, 9.0], [2.0, 6.0, 3.0]]],
-            dtype=torch.float32,
-            device="cuda:0",
-        )
-        mask = torch.tensor([True, False, True, True], dtype=torch.bool, device="cuda:0")
-        accumulator.update({2: hidden}, selection_mask=mask)
-
-        selected = hidden[0, mask].to(torch.float64)
-        self.assertEqual(accumulator.counts[2], selected.shape[0])
-        torch.testing.assert_close(accumulator.means[2], selected.mean(dim=0))
-        expected_centered = selected - selected.mean(dim=0)
-        torch.testing.assert_close(accumulator.m2[2], expected_centered.T @ expected_centered)
-
-        empty = torch.zeros((4,), dtype=torch.bool, device="cuda:0")
-        accumulator.update({2: hidden}, selection_mask=empty)
-        self.assertEqual(accumulator.counts[2], selected.shape[0])
-
-
-class ChanMergeTests(unittest.TestCase):
-    def test_merged_mean_and_m2_match_direct_statistics(self) -> None:
-        first = torch.tensor(
-            [[1.0, 2.0, 4.0], [3.0, 8.0, 5.0]],
-            dtype=torch.float64,
-        )
-        second = torch.tensor(
-            [[7.0, 1.0, 9.0], [2.0, 6.0, 3.0], [5.0, 4.0, 8.0]],
-            dtype=torch.float64,
-        )
-
-        first_mean = first.mean(dim=0)
-        first_centered = first - first_mean
-        first_m2 = first_centered.T @ first_centered
-        second_mean = second.mean(dim=0)
-        second_centered = second - second_mean
-        second_m2 = second_centered.T @ second_centered
-
-        count, mean, m2 = _merge_mean_m2(
-            first.shape[0],
-            first_mean,
-            first_m2,
-            second.shape[0],
-            second_mean,
-            second_m2,
-        )
-
-        combined = torch.cat((first, second), dim=0)
-        expected_mean = combined.mean(dim=0)
-        expected_centered = combined - expected_mean
-        expected_m2 = expected_centered.T @ expected_centered
-        self.assertEqual(count, combined.shape[0])
-        torch.testing.assert_close(mean, expected_mean)
-        torch.testing.assert_close(m2, expected_m2)
 
 
 class SampledGenerationContractTests(unittest.TestCase):

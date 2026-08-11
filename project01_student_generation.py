@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Literal
 
 import sentencepiece as spm
 import torch
 from jinja2 import Template
+from sentencepiece import sentencepiece_model_pb2
 
 from project01_student_data import LogicalSequence, pack_student_batch
 
@@ -21,6 +23,28 @@ MAX_CONTEXT_TOKENS = 131_072
 class GenerationResult:
     generated_ids: tuple[int, ...]
     stop_reason: Literal["eog", "context_exhausted"]
+
+
+def load_special_student_ids(model_path: Path) -> frozenset[int]:
+    model_path = Path(model_path)
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Gemma tokenizer is missing: {model_path}")
+    model = sentencepiece_model_pb2.ModelProto()
+    model.ParseFromString(model_path.read_bytes())
+    excluded_types = {
+        sentencepiece_model_pb2.ModelProto.SentencePiece.UNKNOWN,
+        sentencepiece_model_pb2.ModelProto.SentencePiece.CONTROL,
+        sentencepiece_model_pb2.ModelProto.SentencePiece.USER_DEFINED,
+    }
+    result = {
+        index for index, piece in enumerate(model.pieces) if piece.type in excluded_types
+    }
+    pad_id = int(model.trainer_spec.pad_id)
+    if pad_id >= 0:
+        result.add(pad_id)
+    if not result:
+        raise RuntimeError("Gemma tokenizer has no special-token IDs")
+    return frozenset(result)
 
 
 def build_out_of_box_prompt_ids(

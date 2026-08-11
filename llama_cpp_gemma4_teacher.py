@@ -31,9 +31,8 @@ FIXED_CUDA_TOOLKIT = Path("/usr/local/cuda-13.1")
 DEFAULT_N_BATCH_LIMIT = 4096
 DEFAULT_N_UBATCH_LIMIT = 512
 DISTILLATION_BACKEND_ERROR = (
-    "Project01 teacher distillation exposes CUDA hidden states. Arbitrary full-vocabulary "
-    "logits, host tensors, NumPy hidden buffers, and CPU fallback are forbidden; retained "
-    "8K logits are derived directly from the final CUDA hidden state."
+    "Project01 teacher distillation exposes CUDA hidden states only. Full-vocabulary logits, "
+    "host tensors, NumPy hidden buffers, and CPU fallback are forbidden."
 )
 _POST_NORM_FINAL_HIDDEN_CAPTURE_ID = NUM_LAYERS + 1
 
@@ -134,13 +133,6 @@ class LlamaCppDistillationBuffers:
         return self.post_norm_final_hidden
 
 
-@dataclasses.dataclass(frozen=True)
-class LayerPCA:
-    mean: torch.Tensor
-    eigenvalues: torch.Tensor
-    basis: torch.Tensor
-
-
 def _normalize_hidden_layer_numbers(
     hidden_layer_numbers: tuple[int, ...] | list[int],
 ) -> tuple[int, ...]:
@@ -168,341 +160,6 @@ def _hidden_capture_ids(
     if include_post_norm_final_hidden:
         return (*layers, _POST_NORM_FINAL_HIDDEN_CAPTURE_ID)
     return layers
-
-
-def _merge_mean_m2(
-    count: int,
-    mean: torch.Tensor,
-    m2: torch.Tensor,
-    batch_count: int,
-    batch_mean: torch.Tensor,
-    batch_m2: torch.Tensor,
-) -> tuple[int, torch.Tensor, torch.Tensor]:
-    """Merge two populations with the Chan parallel-variance identity."""
-
-    if count <= 0 or batch_count <= 0:
-        raise ValueError("both populations must contain at least one sample")
-    total_count = count + batch_count
-    delta = batch_mean - mean
-    merged_mean = mean + delta * (batch_count / total_count)
-    correction = torch.outer(delta, delta) * (count * batch_count / total_count)
-    return total_count, merged_mean, m2 + batch_m2 + correction
-
-
-class CudaHiddenPCAAccumulator:
-    """Per-layer CUDA float64 mean/M2 statistics for exact hidden-state PCA."""
-
-    def __init__(
-        self,
-        hidden_layer_numbers: tuple[int, ...] | list[int],
-        *,
-        hidden_size: int = EMBED_DIM,
-        device: str | torch.device = "cuda:0",
-    ) -> None:
-        self.hidden_layer_numbers = _normalize_hidden_layer_numbers(hidden_layer_numbers)
-        self.hidden_size = int(hidden_size)
-        self.device = torch.device(device)
-        if self.hidden_size <= 0:
-            raise ValueError("hidden_size must be positive")
-        if self.device.type != "cuda":
-            raise ValueError("Project01 PCA statistics require a CUDA device")
-        if not torch.cuda.is_available():
-            raise RuntimeError("CUDA is required for Project01 PCA statistics")
-
-        self.counts = {layer_number: 0 for layer_number in self.hidden_layer_numbers}
-        self.means = {
-            layer_number: torch.zeros(
-                (self.hidden_size,), dtype=torch.float64, device=self.device
-            )
-            for layer_number in self.hidden_layer_numbers
-        }
-        self.m2 = {
-            layer_number: torch.zeros(
-                (self.hidden_size, self.hidden_size),
-                dtype=torch.float64,
-                device=self.device,
-            )
-            for layer_number in self.hidden_layer_numbers
-        }
-
-    @torch.inference_mode()
-    def update(
-        self,
-        hidden_states: dict[int, torch.Tensor],
-        *,
-        selection_mask: torch.Tensor | None = None,
-    ) -> None:
-        if tuple(hidden_states) != self.hidden_layer_numbers:
-            raise ValueError(
-                "hidden state layers/order must exactly match the PCA accumulator: "
-                f"expected {self.hidden_layer_numbers}, got {tuple(hidden_states)}"
-            )
-        for layer_number in self.hidden_layer_numbers:
-            hidden = hidden_states[layer_number]
-            if hidden.device != self.device or not hidden.is_cuda:
-                raise ValueError(
-                    f"layer {layer_number} hidden state must be on {self.device}, got {hidden.device}"
-                )
-            if hidden.dtype != torch.float32:
-                raise ValueError(
-                    f"layer {layer_number} hidden state must be float32, got {hidden.dtype}"
-                )
-            if hidden.ndim != 3 or hidden.shape[0] != 1 or hidden.shape[2] != self.hidden_size:
-                raise ValueError(
-                    f"layer {layer_number} hidden state must have shape [1, T, {self.hidden_size}], "
-                    f"got {tuple(hidden.shape)}"
-                )
-            if not hidden.is_contiguous():
-                raise ValueError(f"layer {layer_number} hidden state must be contiguous")
-
-            if selection_mask is not None:
-                if not isinstance(selection_mask, torch.Tensor):
-                    raise TypeError("selection_mask must be a torch.Tensor")
-                if selection_mask.dtype != torch.bool:
-                    raise TypeError(
-                        f"selection_mask must have bool dtype, got {selection_mask.dtype}"
-                    )
-                if selection_mask.device != self.device or not selection_mask.is_cuda:
-                    raise ValueError(
-                        f"selection_mask must be on {self.device}, got {selection_mask.device}"
-                    )
-                if selection_mask.ndim != 1 or selection_mask.shape[0] != hidden.shape[1]:
-                    raise ValueError(
-                        "selection_mask must have shape "
-                        f"[{hidden.shape[1]}], got {tuple(selection_mask.shape)}"
-                    )
-
-            samples = hidden.reshape(-1, self.hidden_size).to(dtype=torch.float64)
-            if selection_mask is not None:
-                samples = samples[selection_mask]
-            batch_count = samples.shape[0]
-            if batch_count == 0:
-                continue
-            batch_mean = samples.mean(dim=0)
-            centered = samples - batch_mean
-            batch_m2 = centered.T @ centered
-
-            count = self.counts[layer_number]
-            if count == 0:
-                self.counts[layer_number] = batch_count
-                self.means[layer_number].copy_(batch_mean)
-                self.m2[layer_number].copy_(batch_m2)
-                continue
-            merged_count, merged_mean, merged_m2 = _merge_mean_m2(
-                count,
-                self.means[layer_number],
-                self.m2[layer_number],
-                batch_count,
-                batch_mean,
-                batch_m2,
-            )
-            self.counts[layer_number] = merged_count
-            self.means[layer_number] = merged_mean
-            self.m2[layer_number] = merged_m2
-
-    def covariance(self, layer_number: int) -> torch.Tensor:
-        if layer_number not in self.counts:
-            raise KeyError(f"layer {layer_number} is not tracked")
-        count = self.counts[layer_number]
-        if count < 2:
-            raise RuntimeError(
-                f"layer {layer_number} needs at least two samples, currently has {count}"
-            )
-        return self.m2[layer_number] / (count - 1)
-
-    def state_dict(self) -> dict[str, object]:
-        return {
-            "schema_version": 1,
-            "hidden_layer_numbers": self.hidden_layer_numbers,
-            "hidden_size": self.hidden_size,
-            "counts": dict(self.counts),
-            "means": {
-                layer_number: tensor.detach().to(device="cpu", dtype=torch.float64).clone()
-                for layer_number, tensor in self.means.items()
-            },
-            "m2": {
-                layer_number: tensor.detach().to(device="cpu", dtype=torch.float64).clone()
-                for layer_number, tensor in self.m2.items()
-            },
-        }
-
-    @torch.inference_mode()
-    def load_state_dict(self, state: dict[str, object]) -> None:
-        if not isinstance(state, dict) or state.get("schema_version") != 1:
-            raise RuntimeError("invalid PCA accumulator state schema")
-        if tuple(state.get("hidden_layer_numbers", ())) != self.hidden_layer_numbers:
-            raise RuntimeError("PCA accumulator state layer contract mismatch")
-        if state.get("hidden_size") != self.hidden_size:
-            raise RuntimeError("PCA accumulator state hidden size mismatch")
-        counts = state.get("counts")
-        means = state.get("means")
-        m2_values = state.get("m2")
-        if not isinstance(counts, dict) or not isinstance(means, dict) or not isinstance(m2_values, dict):
-            raise RuntimeError("PCA accumulator state dictionaries are missing")
-        for layer_number in self.hidden_layer_numbers:
-            count = counts.get(layer_number)
-            mean = means.get(layer_number)
-            m2 = m2_values.get(layer_number)
-            if type(count) is not int or count < 0:
-                raise RuntimeError(f"invalid PCA count for layer {layer_number}: {count!r}")
-            if not isinstance(mean, torch.Tensor) or mean.dtype != torch.float64 or mean.shape != (self.hidden_size,):
-                raise RuntimeError(f"invalid PCA mean for layer {layer_number}")
-            if not isinstance(m2, torch.Tensor) or m2.dtype != torch.float64 or m2.shape != (
-                self.hidden_size,
-                self.hidden_size,
-            ):
-                raise RuntimeError(f"invalid PCA M2 for layer {layer_number}")
-            if not bool(torch.isfinite(mean).all()) or not bool(torch.isfinite(m2).all()):
-                raise RuntimeError(f"non-finite PCA state for layer {layer_number}")
-            if not torch.allclose(m2, m2.T, rtol=1e-10, atol=1e-10):
-                raise RuntimeError(f"asymmetric PCA M2 for layer {layer_number}")
-            self.counts[layer_number] = count
-            self.means[layer_number].copy_(mean.to(self.device))
-            self.m2[layer_number].copy_(m2.to(self.device))
-
-    @torch.inference_mode()
-    def merge(self, other: "CudaHiddenPCAAccumulator") -> None:
-        if not isinstance(other, CudaHiddenPCAAccumulator):
-            raise TypeError("other must be a CudaHiddenPCAAccumulator")
-        if (
-            other.hidden_layer_numbers != self.hidden_layer_numbers
-            or other.hidden_size != self.hidden_size
-            or other.device != self.device
-        ):
-            raise ValueError("PCA accumulator merge contract mismatch")
-        for layer_number in self.hidden_layer_numbers:
-            other_count = other.counts[layer_number]
-            if other_count == 0:
-                continue
-            count = self.counts[layer_number]
-            if count == 0:
-                self.counts[layer_number] = other_count
-                self.means[layer_number].copy_(other.means[layer_number])
-                self.m2[layer_number].copy_(other.m2[layer_number])
-                continue
-            merged_count, merged_mean, merged_m2 = _merge_mean_m2(
-                count,
-                self.means[layer_number],
-                self.m2[layer_number],
-                other_count,
-                other.means[layer_number],
-                other.m2[layer_number],
-            )
-            self.counts[layer_number] = merged_count
-            self.means[layer_number].copy_(merged_mean)
-            self.m2[layer_number].copy_(merged_m2)
-
-
-@torch.inference_mode()
-def eigendecompose_accumulator(
-    accumulator: CudaHiddenPCAAccumulator,
-    *,
-    output_dim: int = 768,
-) -> dict[int, LayerPCA]:
-    if not isinstance(accumulator, CudaHiddenPCAAccumulator):
-        raise TypeError("accumulator must be a CudaHiddenPCAAccumulator")
-    output_dim = int(output_dim)
-    if output_dim <= 0 or output_dim > accumulator.hidden_size:
-        raise ValueError(f"output_dim must be in [1, {accumulator.hidden_size}]")
-    result: dict[int, LayerPCA] = {}
-    for layer_number in accumulator.hidden_layer_numbers:
-        covariance = accumulator.covariance(layer_number)
-        if covariance.dtype != torch.float64 or not covariance.is_cuda:
-            raise RuntimeError("PCA covariance must be CUDA float64")
-        if not bool(torch.isfinite(covariance).all()):
-            raise RuntimeError(f"non-finite covariance for layer {layer_number}")
-        if not torch.allclose(covariance, covariance.T, rtol=1e-10, atol=1e-10):
-            raise RuntimeError(f"asymmetric covariance for layer {layer_number}")
-        eigenvalues, eigenvectors = torch.linalg.eigh(covariance)
-        eigenvalues = torch.flip(eigenvalues, dims=(0,))
-        eigenvectors = torch.flip(eigenvectors, dims=(1,))
-        if eigenvalues[0] <= 0 or eigenvalues[-1] < -eigenvalues[0] * 1e-8:
-            raise RuntimeError(f"covariance is not positive semidefinite for layer {layer_number}")
-        eigenvalues = torch.clamp_min(eigenvalues, 0.0)
-        basis = eigenvectors[:, :output_dim].contiguous()
-        pivot_rows = torch.argmax(torch.abs(basis), dim=0)
-        pivot_values = basis[pivot_rows, torch.arange(output_dim, device=basis.device)]
-        signs = torch.where(pivot_values < 0, -torch.ones_like(pivot_values), torch.ones_like(pivot_values))
-        basis = (basis * signs).contiguous()
-        result[layer_number] = LayerPCA(
-            mean=accumulator.means[layer_number].clone(),
-            eigenvalues=eigenvalues.contiguous(),
-            basis=basis,
-        )
-    return result
-
-
-def project_hidden_direct(
-    hidden: torch.Tensor,
-    basis: torch.Tensor,
-    *,
-    saved_mean: torch.Tensor,
-) -> torch.Tensor:
-    if hidden.shape[-1] != basis.shape[0] or saved_mean.shape != (basis.shape[0],):
-        raise ValueError("hidden, basis, and saved mean shapes are incompatible")
-    if hidden.device != basis.device or saved_mean.device != basis.device:
-        raise ValueError("hidden, basis, and saved mean must use the same device")
-    return hidden @ basis
-
-
-def convergence_metrics(
-    previous: dict[int, LayerPCA],
-    final: dict[int, LayerPCA],
-    heldout_energy_previous: dict[int, float],
-    heldout_energy_final: dict[int, float],
-) -> dict[int, dict[str, object]]:
-    if tuple(previous) != tuple(final):
-        raise ValueError("previous and final PCA layers/order differ")
-    if set(previous) != set(heldout_energy_previous) or set(previous) != set(heldout_energy_final):
-        raise ValueError("held-out energy layers differ from PCA layers")
-    result: dict[int, dict[str, object]] = {}
-    for layer_number in previous:
-        previous_layer = previous[layer_number]
-        final_layer = final[layer_number]
-        if previous_layer.basis.shape != final_layer.basis.shape:
-            raise ValueError(f"PCA basis shape drift for layer {layer_number}")
-        output_dim = previous_layer.basis.shape[1]
-        cross = previous_layer.basis.T @ final_layer.basis
-        singular_values = torch.linalg.svdvals(cross).clamp(0.0, 1.0)
-        projector_overlap = float(torch.sum(singular_values.square()) / output_dim)
-        previous_explained = float(
-            previous_layer.eigenvalues[:output_dim].sum() / previous_layer.eigenvalues.sum()
-        )
-        final_explained = float(
-            final_layer.eigenvalues[:output_dim].sum() / final_layer.eigenvalues.sum()
-        )
-        if previous_explained <= 0:
-            raise RuntimeError(f"nonpositive explained variance for layer {layer_number}")
-        explained_drift = abs(final_explained - previous_explained) / previous_explained
-        previous_eigen = previous_layer.eigenvalues[:output_dim]
-        final_eigen = final_layer.eigenvalues[:output_dim]
-        previous_eigen = previous_eigen / torch.linalg.vector_norm(previous_eigen)
-        final_eigen = final_eigen / torch.linalg.vector_norm(final_eigen)
-        eigenvalue_drift = float(torch.linalg.vector_norm(final_eigen - previous_eigen))
-        previous_energy = float(heldout_energy_previous[layer_number])
-        final_energy = float(heldout_energy_final[layer_number])
-        if previous_energy <= 0 or final_energy < 0:
-            raise RuntimeError(f"invalid held-out energy for layer {layer_number}")
-        energy_drift = abs(final_energy - previous_energy) / previous_energy
-        passed = (
-            projector_overlap >= 0.99
-            and explained_drift <= 0.01
-            and eigenvalue_drift <= 0.01
-            and energy_drift <= 0.01
-        )
-        result[layer_number] = {
-            "projector_overlap": projector_overlap,
-            "explained_variance_previous": previous_explained,
-            "explained_variance_final": final_explained,
-            "explained_variance_drift": explained_drift,
-            "normalized_eigenvalue_l2_drift": eigenvalue_drift,
-            "heldout_energy_previous": previous_energy,
-            "heldout_energy_final": final_energy,
-            "heldout_energy_drift": energy_drift,
-            "principal_angles_radians": torch.arccos(singular_values).detach().cpu().tolist(),
-            "passed": passed,
-        }
-    return result
 
 
 def _as_path(value: str | PathLike[str] | Path) -> Path:
@@ -947,19 +604,6 @@ def _llama_split_equal_output_order(
     return np.ascontiguousarray(order, dtype=np.int32)
 
 
-def _token_chunk_ranges(token_count: int, chunk_size: int) -> tuple[tuple[int, int], ...]:
-    if token_count <= 0:
-        raise ValueError("token_count must be positive")
-    if chunk_size <= 0 or chunk_size > DEFAULT_N_UBATCH_LIMIT:
-        raise ValueError(
-            f"chunk_size must be in [1, {DEFAULT_N_UBATCH_LIMIT}], got {chunk_size}"
-        )
-    return tuple(
-        (start, min(start + chunk_size, token_count))
-        for start in range(0, token_count, chunk_size)
-    )
-
-
 class LlamaCppGemma4Teacher:
     """Fixed llama.cpp CUDA Q4 teacher for hidden distillation and runtime gates."""
 
@@ -1182,59 +826,6 @@ class LlamaCppGemma4Teacher:
             }
         return LlamaCppDistillationBuffers(hidden_states=hidden_states)
 
-    @torch.inference_mode()
-    def accumulate_pca_for_packed_batch(
-        self,
-        tokens: torch.Tensor | np.ndarray | list[int],
-        positions: torch.Tensor | np.ndarray | list[int],
-        sequence_ids: torch.Tensor | np.ndarray | list[int],
-        eligible_mask: torch.Tensor | np.ndarray | list[bool],
-        accumulator: CudaHiddenPCAAccumulator,
-        *,
-        chunk_size: int = DEFAULT_N_UBATCH_LIMIT,
-    ) -> int:
-        token_ids, normalized_positions, normalized_sequence_ids, eligible = (
-            _normalize_packed_hidden_metadata(
-                tokens,
-                positions,
-                sequence_ids,
-                eligible_mask,
-                n_ctx=self.n_ctx,
-                n_batch=self.n_batch,
-                n_seq_max=self.n_seq_max,
-            )
-        )
-        if not isinstance(accumulator, CudaHiddenPCAAccumulator):
-            raise TypeError("accumulator must be a CudaHiddenPCAAccumulator")
-        if accumulator.hidden_size != self.hidden_size:
-            raise ValueError(
-                f"accumulator hidden size {accumulator.hidden_size} does not match teacher "
-                f"hidden size {self.hidden_size}"
-            )
-        if accumulator.device != torch.device("cuda", 0):
-            raise ValueError(f"accumulator must use cuda:0, got {accumulator.device}")
-        chunk_size = int(chunk_size)
-        if chunk_size <= 0 or chunk_size > self.n_ubatch:
-            raise ValueError(f"chunk_size must be in [1, {self.n_ubatch}], got {chunk_size}")
-
-        for start in range(0, token_ids.shape[0], chunk_size):
-            end = min(start + chunk_size, token_ids.shape[0])
-            buffers = self._hidden_batch_chunk_cuda(
-                token_ids[start:end],
-                normalized_positions[start:end],
-                normalized_sequence_ids[start:end],
-                clear_kv=start == 0,
-                hidden_layer_numbers=accumulator.hidden_layer_numbers,
-            )
-            chunk_mask = torch.from_numpy(eligible[start:end]).to(
-                device=accumulator.device,
-                non_blocking=False,
-            )
-            accumulator.update(buffers.hidden_states, selection_mask=chunk_mask)
-            torch.cuda.synchronize(accumulator.device)
-            del buffers, chunk_mask
-        return int(eligible.sum(dtype=np.int64))
-
     def distillation_chunks_for_packed_batch(
         self,
         tokens: torch.Tensor | np.ndarray | list[int],
@@ -1291,8 +882,8 @@ class LlamaCppGemma4Teacher:
     ) -> LlamaCppDistillationBuffers:
         if loss_mask is not None:
             raise ValueError(
-                "loss_mask is unsupported by raw hidden extraction; "
-                "use accumulate_pca_for_tokens() with an explicit Boolean eligible_mask"
+                "loss_mask is unsupported by teacher hidden extraction; apply the mask "
+                "when computing the student loss"
             )
         if logit_token_ids is not None:
             raise ValueError(DISTILLATION_BACKEND_ERROR)
@@ -1305,60 +896,6 @@ class LlamaCppGemma4Teacher:
             hidden_layer_numbers=hidden_layer_numbers,
             include_post_norm_final_hidden=return_final_hidden_states,
         )
-
-    @torch.inference_mode()
-    def accumulate_pca_for_tokens(
-        self,
-        tokens: torch.Tensor | np.ndarray | list[int] | list[list[int]],
-        eligible_mask: torch.Tensor | np.ndarray | list[bool],
-        accumulator: CudaHiddenPCAAccumulator,
-        *,
-        chunk_size: int = DEFAULT_N_UBATCH_LIMIT,
-    ) -> int:
-        token_ids = _normalize_tokens(tokens)
-        if token_ids.shape[0] > self.n_ctx:
-            raise ValueError(
-                f"token count {token_ids.shape[0]} exceeds teacher n_ctx {self.n_ctx}"
-            )
-        if not isinstance(accumulator, CudaHiddenPCAAccumulator):
-            raise TypeError("accumulator must be a CudaHiddenPCAAccumulator")
-        if accumulator.hidden_size != self.hidden_size:
-            raise ValueError(
-                f"accumulator hidden size {accumulator.hidden_size} does not match teacher "
-                f"hidden size {self.hidden_size}"
-            )
-        if accumulator.device != torch.device("cuda", 0):
-            raise ValueError(
-                f"accumulator must use cuda:0, got {accumulator.device}"
-            )
-        if chunk_size > self.n_ubatch:
-            raise ValueError(
-                f"chunk_size {chunk_size} exceeds teacher n_ubatch {self.n_ubatch}"
-            )
-        ranges = _token_chunk_ranges(token_ids.shape[0], chunk_size)
-        eligible = _normalize_eligible_mask(
-            eligible_mask,
-            token_count=token_ids.shape[0],
-        )
-
-        for start, end in ranges:
-            buffers = self._hidden_chunk_cuda(
-                token_ids[start:end],
-                position_start=start,
-                clear_kv=start == 0,
-                hidden_layer_numbers=accumulator.hidden_layer_numbers,
-            )
-            chunk_mask = torch.from_numpy(eligible[start:end]).to(
-                device=accumulator.device,
-                non_blocking=False,
-            )
-            accumulator.update(
-                buffers.hidden_states,
-                selection_mask=chunk_mask,
-            )
-            torch.cuda.synchronize(accumulator.device)
-            del buffers, chunk_mask
-        return int(eligible.sum(dtype=np.int64))
 
     def logits_for_tokens(
         self,

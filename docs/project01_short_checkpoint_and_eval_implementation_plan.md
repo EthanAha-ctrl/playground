@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - Training loss remains `0.5 * raw MSE + 0.5 * (1 - cosine similarity)`.
-- Local profile rolling interval remains exactly `10,000,000` eligible tokens.
+- Unified Phase 1 rolling interval remains exactly `10,000,000` eligible tokens.
 - No environment-variable configuration, automatic resume, dtype fallback, CPU fallback, or attention fallback.
 - Checkpoint writes occur only after an optimizer step with zero pending gradients.
 - Eval uses full 262,144-token logits, FP32 teacher final hidden, shared frozen `E.T`, and softcap 30.
@@ -101,7 +101,7 @@ Run trainer/controller tests and confirm the new CLI and resume path are absent.
 
 - [x] **Step 3: Implement resume initialization**
 
-For a new run, keep random model initialization, empty AdamW, token zero, fresh metrics, and cursor `-1`. For resume, load strict checkpoint provenance before model state, restore optimizer moments, verify BF16 state, restore token scheduler position and optimizer step, compute `remaining = structured_tokens - phase_eligible_tokens`, require positive remaining, require existing metrics, append JSONL, and instantiate the stream with `start_after_physical_row=cursor`.
+For a new run, keep random model initialization, empty AdamW, token zero, fresh metrics, and cursor `-1`. For resume, load strict checkpoint provenance before model state, restore optimizer moments, verify BF16 state, restore token scheduler position and optimizer step, require existing metrics, append JSONL, and instantiate the one-pass stream with `start_after_physical_row=cursor` and `stop_at_eof=True`.
 
 - [x] **Step 4: Preserve controller semantics**
 
@@ -175,4 +175,4 @@ Use a temporary workspace and tiny exact token budget. Complete one optimizer st
 
 - [x] **Step 4: Inspect final diff and status**
 
-Confirm unrelated untracked reduced-tokenizer files remain untouched, generated artifacts are ignored, no formal training process exists, and TensorBoard may remain available for historical logs.
+Confirm the retired tokenizer/PCA runtime is absent, generated artifacts remain ignored, no formal training process exists, and TensorBoard may remain available for historical logs.

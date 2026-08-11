@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- The local profile evaluates at global 10M, 20M, 30M, 40M, and 50M milestones.
+- Unified Phase 1 evaluates at every global 10M milestone and once at source EOF.
 - Milestones remain anchored to global token zero after an early signal checkpoint and resume.
 - Periodic evaluation uses fixed prompt IDs `1..10`, structured non-thinking formatting, and prefill only.
 - The resident teacher, student, and frozen 262,144-token vocabulary table are reused.
@@ -156,4 +156,4 @@ Run the Phase-1 CUDA gate outside the sandbox with a temporary report. Confirm t
 
 - [x] **Step 5: Inspect final state**
 
-Confirm no training process exists, the stopped 2,223,817-token checkpoint remains untouched, generated training artifacts remain ignored, and the three unrelated reduced-tokenizer files remain untracked.
+Confirm no training process exists, the stopped 2,223,817-token checkpoint remains untouched, generated training artifacts remain ignored, and the retired tokenizer/PCA runtime is absent.

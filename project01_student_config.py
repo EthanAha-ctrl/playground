@@ -29,13 +29,13 @@ class StudentArchitecture:
 @dataclasses.dataclass(frozen=True)
 class TrainingProfile:
     name: str
-    structured_tokens: int
+    phase1_schedule_tokens: int
     reasoning_tokens: int
     rolling_checkpoint_tokens: int
 
     @property
     def total_tokens(self) -> int:
-        return self.structured_tokens + self.reasoning_tokens
+        return self.phase1_schedule_tokens + self.reasoning_tokens
 
 
 @dataclasses.dataclass(frozen=True)
@@ -118,7 +118,10 @@ _SECTION_KEYS = {
     "loss": frozenset({"hidden_objective"}),
 }
 _FIXED_PIPELINE = PipelineConfig(4, 4, 4, 4, 4, 4)
+UNIFIED_PHASE1_PROFILE_NAME = "unified_phase1"
+UNIFIED_PHASE1_CONFIG_PATH = Path("configs/project01_student_phase1.json")
 _PROFILE_BUDGETS = {
+    UNIFIED_PHASE1_PROFILE_NAME: (1_870_000_000, 0, 10_000_000),
     "local_100m": (50_000_000, 50_000_000, 10_000_000),
     "server_350m": (300_000_000, 50_000_000, 25_000_000),
     "full_10b": (8_571_428_571, 1_428_571_429, 100_000_000),
@@ -184,7 +187,7 @@ def load_student_config(path: Path) -> Project01StudentConfig:
         raise ValueError(f"unknown fixed profile: {profile.name}")
     _require_exact(
         (
-            profile.structured_tokens,
+            profile.phase1_schedule_tokens,
             profile.reasoning_tokens,
             profile.rolling_checkpoint_tokens,
         ),
@@ -246,14 +249,37 @@ def load_student_config(path: Path) -> Project01StudentConfig:
     )
 
 
-def validate_runtime_inputs(config: Project01StudentConfig) -> dict[str, str]:
-    required = {
-        "teacher_gguf": config.paths.teacher_gguf,
-        "tokenizer_model": config.paths.tokenizer_model,
-        "structured_corpus": config.paths.structured_corpus,
-        "reasoning_corpus": config.paths.reasoning_corpus,
-    }
+def require_unified_phase1_profile(config: Project01StudentConfig) -> None:
+    if config.profile.name != UNIFIED_PHASE1_PROFILE_NAME:
+        raise ValueError(
+            "short-distill requires the canonical unified_phase1 profile; "
+            f"got {config.profile.name!r}"
+        )
+
+
+def _validate_paths(required: Mapping[str, Path]) -> dict[str, str]:
     missing = [f"{label}={path}" for label, path in required.items() if not path.exists()]
     if missing:
         raise FileNotFoundError("missing Project01 runtime inputs: " + ", ".join(missing))
     return {label: str(path.resolve()) for label, path in required.items()}
+
+
+def validate_phase1_runtime_inputs(config: Project01StudentConfig) -> dict[str, str]:
+    return _validate_paths(
+        {
+            "teacher_gguf": config.paths.teacher_gguf,
+            "tokenizer_model": config.paths.tokenizer_model,
+            "structured_corpus": config.paths.structured_corpus,
+        }
+    )
+
+
+def validate_runtime_inputs(config: Project01StudentConfig) -> dict[str, str]:
+    return _validate_paths(
+        {
+            "teacher_gguf": config.paths.teacher_gguf,
+            "tokenizer_model": config.paths.tokenizer_model,
+            "structured_corpus": config.paths.structured_corpus,
+            "reasoning_corpus": config.paths.reasoning_corpus,
+        }
+    )
