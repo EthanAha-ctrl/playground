@@ -61,7 +61,10 @@ from project01_periodic_eval import (
     reconcile_periodic_eval_metrics,
     run_periodic_training_evaluation,
 )
-from project01_frozen_vocabulary import load_frozen_teacher_embedding
+from project01_frozen_vocabulary import (
+    load_frozen_teacher_embedding,
+    load_frozen_teacher_final_norm,
+)
 from project01_teacher_target_fp8 import (
     FP8_DTYPE,
     ScaledFP8Tensor,
@@ -364,6 +367,10 @@ class TokenWeightedGradientAccumulator:
         self.parameters = tuple(parameters)
         if not self.parameters:
             raise ValueError("gradient accumulator requires trainable parameters")
+        if any(not parameter.requires_grad for parameter in self.parameters):
+            raise ValueError(
+                "gradient accumulator parameters must all have requires_grad=True"
+            )
         if target_valid_positions <= 0:
             raise ValueError("gradient accumulation target must be positive")
         if grad_clip_norm <= 0:
@@ -1140,9 +1147,15 @@ def run_short_distill_stage(
         config.architecture,
         device="cuda:0",
     )
+    frozen_final_norm_weight = load_frozen_teacher_final_norm(
+        config.paths.teacher_gguf,
+        config.architecture,
+        device="cuda:0",
+    )
     student = build_student(
         config.architecture,
         frozen_embedding=frozen_embedding,
+        frozen_final_norm_weight=frozen_final_norm_weight,
         device="cuda:0",
     )
     optimizer = build_optimizer(student, config.optimizer)
@@ -1194,7 +1207,9 @@ def run_short_distill_stage(
         )
     compiled = compile_student_buckets_strict(student)
     accumulator = TokenWeightedGradientAccumulator(
-        parameters=tuple(student.parameters()),
+        parameters=tuple(
+            parameter for parameter in student.parameters() if parameter.requires_grad
+        ),
         optimizer=optimizer,
         scheduler=scheduler,
         grad_clip_norm=config.optimizer.grad_clip_norm,
@@ -1800,9 +1815,15 @@ def run_long_distill_stage(
         config.architecture,
         device="cuda:0",
     )
+    frozen_final_norm_weight = load_frozen_teacher_final_norm(
+        config.paths.teacher_gguf,
+        config.architecture,
+        device="cuda:0",
+    )
     student = build_student(
         config.architecture,
         frozen_embedding=frozen_embedding,
+        frozen_final_norm_weight=frozen_final_norm_weight,
         device="cuda:0",
     )
     student.load_state_dict(state.model_state, strict=True)
@@ -1817,7 +1838,9 @@ def run_long_distill_stage(
         config.schedule.final_lr_fraction,
     )
     accumulator = TokenWeightedGradientAccumulator(
-        parameters=tuple(student.parameters()),
+        parameters=tuple(
+            parameter for parameter in student.parameters() if parameter.requires_grad
+        ),
         optimizer=optimizer,
         scheduler=scheduler,
         grad_clip_norm=config.optimizer.grad_clip_norm,

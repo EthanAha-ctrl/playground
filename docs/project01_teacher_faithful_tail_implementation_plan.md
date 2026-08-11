@@ -7,7 +7,7 @@ the hybrid diagnostic failed. The active run randomly initializes and trains the
 
 **Goal:** Replace the compressed final student stage with two physical blocks matching teacher layers 29 and 30 while retaining only the teacher shared-FFN path.
 
-**Architecture:** Student semantic layers 1–14 remain unchanged. Semantic layer 15 becomes a teacher-faithful sliding block followed by a teacher-faithful full block and the existing final RMSNorm; each tail block preserves the teacher shared FFN's inner post-RMSNorm and the outer combined-output post-RMSNorm while omitting the router and routed experts.
+**Architecture:** Student semantic layers 1–14 remain unchanged. Semantic layer 15 becomes a teacher-faithful sliding block followed by a teacher-faithful full block; each tail block preserves the teacher shared FFN's inner post-RMSNorm and the outer combined-output post-RMSNorm while omitting the router and routed experts. The model-wide final RMSNorm follows semantic layer 15 and is outside its loss tape.
 
 **Tech Stack:** PyTorch BF16 modules, FA2 sliding attention, xFormers CUTLASS full attention, Python unittest.
 
@@ -16,7 +16,7 @@ the hybrid diagnostic failed. The active run randomly initializes and trains the
 - Teacher code and teacher extraction remain unchanged.
 - External hidden taps remain exactly student layers `1..15`; only the final semantic stage contains two physical blocks.
 - Tail attention order is exactly `sliding → full`, matching teacher layers `29 → 30`.
-- Prefix layers `1..14` can be frozen explicitly while both tail blocks and final RMSNorm stay trainable.
+- Prefix layers `1..14` can be frozen explicitly while both tail blocks stay trainable. The final RMSNorm is copied from the teacher and frozen for the active pre-norm objective.
 - Tail retraining uses a fresh AdamW and a fresh 50M-token schedule with a 1M-token warmup.
 - No fallback behavior is permitted.
 
@@ -49,7 +49,7 @@ the hybrid diagnostic failed. The active run randomly initializes and trains the
 - Produces `Project01Student.freeze_prefix_for_tail_retraining()`.
 
 - [x] Implement the tail block's attention residual, shared FFN pre-norm, shared-path post-norm, combined-output post-norm, residual, and layer-output scale.
-- [x] Build 14 unchanged prefix blocks and the two-block tail while retaining semantic layer-15 output after final RMSNorm.
+- [x] Build 14 unchanged prefix blocks and the two-block tail while retaining semantic layer-15 output before final RMSNorm.
 - [x] Initialize both tail blocks with the existing selective initialization policy.
 - [x] Implement the explicit prefix-freeze method with fail-loud trainable-set validation.
 - [x] Run focused model tests until green.
@@ -75,7 +75,7 @@ the hybrid diagnostic failed. The active run randomly initializes and trains the
 - Test: `tests/test_train_project01_student.py`
 
 - [x] Exclude every frozen parameter from AdamW.
-- [x] Create fresh AdamW state for the two tail blocks and final RMSNorm only.
+- [x] Create fresh AdamW state for the trainable tail parameters only.
 - [x] Start an independent 50M-token cosine schedule from token zero.
 - [x] Re-run the 2% warmup over the first 1M tokens.
 - [x] Reject accidental empty trainable parameter sets and inherited optimizer state.

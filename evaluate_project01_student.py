@@ -27,7 +27,10 @@ from project01_eval_logits import (
     full_vocab_distribution_metrics,
     select_fixed_prompts,
 )
-from project01_frozen_vocabulary import load_frozen_teacher_embedding
+from project01_frozen_vocabulary import (
+    load_frozen_teacher_embedding,
+    load_frozen_teacher_final_norm,
+)
 from project01_student_checkpoint import load_checkpoint_strict
 from project01_student_config import load_student_config
 from project01_student_data import LogicalSequence, pack_student_batch
@@ -326,8 +329,14 @@ def run_evaluation(
     frozen = load_frozen_teacher_embedding(
         config.paths.teacher_gguf, config.architecture, device="cuda:0"
     )
+    frozen_final_norm_weight = load_frozen_teacher_final_norm(
+        config.paths.teacher_gguf, config.architecture, device="cuda:0"
+    )
     student = build_student(
-        config.architecture, frozen_embedding=frozen, device="cuda:0"
+        config.architecture,
+        frozen_embedding=frozen,
+        frozen_final_norm_weight=frozen_final_norm_weight,
+        device="cuda:0",
     )
     student.load_state_dict(checkpoint.model_state, strict=True)
     student.eval()
@@ -359,6 +368,7 @@ def run_evaluation(
             teacher_buffers = teacher.distillation_buffers_for_tokens(
                 prompt_token_ids,
                 hidden_layer_numbers=TEACHER_LAYERS,
+                return_final_hidden_states=True,
             )
             teacher_hidden = {
                 layer: teacher_buffers.hidden_states[layer].squeeze(0)
@@ -371,7 +381,7 @@ def run_evaluation(
                 batch.valid_loss_mask,
             )
             teacher_distribution = full_vocab_distribution_metrics(
-                teacher_hidden[30][-1],
+                teacher_buffers.final_hidden.squeeze(0)[-1],
                 frozen,
             )
             student_distribution = full_vocab_distribution_metrics(

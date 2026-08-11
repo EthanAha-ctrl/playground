@@ -10,7 +10,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from project01_frozen_vocabulary import load_frozen_teacher_embedding
+from project01_frozen_vocabulary import (
+    load_frozen_teacher_embedding,
+    load_frozen_teacher_final_norm,
+)
 from project01_student_config import StudentArchitecture
 
 
@@ -48,7 +51,37 @@ def write_f32_gguf(path: Path, name: str, values: np.ndarray) -> None:
     path.write_bytes(header + values.astype("<f4", copy=False).tobytes())
 
 
+def write_f32_vector_gguf(path: Path, name: str, values: np.ndarray) -> None:
+    encoded_name = name.encode("utf-8")
+    header = b"".join(
+        (
+            b"GGUF",
+            struct.pack("<IQQ", 3, 1, 0),
+            struct.pack("<Q", len(encoded_name)),
+            encoded_name,
+            struct.pack("<I", 1),
+            struct.pack("<Q", values.shape[0]),
+            struct.pack("<IQ", 0, 0),
+        )
+    )
+    header += bytes((-len(header)) % 32)
+    path.write_bytes(header + values.astype("<f4", copy=False).tobytes())
+
+
 class FrozenVocabularyTests(unittest.TestCase):
+    def test_loader_reads_teacher_final_norm_as_frozen_bf16(self) -> None:
+        architecture = tiny_architecture()
+        values = np.linspace(0.5, 1.5, 8, dtype=np.float32)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tiny.gguf"
+            write_f32_vector_gguf(path, "output_norm.weight", values)
+            weight = load_frozen_teacher_final_norm(path, architecture, device="cpu")
+
+        self.assertEqual(weight.shape, (8,))
+        self.assertEqual(weight.dtype, torch.bfloat16)
+        self.assertFalse(weight.requires_grad)
+        torch.testing.assert_close(weight.float(), torch.from_numpy(values).bfloat16().float())
+
     def test_loader_reads_complete_embedding_as_frozen_bf16(self) -> None:
         architecture = tiny_architecture()
         values = np.arange(32 * 8, dtype=np.float32).reshape(32, 8) / 16

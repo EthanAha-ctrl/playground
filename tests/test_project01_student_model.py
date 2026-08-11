@@ -12,6 +12,7 @@ from project01_student_config import StudentArchitecture
 from project01_student_model import (
     Project01Student,
     VarlenAttentionMetadata,
+    build_student,
     xformers_cutlass_varlen,
 )
 
@@ -54,6 +55,23 @@ def fake_attention_kwargs() -> dict[str, object]:
 
 
 class StudentModelTests(unittest.TestCase):
+    def test_build_student_copies_and_freezes_teacher_final_norm(self) -> None:
+        architecture = tiny_architecture()
+        final_norm_weight = torch.linspace(
+            0.5,
+            1.5,
+            architecture.hidden_size,
+            dtype=torch.bfloat16,
+        )
+        model = build_student(
+            architecture,
+            frozen_embedding=frozen_embedding(architecture),
+            frozen_final_norm_weight=final_norm_weight,
+            device="cpu",
+        )
+        torch.testing.assert_close(model.final_norm.weight, final_norm_weight)
+        self.assertFalse(model.final_norm.weight.requires_grad)
+
     def test_forward_prefix14_stops_before_tail(self) -> None:
         architecture = tiny_architecture(layers=15)
         model = Project01Student(
@@ -157,7 +175,9 @@ class StudentModelTests(unittest.TestCase):
         self.assertTrue(
             all(parameter.requires_grad for block in model.tail_blocks for parameter in block.parameters())
         )
-        self.assertTrue(all(parameter.requires_grad for parameter in model.final_norm.parameters()))
+        self.assertTrue(
+            all(not parameter.requires_grad for parameter in model.final_norm.parameters())
+        )
 
     def test_xformers_full_attention_rejects_non_full_window(self) -> None:
         tensor = torch.empty(2, 1, 4, dtype=torch.bfloat16)
@@ -274,6 +294,10 @@ class StudentModelTests(unittest.TestCase):
             frozen_embedding=vocabulary,
             **fake_attention_kwargs(),
         )
+        with torch.no_grad():
+            model.final_norm.weight.copy_(
+                torch.linspace(0.5, 1.5, architecture.hidden_size, dtype=torch.bfloat16)
+            )
         input_ids = torch.tensor([2, 4, 5, 2, 7], dtype=torch.long)
         metadata = VarlenAttentionMetadata(
             cu_seqlens=torch.tensor([0, 3, 5], dtype=torch.int32),
@@ -284,7 +308,12 @@ class StudentModelTests(unittest.TestCase):
         self.assertEqual(set(output.layer_hidden), set(range(1, 16)))
         self.assertEqual(output.layer_hidden[1].shape, (5, 8))
         self.assertEqual(output.layer_hidden[15].shape, (5, 8))
-        self.assertIs(output.layer_hidden[15], output.final_hidden)
+        self.assertIsNot(output.layer_hidden[15], output.final_hidden)
+        torch.testing.assert_close(
+            output.final_hidden,
+            model.final_norm(output.layer_hidden[15]),
+        )
+        self.assertFalse(torch.equal(output.layer_hidden[15], output.final_hidden))
         self.assertIsNone(output.logits)
         self.assertIs(model.embedding.weight, vocabulary)
         self.assertFalse(model.embedding.weight.requires_grad)

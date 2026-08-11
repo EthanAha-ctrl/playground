@@ -12,6 +12,7 @@ import llama_cpp_gemma4_teacher as teacher_module
 
 from llama_cpp_gemma4_teacher import (
     CudaHiddenPCAAccumulator,
+    LlamaCppDistillationBuffers,
     LlamaCppGemma4Teacher,
     LlamaCppGenerationResult,
     NUM_LAYERS,
@@ -39,6 +40,31 @@ class HiddenLayerContractTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 with self.assertRaises(ValueError):
                     _normalize_hidden_layer_numbers(invalid)
+
+    def test_distillation_layer_30_and_post_norm_final_hidden_are_distinct(self) -> None:
+        pre_norm = torch.randn(1, 3, 8)
+        post_norm = torch.randn(1, 3, 8)
+        buffers = LlamaCppDistillationBuffers(
+            hidden_states={NUM_LAYERS: pre_norm},
+            post_norm_final_hidden=post_norm,
+        )
+        self.assertIs(buffers.hidden_states[NUM_LAYERS], pre_norm)
+        self.assertIs(buffers.final_hidden, post_norm)
+
+    def test_missing_post_norm_final_hidden_fails_loudly(self) -> None:
+        buffers = LlamaCppDistillationBuffers(hidden_states={NUM_LAYERS: torch.randn(1, 3, 8)})
+        with self.assertRaisesRegex(RuntimeError, "post-final-RMSNorm"):
+            _ = buffers.final_hidden
+
+    def test_private_final_hidden_capture_id_is_separate_from_public_layers(self) -> None:
+        capture_builder = getattr(teacher_module, "_hidden_capture_ids", None)
+        self.assertTrue(callable(capture_builder), "teacher hidden capture ID builder is missing")
+        self.assertEqual(
+            capture_builder((2, NUM_LAYERS), include_post_norm_final_hidden=True),
+            (2, NUM_LAYERS, NUM_LAYERS + 1),
+        )
+        with self.assertRaises(ValueError):
+            _normalize_hidden_layer_numbers([NUM_LAYERS + 1])
 
 
 class BatchSizingTests(unittest.TestCase):

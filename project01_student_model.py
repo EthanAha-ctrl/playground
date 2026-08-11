@@ -445,7 +445,7 @@ class Project01Student(nn.Module):
             block.requires_grad_(False)
         for block in self.tail_blocks:
             block.requires_grad_(True)
-        self.final_norm.requires_grad_(True)
+        self.final_norm.requires_grad_(False)
         frozen_prefix = [
             parameter.requires_grad
             for block in self.blocks
@@ -453,13 +453,18 @@ class Project01Student(nn.Module):
         ]
         trainable_tail = [
             parameter.requires_grad
-            for module in (*self.tail_blocks, self.final_norm)
-            for parameter in module.parameters()
+            for block in self.tail_blocks
+            for parameter in block.parameters()
+        ]
+        frozen_final_norm = [
+            parameter.requires_grad for parameter in self.final_norm.parameters()
         ]
         if not frozen_prefix or any(frozen_prefix):
             raise RuntimeError("student prefix freeze did not cover every prefix parameter")
         if not trainable_tail or not all(trainable_tail):
             raise RuntimeError("student tail freeze left a tail parameter non-trainable")
+        if not frozen_final_norm or any(frozen_final_norm):
+            raise RuntimeError("student tail freeze made final RMSNorm trainable")
 
     def forward_prefix14(
         self,
@@ -515,14 +520,18 @@ class Project01Student(nn.Module):
                 )
             else:
                 x = block(x, attention_metadata)
-        x = self.final_norm(x)
         layer_hidden[self.architecture.layers] = x
+        final_hidden = self.final_norm(x)
         logits = None
         if return_logits:
             last_token_indices = attention_metadata.cu_seqlens[1:].to(dtype=torch.long) - 1
-            logits = self.embedding.logits(x.index_select(0, last_token_indices))
+            logits = self.embedding.logits(final_hidden.index_select(0, last_token_indices))
             logits = torch.tanh(logits.float() / 30.0).mul(30.0)
-        return StudentOutput(layer_hidden=layer_hidden, final_hidden=x, logits=logits)
+        return StudentOutput(
+            layer_hidden=layer_hidden,
+            final_hidden=final_hidden,
+            logits=logits,
+        )
 
 
 def assert_bf16_training_state(model: nn.Module) -> None:
@@ -535,11 +544,34 @@ def build_student(
     architecture: StudentArchitecture,
     *,
     frozen_embedding: torch.Tensor,
+    frozen_final_norm_weight: torch.Tensor,
     device: torch.device | str,
 ) -> Project01Student:
+    expected_shape = (architecture.hidden_size,)
+    if frozen_final_norm_weight.shape != expected_shape:
+        raise ValueError(
+            "frozen final norm shape must be "
+            f"{expected_shape}, got {tuple(frozen_final_norm_weight.shape)}"
+        )
+    if frozen_final_norm_weight.dtype != torch.bfloat16:
+        raise TypeError(
+            "frozen final norm must be BF16, got "
+            f"{frozen_final_norm_weight.dtype}"
+        )
+    if frozen_final_norm_weight.requires_grad:
+        raise ValueError("frozen final norm must have requires_grad=False")
+    target_device = torch.device(device)
+    if frozen_final_norm_weight.device != target_device:
+        raise RuntimeError(
+            "frozen final norm must already reside on the student device: "
+            f"{frozen_final_norm_weight.device} != {target_device}"
+        )
     model = Project01Student(
         architecture,
         frozen_embedding=frozen_embedding,
-    ).to(device)
+    ).to(target_device)
+    with torch.no_grad():
+        model.final_norm.weight.copy_(frozen_final_norm_weight)
+    model.final_norm.weight.requires_grad_(False)
     assert_bf16_training_state(model)
     return model

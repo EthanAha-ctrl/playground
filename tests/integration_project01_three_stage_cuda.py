@@ -24,7 +24,10 @@ from project01_student_data import (
     pack_student_batch,
 )
 from project01_student_loss import chunked_project01_hidden_alignment
-from project01_frozen_vocabulary import load_frozen_teacher_embedding
+from project01_frozen_vocabulary import (
+    load_frozen_teacher_embedding,
+    load_frozen_teacher_final_norm,
+)
 from project01_periodic_eval import run_periodic_training_evaluation
 from project01_student_model import build_student
 from project01_teacher_target_parquet import (
@@ -82,7 +85,9 @@ def _student_backward(
         config.schedule.final_lr_fraction,
     )
     accumulator = TokenWeightedGradientAccumulator(
-        parameters=tuple(student.parameters()),
+        parameters=tuple(
+            parameter for parameter in student.parameters() if parameter.requires_grad
+        ),
         optimizer=optimizer,
         scheduler=scheduler,
         grad_clip_norm=config.optimizer.grad_clip_norm,
@@ -147,7 +152,12 @@ def run_bucket_cache(config_path: Path, workspace: Path) -> dict[str, object]:
         config.paths.teacher_gguf, config.architecture, device="cuda:0"
     )
     student = build_student(
-        config.architecture, frozen_embedding=frozen, device="cuda:0"
+        config.architecture,
+        frozen_embedding=frozen,
+        frozen_final_norm_weight=load_frozen_teacher_final_norm(
+            config.paths.teacher_gguf, config.architecture, device="cuda:0"
+        ),
+        device="cuda:0",
     )
     compiled = compile_student_buckets_strict(student)
     bucket_order = (8_192, 16_384, 8_192)
@@ -200,7 +210,12 @@ def run_short(config_path: Path, workspace: Path) -> dict[str, object]:
         config.paths.teacher_gguf, config.architecture, device="cuda:0"
     )
     student = build_student(
-        config.architecture, frozen_embedding=frozen, device="cuda:0"
+        config.architecture,
+        frozen_embedding=frozen,
+        frozen_final_norm_weight=load_frozen_teacher_final_norm(
+            config.paths.teacher_gguf, config.architecture, device="cuda:0"
+        ),
+        device="cuda:0",
     )
     compiled = compile_student_buckets_strict(student)
     started = time.monotonic()
@@ -358,7 +373,12 @@ def run_long(config_path: Path, workspace: Path) -> dict[str, object]:
         config.paths.teacher_gguf, config.architecture, device="cuda:0"
     )
     student = build_student(
-        config.architecture, frozen_embedding=frozen, device="cuda:0"
+        config.architecture,
+        frozen_embedding=frozen,
+        frozen_final_norm_weight=load_frozen_teacher_final_norm(
+            config.paths.teacher_gguf, config.architecture, device="cuda:0"
+        ),
+        device="cuda:0",
     )
     compiled = compile_student_buckets_strict(student)
     started = time.monotonic()

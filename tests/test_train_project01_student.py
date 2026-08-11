@@ -307,6 +307,25 @@ class TeacherTargetBoundaryTests(unittest.TestCase):
 
 
 class OptimizerTests(unittest.TestCase):
+    def test_gradient_accumulator_rejects_frozen_parameters(self) -> None:
+        trainable = torch.nn.Parameter(torch.ones(1, dtype=torch.bfloat16))
+        frozen = torch.nn.Parameter(
+            torch.ones(1, dtype=torch.bfloat16),
+            requires_grad=False,
+        )
+        optimizer = torch.optim.SGD([trainable], lr=1.0)
+
+        class Schedule:
+            def apply(self, local_optimizer, _progress):
+                return local_optimizer.param_groups[0]["lr"]
+
+        with self.assertRaisesRegex(ValueError, "requires_grad"):
+            TokenWeightedGradientAccumulator(
+                parameters=[trainable, frozen],
+                optimizer=optimizer,
+                scheduler=Schedule(),
+            )
+
     @staticmethod
     def _tail_student() -> Project01Student:
         architecture = StudentArchitecture(

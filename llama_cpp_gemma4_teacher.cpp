@@ -99,7 +99,7 @@ int32_t hidden_layer_number_for_tensor(
         return 1;
     }
     if (std::strcmp(name, "h_nextn") == 0) {
-        return teacher->n_layers;
+        return teacher->n_layers + 1;
     }
     constexpr const char * prefix = "l_out-";
     constexpr size_t prefix_length = 6;
@@ -112,7 +112,7 @@ int32_t hidden_layer_number_for_tensor(
         return 0;
     }
     const long layer_number = zero_based_layer + 1;
-    if (layer_number < 1 || layer_number >= teacher->n_layers) {
+    if (layer_number < 1 || layer_number > teacher->n_layers) {
         return 0;
     }
     return (int32_t) layer_number;
@@ -363,10 +363,10 @@ int32_t execute_hidden_batch(
     capture.targets.reserve((size_t) n_layer_numbers);
     for (int32_t index = 0; index < n_layer_numbers; ++index) {
         const int32_t layer_number = layer_numbers[index];
-        if (layer_number < 1 || layer_number > teacher->n_layers) {
+        if (layer_number < 1 || layer_number > teacher->n_layers + 1) {
             return fail(
                 "hidden layer number must be in [1, "
-                    + std::to_string(teacher->n_layers) + "]");
+                    + std::to_string(teacher->n_layers + 1) + "]");
         }
         if (cuda_outputs[index] == nullptr) {
             return fail("CUDA output pointer is null for layer " + std::to_string(layer_number));

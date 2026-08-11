@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import unittest
 
+import numpy as np
 import torch
 
+from gguf_reader import GGUFReader
 from llama_cpp_gemma4_teacher import (
     CudaHiddenPCAAccumulator,
     DEFAULT_MODEL_PATH,
@@ -16,6 +18,31 @@ from llama_cpp_gemma4_teacher import (
     "local CUDA teacher model is required",
 )
 class StreamingHiddenIntegrationTests(unittest.TestCase):
+    def test_layer30_is_pre_norm_and_final_hidden_is_post_norm(self) -> None:
+        token_ids = [2, 105, 107, 9259, 236881, 106, 105, 108, 107]
+        with LlamaCppGemma4Teacher(
+            n_ctx=16,
+            n_batch=16,
+            n_ubatch=16,
+        ) as teacher:
+            buffers = teacher.distillation_buffers_for_tokens(
+                token_ids,
+                hidden_layer_numbers=[30],
+                return_final_hidden_states=True,
+            )
+            pre_norm = buffers.hidden_states[30]
+            post_norm = buffers.final_hidden
+
+        scale_values = GGUFReader(DEFAULT_MODEL_PATH, max_array_values=0).read_tensor(
+            "output_norm.weight",
+            dtype=np.float32,
+        )
+        scale = torch.from_numpy(scale_values).to(device=pre_norm.device)
+        expected = pre_norm * torch.rsqrt(pre_norm.square().mean(dim=-1, keepdim=True) + 1e-6)
+        expected = expected * scale
+        self.assertFalse(torch.equal(pre_norm, post_norm))
+        torch.testing.assert_close(post_norm, expected, rtol=2e-4, atol=2e-4)
+
     def test_chunked_kv_hidden_and_masked_statistics_match_one_shot(self) -> None:
         token_ids = [2, 105, 107, 9259, 236881, 106, 105, 108, 107]
         eligible = [False, False, True, True, False, False, True, True, True]

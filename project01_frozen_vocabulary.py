@@ -70,3 +70,34 @@ def load_frozen_teacher_embedding(
     )
     embedding.requires_grad_(False)
     return embedding
+
+
+def load_frozen_teacher_final_norm(
+    gguf_path: Path,
+    architecture: StudentArchitecture,
+    *,
+    device: torch.device | str,
+) -> torch.Tensor:
+    """Load the teacher output RMSNorm scale as a frozen BF16 vector."""
+    path = Path(gguf_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"teacher GGUF is missing: {path}")
+    reader = GGUFReader(path, max_array_values=0)
+    tensor_name = "output_norm.weight"
+    if tensor_name not in reader.tensor_map:
+        raise KeyError(f"teacher GGUF has no {tensor_name} tensor: {path}")
+    values = reader.read_tensor(tensor_name, dtype=np.float32)
+    expected_shape = (architecture.hidden_size,)
+    if values.shape != expected_shape:
+        raise ValueError(
+            "teacher output_norm.weight has an unexpected shape; "
+            f"expected {expected_shape}, got {values.shape}"
+        )
+    if not np.isfinite(values).all():
+        raise FloatingPointError("teacher output_norm.weight contains NaN or Inf")
+    weight = torch.from_numpy(values).to(
+        device=torch.device(device),
+        dtype=torch.bfloat16,
+    )
+    weight.requires_grad_(False)
+    return weight

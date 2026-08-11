@@ -32,8 +32,9 @@ The fixed local GGUF is:
 gemma-4-26B-A4B-it-QAT-Q4_0.gguf
 ```
 
-Teacher hidden extraction points are layers `2,4,...,30`. Layer 30 is the post-output-norm final
-hidden state. Teacher target buffers stay on CUDA during the short same-process pass and are
+Teacher hidden extraction points are layers `2,4,...,30`. Layer 30 is the final transformer-block
+output before the model-wide output RMSNorm. The post-output-norm feature is captured separately
+only when inference metrics require it. Teacher target buffers stay on CUDA during the short same-process pass and are
 quantized to scaled FP8 E4M3FN with BF16 row scales whenever they leave that process.
 
 ## 3. Tokenizer and vocabulary
@@ -67,8 +68,8 @@ Student semantic stages `1..14` correspond to teacher layers `2,4,...,28`. Seman
 two-block tail corresponding to teacher layers `29 → 30`: sliding attention followed by full
 attention. Both tail blocks preserve the teacher shared FFN path's inner and combined-output
 post-RMSNorms. Their routed branches are absent. RoPE, Q/K/V normalization, attention scale,
-RMSNorm/residual order, layer-output scale, final RMSNorm, embedding scale, and logit softcap follow
-the teacher.
+RMSNorm/residual order, layer-output scale, embedding scale, and logit softcap follow the teacher.
+The final RMSNorm scale is copied exactly from `output_norm.weight` in the GGUF and frozen.
 
 Local layers use explicit FA2 causal varlen attention. Full layers retain the teacher's 512-wide
 heads and use xFormers block-diagonal causal varlen attention with explicit CUTLASS forward and
@@ -101,9 +102,10 @@ are averaged. The raw MSE has no teacher-energy normalization. All real position
 including BOS, channel, turn, reasoning, and EOG tokens. Dummy padding and the exact post-budget
 suffix are excluded.
 
-The active run has no PCA, hidden projector, hidden softmax, output KD, next-token CE, KL, or
-training-time logits. The frozen common vocabulary projection converts the matched final hidden
-state to logits during inference.
+The active objective has no PCA, hidden projector, hidden softmax, output KD, next-token CE, KL, or
+training-time logits. Student semantic layer 15 and teacher layer 30 are compared before their
+model-wide final RMSNorm. Inference then applies the frozen teacher final RMSNorm scale and frozen
+common vocabulary projection.
 
 The verified hybrid diagnostic reused the original teacher layers 29–30 after injecting completed
 student hidden14 at the teacher layer-29 input. The CUDA intervention positive control preserved the

@@ -35,6 +35,7 @@ DISTILLATION_BACKEND_ERROR = (
     "logits, host tensors, NumPy hidden buffers, and CPU fallback are forbidden; retained "
     "8K logits are derived directly from the final CUDA hidden state."
 )
+_POST_NORM_FINAL_HIDDEN_CAPTURE_ID = NUM_LAYERS + 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -118,18 +119,19 @@ class LlamaCppGenerationResult:
 
 @dataclasses.dataclass(frozen=True)
 class LlamaCppDistillationBuffers:
-    """CUDA-resident teacher hidden states keyed by one-based layer number."""
+    """CUDA-resident pre-final-norm layer taps and optional post-norm final hidden."""
 
     hidden_states: dict[int, torch.Tensor]
+    post_norm_final_hidden: torch.Tensor | None = None
 
     @property
     def final_hidden(self) -> torch.Tensor:
-        try:
-            return self.hidden_states[NUM_LAYERS]
-        except KeyError as error:
-            raise KeyError(
-                f"final hidden state is absent; request teacher layer {NUM_LAYERS}"
-            ) from error
+        if self.post_norm_final_hidden is None:
+            raise RuntimeError(
+                "post-final-RMSNorm teacher hidden is absent; "
+                "request return_final_hidden_states=True"
+            )
+        return self.post_norm_final_hidden
 
 
 @dataclasses.dataclass(frozen=True)
@@ -155,6 +157,17 @@ def _normalize_hidden_layer_numbers(
             raise ValueError(f"duplicate hidden layer number: {layer_number}")
         seen.add(layer_number)
     return normalized
+
+
+def _hidden_capture_ids(
+    hidden_layer_numbers: tuple[int, ...] | list[int],
+    *,
+    include_post_norm_final_hidden: bool,
+) -> tuple[int, ...]:
+    layers = _normalize_hidden_layer_numbers(hidden_layer_numbers)
+    if include_post_norm_final_hidden:
+        return (*layers, _POST_NORM_FINAL_HIDDEN_CAPTURE_ID)
+    return layers
 
 
 def _merge_mean_m2(
@@ -1051,6 +1064,7 @@ class LlamaCppGemma4Teacher:
         position_start: int,
         clear_kv: bool,
         hidden_layer_numbers: tuple[int, ...] | list[int],
+        include_post_norm_final_hidden: bool = False,
     ) -> LlamaCppDistillationBuffers:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is required for Project01 teacher hidden extraction")
@@ -1063,19 +1077,23 @@ class LlamaCppGemma4Teacher:
             n_batch=self.n_batch,
         )
         layers = _normalize_hidden_layer_numbers(hidden_layer_numbers)
+        capture_ids = _hidden_capture_ids(
+            layers,
+            include_post_norm_final_hidden=include_post_norm_final_hidden,
+        )
         cuda_device = torch.device("cuda", 0)
-        hidden_states = {
-            layer_number: torch.empty(
+        captured = {
+            capture_id: torch.empty(
                 (1, token_ids.shape[0], self.hidden_size),
                 dtype=torch.float32,
                 device=cuda_device,
             )
-            for layer_number in layers
+            for capture_id in capture_ids
         }
-        layer_array = np.ascontiguousarray(layers, dtype=np.int32)
-        pointer_array_type = ctypes.c_void_p * len(layers)
+        layer_array = np.ascontiguousarray(capture_ids, dtype=np.int32)
+        pointer_array_type = ctypes.c_void_p * len(capture_ids)
         output_pointers = pointer_array_type(
-            *(ctypes.c_void_p(hidden_states[layer_number].data_ptr()) for layer_number in layers)
+            *(ctypes.c_void_p(captured[capture_id].data_ptr()) for capture_id in capture_ids)
         )
         rc = self._lib.project01_llama_teacher_hidden_cuda_chunk(
             self._handle,
@@ -1085,11 +1103,18 @@ class LlamaCppGemma4Teacher:
             ctypes.c_bool(clear_kv),
             layer_array.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             output_pointers,
-            ctypes.c_int32(len(layers)),
+            ctypes.c_int32(len(capture_ids)),
         )
         if rc != 0:
             raise RuntimeError(_last_error(self._lib))
-        return LlamaCppDistillationBuffers(hidden_states=hidden_states)
+        return LlamaCppDistillationBuffers(
+            hidden_states={layer_number: captured[layer_number] for layer_number in layers},
+            post_norm_final_hidden=(
+                captured[_POST_NORM_FINAL_HIDDEN_CAPTURE_ID]
+                if include_post_norm_final_hidden
+                else None
+            ),
+        )
 
     def _hidden_batch_chunk_cuda(
         self,
@@ -1273,15 +1298,12 @@ class LlamaCppGemma4Teacher:
             raise ValueError(DISTILLATION_BACKEND_ERROR)
         if return_last_only:
             raise ValueError("return_last_only is incompatible with full-sequence hidden distillation")
-        if return_final_hidden_states:
-            raise ValueError(
-                "request teacher layer 30 explicitly for the post-output-norm final hidden state"
-            )
         return self._hidden_chunk_cuda(
             tokens,
             position_start=0,
             clear_kv=True,
             hidden_layer_numbers=hidden_layer_numbers,
+            include_post_norm_final_hidden=return_final_hidden_states,
         )
 
     @torch.inference_mode()

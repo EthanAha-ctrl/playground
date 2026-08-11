@@ -65,8 +65,9 @@ full backend:           xFormers 0.0.35 CUTLASS varlen
 
 Local and full attention have different Q/K/V projection widths. The implementation must not
 require `q_heads * head_dim == hidden_size`. RoPE base, rotary proportion, Q/K/V normalization,
-attention scale, pre/post RMSNorm order, residual order, layer-output scale, final RMSNorm, and
-logit softcap follow the teacher runtime exactly.
+attention scale, pre/post RMSNorm order, residual order, layer-output scale, and logit softcap
+follow the teacher runtime exactly. The model-wide final RMSNorm scale is copied from the teacher
+GGUF and frozen.
 
 The eleven local-attention blocks call FA2 explicitly with packed `cu_seqlens`, causal masking, and a
 left window of 1023. The five full-attention layers call xFormers
@@ -79,7 +80,8 @@ the kernel compute `sum(sequence_length**2)` and never materializes a dense 8192
 Each tail block preserves the teacher shared path's FFN pre-RMSNorm, shared-output post-RMSNorm,
 and combined-output post-RMSNorm. The routed branch is absent, so the combined-output norm receives
 the normalized shared output directly. The first tail block is sliding attention and the second is
-full attention. Final RMSNorm follows the second tail block and produces semantic hidden stage 15.
+full attention. Their completed output is semantic hidden stage 15. The separate frozen final
+RMSNorm transforms it only for vocabulary logits and inference metrics.
 
 No Triton attention kernel, dense block mask, automatic xFormers dispatch, or attention fallback
 is allowed. Import failure, a missing CUTLASS forward/backward operator, unsupported BF16/head-512
@@ -114,8 +116,9 @@ dummy padding and an exact final-budget suffix are masked.
 
 There is no PCA, hidden projector, centering, whitening, hidden softmax, output KD,
 next-token CE, hard-label CE, KL, or training-time vocabulary-logit construction. Student layer 15
-is recorded after final RMSNorm and matches teacher layer 30 after teacher output normalization.
-The frozen shared `E_teacher.T` then maps both representations to the same vocabulary.
+is recorded before final RMSNorm and matches teacher `l_out-29`, the layer-30 block output before
+teacher output normalization. The frozen teacher final RMSNorm and shared `E_teacher.T` then map
+the matched representation to the vocabulary during inference.
 
 The objective identifier is:
 

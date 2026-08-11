@@ -458,6 +458,7 @@ def run_periodic_training_evaluation(
             teacher_buffers = teacher.distillation_buffers_for_tokens(
                 prompt_token_ids,
                 hidden_layer_numbers=TEACHER_LAYERS,
+                return_final_hidden_states=True,
             )
             teacher_hidden = {
                 layer: teacher_buffers.hidden_states[layer].squeeze(0)
@@ -476,7 +477,7 @@ def run_periodic_training_evaluation(
                 batch.valid_loss_mask,
             )
             teacher_distribution = full_vocab_distribution_metrics(
-                teacher_hidden[30][-1].float(),
+                teacher_buffers.final_hidden.squeeze(0)[-1].float(),
                 frozen_embedding,
             )
             student_distribution = full_vocab_distribution_metrics(

@@ -21,7 +21,10 @@ from project01_student_generation import (
     greedy_student_generation,
 )
 from project01_student_model import build_student
-from project01_frozen_vocabulary import load_frozen_teacher_embedding
+from project01_frozen_vocabulary import (
+    load_frozen_teacher_embedding,
+    load_frozen_teacher_final_norm,
+)
 
 
 CONFIG_PATH = Path("configs/project01_student_100m.json")
@@ -64,9 +67,15 @@ def main() -> int:
         config.architecture,
         device="cuda:0",
     )
+    frozen_final_norm_weight = load_frozen_teacher_final_norm(
+        config.paths.teacher_gguf,
+        config.architecture,
+        device="cuda:0",
+    )
     student = build_student(
         config.architecture,
         frozen_embedding=frozen_embedding,
+        frozen_final_norm_weight=frozen_final_norm_weight,
         device="cuda:0",
     )
     student.load_state_dict(checkpoint.model_state, strict=True)
