@@ -37,6 +37,8 @@ from train_project01_student import (
     parse_cli,
     reconcile_short_resume_metrics,
     rolling_checkpoint_due,
+    short_periodic_eval_due_after_step,
+    short_resume_tensorboard_purge_step,
     run_short_distill_stage,
 )
 
@@ -124,7 +126,7 @@ class SchedulerAndMetricTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            reconcile_short_resume_metrics(
+            boundary = reconcile_short_resume_metrics(
                 path,
                 checkpoint_global_tokens=20_000_000,
                 checkpoint_optimizer_steps=2,
@@ -132,6 +134,7 @@ class SchedulerAndMetricTests(unittest.TestCase):
 
             remaining = [json.loads(line) for line in path.read_text().splitlines()]
             self.assertEqual(remaining, rows[:2])
+            self.assertEqual(boundary, rows[1])
             self.assertFalse(path.with_suffix(".jsonl.tmp").exists())
 
     def test_short_resume_metrics_require_an_exact_monotonic_boundary(self) -> None:
@@ -164,11 +167,44 @@ class SchedulerAndMetricTests(unittest.TestCase):
     def test_rolling_checkpoint_threshold_is_monotonic_and_exact(self) -> None:
         self.assertFalse(rolling_checkpoint_due(9_999_999, 0, 10_000_000))
         self.assertTrue(rolling_checkpoint_due(10_000_000, 0, 10_000_000))
+        self.assertTrue(rolling_checkpoint_due(10_000_000, 2_223_817, 10_000_000))
         self.assertFalse(rolling_checkpoint_due(10_500_000, 10_000_000, 10_000_000))
         self.assertTrue(rolling_checkpoint_due(20_000_000, 10_000_000, 10_000_000))
         for values in ((-1, 0, 1), (1, 2, 1), (1, 0, 0)):
             with self.assertRaises(ValueError):
                 rolling_checkpoint_due(*values)
+
+    def test_stop_signal_defers_crossed_milestone_evaluation_to_resume(self) -> None:
+        common = {
+            "phase_eligible_tokens": 10_100_000,
+            "structured_token_budget": 50_000_000,
+            "global_eligible_tokens": 10_100_000,
+            "last_checkpoint_tokens": 2_223_817,
+            "last_eval_tokens": 0,
+            "interval_tokens": 10_000_000,
+        }
+        self.assertTrue(
+            short_periodic_eval_due_after_step(stop_requested=False, **common)
+        )
+        self.assertFalse(
+            short_periodic_eval_due_after_step(stop_requested=True, **common)
+        )
+
+    def test_resume_purges_checkpoint_step_only_when_eval_is_missing(self) -> None:
+        self.assertEqual(
+            short_resume_tensorboard_purge_step(2_223_817, 0, 10_000_000),
+            2_223_818,
+        )
+        self.assertEqual(
+            short_resume_tensorboard_purge_step(10_100_000, 0, 10_000_000),
+            10_100_000,
+        )
+        self.assertEqual(
+            short_resume_tensorboard_purge_step(
+                10_100_000, 10_100_000, 10_000_000
+            ),
+            10_100_001,
+        )
 
     def test_first_stop_signal_defers_and_second_aborts(self) -> None:
         controller = ShortStageStopController()
@@ -400,6 +436,17 @@ class StageSourceContractTests(unittest.TestCase):
         self.assertIn("StructuredChatTrainingStream", source)
         self.assertIn("structured_tokens", source)
         self.assertIn('phase="short_structured"', source)
+
+    def test_phase1_source_integrates_periodic_eval_and_history_repair(self) -> None:
+        source = inspect.getsource(run_short_distill_stage)
+        for required in (
+            "periodic_eval_metrics.jsonl",
+            "reconcile_periodic_eval_metrics",
+            "PeriodicEvalJsonlWriter",
+            "run_periodic_training_evaluation",
+            "publish_periodic_training_evaluation",
+        ):
+            self.assertIn(required, source)
 
 
 if __name__ == "__main__":

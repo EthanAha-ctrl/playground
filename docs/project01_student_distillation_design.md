@@ -1,7 +1,7 @@
 # Project01 Full-Width Student Distillation Design
 
 Date: 2026-08-10
-Status: Phase-1 stopped at 29,430,203 tokens; checkpoint/evaluation implementation verified
+Status: Phase-1 stopped at 2,223,817 tokens with a resumable rolling checkpoint; no training process active
 
 ## Goal
 
@@ -131,14 +131,18 @@ reuse that checkpoint. It randomly initialized the complete current student, ret
 teacher-faithful two-block tail, and trained all 16 physical blocks plus final RMSNorm together. It
 was deliberately stopped at 29,430,203 eligible tokens on 2026-08-10. Because that trainer only
 saved a completion checkpoint, the stopped run has no recoverable model state and will not be
-resumed. A future restart begins from random initialization with empty AdamW moments and the 100M
-global schedule at token zero.
+resumed. The later resumable run began from random initialization with empty AdamW moments and the
+100M global schedule at token zero.
 
 The student-prefix / original-teacher-tail diagnostic subsequently injected student hidden14 into
 the verified teacher layer-29 input boundary. A positive control using teacher layer28 hidden
 preserved the teacher's first token exactly (`818 → 818`). Student hidden14 produced 291 consecutive
 `<channel|>` tokens. This failure is the reason cosine alignment was added to every layer and every
 valid token position.
+
+The current resumable replacement run was stopped at 2,223,817 eligible tokens. Its model, BF16
+AdamW moments, scheduler position, physical-row cursor, and elapsed time are preserved in
+`artifacts/project01/student_full_random_mse_cosine_50m_resumable/checkpoints/short-rolling.pt`.
 
 ## Phase 1: 50M structured non-thinking tokens
 
@@ -236,15 +240,17 @@ batch reduction, compile suppression, or automatic resume.
 Every optimizer step writes JSONL and TensorBoard scalars for total alignment loss, raw MSE, cosine
 loss, mean cosine similarity, all 15 per-layer MSE/cosine values, LR, gradient norm, throughput,
 allocated/reserved VRAM, optimizer step, and eligible-token progress.
-Output entropy, top-1 agreement, and output-KD metrics are absent because Phase 1 constructs no
-logits.
+Per-optimizer-step output entropy, top-1 agreement, and output-KD metrics are absent because the
+training objective constructs no logits. Fixed periodic evaluation constructs logits only for ten
+short prefill prompts.
 
 Phase-1 completion publishes `short-complete.pt` at exactly 50M eligible tokens. The checkpoint
 contains only trainable student state, BF16 AdamW state, scheduler/cursor state, configuration and
 source hashes, GGUF/tokenizer provenance, and `router_status: deferred`.
 
-During Phase 1, `checkpoints/short-rolling.pt` is atomically replaced after each checked-in rolling
-interval at an optimizer boundary; the local interval is 10,000,000 eligible tokens. `SIGINT` and
+During Phase 1, `checkpoints/short-rolling.pt` is atomically replaced when progress crosses each
+global-zero-anchored rolling boundary at an optimizer step; the local boundaries are 10M, 20M, 30M,
+and 40M eligible tokens. An early controlled-stop checkpoint does not shift them. `SIGINT` and
 `SIGTERM` request a controlled stop after the current physical microbatch, including a partial
 optimizer step when needed, followed by metrics flush, rolling checkpoint publication, an explicit
 interrupted report, and GPU release. A second signal aborts immediately.
@@ -255,6 +261,17 @@ time, token counters, and last consumed structured physical row. Resume verifies
 schemas. Metrics newer than the selected checkpoint are atomically removed before append; the
 TensorBoard resume writer purges those same later token steps. Any mismatch is fatal, and checkpoint
 discovery is never automatic.
+
+Every non-final rolling checkpoint is followed by resident, prefill-only evaluation of fixed prompt
+IDs `1..10`; the 50M evaluation precedes `short-complete.pt`. Prompts use the GGUF structured
+non-thinking template. Results append to `periodic_eval_metrics.jsonl` and the active training
+TensorBoard stream under `eval/*` at the actual checkpoint token step. They include teacher/student
+full-vocabulary entropy, top-1 agreement, aggregate hidden MSE/cosine, and all 15 per-layer
+MSE/cosine values. Resume trims evaluation rows newer than its selected checkpoint and runs a
+missing checkpoint-boundary evaluation before the next training batch. Any evaluation error is
+fatal; a non-final checkpoint has already been published at that point. When repairing a missing
+evaluation, resume purges TensorBoard from the checkpoint step, replays that step's durable training
+metrics, and writes the complete eval scalars, preventing partial same-step events from surviving.
 
 Checkpoint evaluation uses exact FP32 teacher hidden states and the student's final hidden state at
 the last prefill position. Both are projected through the same frozen 262,144-token table and the

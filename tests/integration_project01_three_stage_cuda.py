@@ -25,6 +25,7 @@ from project01_student_data import (
 )
 from project01_student_loss import chunked_project01_hidden_alignment
 from project01_frozen_vocabulary import load_frozen_teacher_embedding
+from project01_periodic_eval import run_periodic_training_evaluation
 from project01_student_model import build_student
 from project01_teacher_target_parquet import (
     LongTeacherTargetRecord,
@@ -221,6 +222,15 @@ def run_short(config_path: Path, workspace: Path) -> dict[str, object]:
             cuda_batch.valid_loss_mask,
             batch.eligible_positions,
         )
+        periodic_eval = run_periodic_training_evaluation(
+            teacher,
+            student,
+            tokenizer,
+            chat_template,
+            frozen,
+            batch.eligible_positions,
+            prompt_ids=(1,),
+        )
     return {
         **_base(config_path, "short-distill"),
         "status": "passed",
@@ -228,6 +238,7 @@ def run_short(config_path: Path, workspace: Path) -> dict[str, object]:
         "valid_positions": batch.valid_positions,
         "total_loss": float(loss.total.detach().item()),
         "gradient_norm": step.gradient_norm,
+        "periodic_eval": periodic_eval,
         "elapsed_seconds": time.monotonic() - started,
         **_memory(),
     }

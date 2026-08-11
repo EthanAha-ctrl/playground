@@ -1,7 +1,7 @@
 # Project01 Short-Stage Checkpoint and Evaluation Design
 
 Date: 2026-08-10
-Status: periodic in-training evaluation approved for implementation
+Status: periodic in-training evaluation implemented and verified
 
 ## Scope
 
@@ -105,16 +105,20 @@ eval/hidden_layer_1_cosine_similarity ... eval/hidden_layer_15_cosine_similarity
 
 The periodic JSONL is strict and monotonic. Explicit resume reconciles it to the selected checkpoint.
 If a checkpoint was published but its scheduled evaluation did not finish, resume reruns that
-evaluation before consuming another training batch. An evaluation error terminates the stage after
-the checkpoint remains safely published; no prompt, metric, dtype, device, or runtime fallback is
-allowed.
+evaluation before consuming another training batch. In that repair path, TensorBoard purges the
+checkpoint step itself, replays the durable training-metric row at that step, and then writes the
+complete evaluation. This removes any partial eval events left by a crash between TensorBoard and
+JSONL publication. An evaluation error terminates the stage after the checkpoint remains safely
+published; no prompt, metric, dtype, device, or runtime fallback is allowed.
 
 ## Verification
 
 Unit tests cover rolling-threshold decisions, atomic rolling replacement, signal-stop state,
 resume cursor/budget behavior, provenance rejection, model/optimizer/scheduler restoration,
 full-vocabulary entropy/top-1 calculations, report aggregation, prompt-ID selection, and failure on
-invalid inputs. Verification on 2026-08-10 passed 228 unit tests with 4 hardware-conditioned skips,
+invalid inputs. Verification on 2026-08-10 passed 248 unit tests with 4 hardware-conditioned skips,
 the real 8,192-token teacher/student CUDA forward-backward gate, and a CUDA
-save/release/explicit-resume/second-step continuity gate. GPU evaluation waits for a real compatible
-checkpoint.
+save/release/explicit-resume/second-step continuity gate. The bounded CUDA gate reused its resident
+teacher, student, and frozen vocabulary table for a one-prompt periodic prefill evaluation after the
+8,192-token optimizer step. The evaluation produced finite entropy and hidden metrics, then the
+process released the GPU. Formal training was not started.

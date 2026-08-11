@@ -14,6 +14,11 @@ from typing import Any, Iterator, Mapping
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
+from project01_periodic_eval import (
+    PERIODIC_EVAL_FIELDS,
+    validate_periodic_eval_metrics,
+)
+
 
 CHECKPOINT_SCHEMA_VERSION = 4
 ROUTER_STATUS = "deferred"
@@ -63,6 +68,23 @@ TENSORBOARD_SCALARS = {
     },
     **{
         f"alignment/hidden_layer_{layer}_cosine_similarity": (
+            f"hidden_layer_{layer}_cosine_similarity"
+        )
+        for layer in range(1, 16)
+    },
+}
+PERIODIC_TENSORBOARD_SCALARS = {
+    "eval/teacher_entropy": "teacher_entropy",
+    "eval/student_entropy": "student_entropy",
+    "eval/top1_agreement": "top1_agreement",
+    "eval/hidden_mse": "hidden_mse",
+    "eval/hidden_cosine_similarity": "hidden_cosine_similarity",
+    **{
+        f"eval/hidden_layer_{layer}_mse": f"hidden_layer_{layer}_mse"
+        for layer in range(1, 16)
+    },
+    **{
+        f"eval/hidden_layer_{layer}_cosine_similarity": (
             f"hidden_layer_{layer}_cosine_similarity"
         )
         for layer in range(1, 16)
@@ -431,6 +453,17 @@ class TensorBoardMetricWriter:
             raise TypeError("TensorBoard global_eligible_tokens must be a nonnegative integer")
         for tag, field in TENSORBOARD_SCALARS.items():
             self._writer.add_scalar(tag, metrics[field], global_step)
+        self._writer.flush()
+
+    def write_periodic_eval(self, metrics: Mapping[str, Any]) -> None:
+        if self._closed:
+            raise RuntimeError("TensorBoard writer is closed")
+        row = validate_periodic_eval_metrics(metrics)
+        if set(row) != set(PERIODIC_EVAL_FIELDS):
+            raise RuntimeError("periodic evaluation validation returned an invalid schema")
+        global_step = row["global_eligible_tokens"]
+        for tag, field in PERIODIC_TENSORBOARD_SCALARS.items():
+            self._writer.add_scalar(tag, row[field], global_step)
         self._writer.flush()
 
     def close(self) -> None:

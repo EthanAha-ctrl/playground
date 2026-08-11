@@ -54,6 +54,13 @@ from project01_student_model import (
     assert_bf16_training_state,
     build_student,
 )
+from project01_periodic_eval import (
+    PeriodicEvalJsonlWriter,
+    periodic_milestone_due,
+    publish_periodic_training_evaluation,
+    reconcile_periodic_eval_metrics,
+    run_periodic_training_evaluation,
+)
 from project01_frozen_vocabulary import load_frozen_teacher_embedding
 from project01_teacher_target_fp8 import (
     FP8_DTYPE,
@@ -167,16 +174,67 @@ def rolling_checkpoint_due(
     last_checkpoint_tokens: int,
     interval_tokens: int,
 ) -> bool:
-    values = (global_eligible_tokens, last_checkpoint_tokens, interval_tokens)
-    if any(type(value) is not int for value in values):
-        raise TypeError("rolling checkpoint counters must be integers")
-    if global_eligible_tokens < 0 or last_checkpoint_tokens < 0:
-        raise ValueError("rolling checkpoint counters must be nonnegative")
-    if global_eligible_tokens < last_checkpoint_tokens:
-        raise ValueError("rolling checkpoint progress must be monotonic")
-    if interval_tokens <= 0:
-        raise ValueError("rolling checkpoint interval must be positive")
-    return global_eligible_tokens >= last_checkpoint_tokens + interval_tokens
+    return periodic_milestone_due(
+        global_eligible_tokens,
+        last_checkpoint_tokens,
+        interval_tokens,
+    )
+
+
+def short_periodic_eval_due_after_step(
+    *,
+    stop_requested: bool,
+    phase_eligible_tokens: int,
+    structured_token_budget: int,
+    global_eligible_tokens: int,
+    last_checkpoint_tokens: int,
+    last_eval_tokens: int,
+    interval_tokens: int,
+) -> bool:
+    if type(stop_requested) is not bool:
+        raise TypeError("short periodic stop_requested must be Boolean")
+    if type(phase_eligible_tokens) is not int or type(structured_token_budget) is not int:
+        raise TypeError("short periodic phase counters must be integers")
+    if structured_token_budget <= 0 or not 0 <= phase_eligible_tokens <= structured_token_budget:
+        raise ValueError("short periodic phase progress is outside its token budget")
+    if global_eligible_tokens != phase_eligible_tokens:
+        raise ValueError("short periodic global and phase token progress must match")
+    checkpoint_due = rolling_checkpoint_due(
+        global_eligible_tokens,
+        last_checkpoint_tokens,
+        interval_tokens,
+    )
+    eval_due = periodic_milestone_due(
+        global_eligible_tokens,
+        last_eval_tokens,
+        interval_tokens,
+    )
+    if checkpoint_due != eval_due:
+        raise RuntimeError(
+            "short rolling-checkpoint and periodic-evaluation milestones disagree"
+        )
+    return (
+        not stop_requested
+        and phase_eligible_tokens < structured_token_budget
+        and checkpoint_due
+    )
+
+
+def short_resume_tensorboard_purge_step(
+    checkpoint_global_tokens: int,
+    last_eval_tokens: int,
+    interval_tokens: int,
+) -> int:
+    missing_checkpoint_eval = periodic_milestone_due(
+        checkpoint_global_tokens,
+        last_eval_tokens,
+        interval_tokens,
+    )
+    return (
+        checkpoint_global_tokens
+        if missing_checkpoint_eval
+        else checkpoint_global_tokens + 1
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -230,7 +288,7 @@ def reconcile_short_resume_metrics(
     *,
     checkpoint_global_tokens: int,
     checkpoint_optimizer_steps: int,
-) -> None:
+) -> dict[str, Any]:
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"short resume metrics are missing: {path}")
@@ -271,25 +329,25 @@ def reconcile_short_resume_metrics(
         rows.append(row)
     if boundary_index is None:
         raise RuntimeError("short resume metrics do not contain the checkpoint boundary")
-    if boundary_index == len(rows) - 1:
-        return
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    if temporary.exists():
-        raise FileExistsError(f"stale resume-metrics temporary file exists: {temporary}")
-    encoded = "".join(
-        json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
-        for row in rows[: boundary_index + 1]
-    ).encode("utf-8")
-    with temporary.open("xb") as handle:
-        handle.write(encoded)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, path)
-    directory_fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(directory_fd)
-    finally:
-        os.close(directory_fd)
+    if boundary_index != len(rows) - 1:
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        if temporary.exists():
+            raise FileExistsError(f"stale resume-metrics temporary file exists: {temporary}")
+        encoded = "".join(
+            json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
+            for row in rows[: boundary_index + 1]
+        ).encode("utf-8")
+        with temporary.open("xb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    return rows[boundary_index]
 
 
 class TokenWeightedGradientAccumulator:
@@ -1063,10 +1121,13 @@ def run_short_distill_stage(
     checkpoints = output_dir / "checkpoints"
     checkpoints.mkdir(parents=True, exist_ok=True)
     metrics_path = output_dir / "metrics.jsonl"
+    periodic_metrics_path = output_dir / "periodic_eval_metrics.jsonl"
     resume_checkpoint_path = (
         None if resume_checkpoint_path is None else Path(resume_checkpoint_path)
     )
-    if resume_checkpoint_path is None and metrics_path.exists():
+    if resume_checkpoint_path is None and (
+        metrics_path.exists() or periodic_metrics_path.exists()
+    ):
         raise FileExistsError("short-distill artifacts already exist")
     if resume_checkpoint_path is not None and not metrics_path.is_file():
         raise FileNotFoundError("short-distill resume requires the existing metrics.jsonl")
@@ -1098,6 +1159,9 @@ def run_short_distill_stage(
         structured_physical_row = -1
         last_checkpoint_tokens = 0
         remaining_structured_tokens = config.profile.structured_tokens
+        last_eval_tokens = 0
+        resume_boundary_metric: dict[str, Any] | None = None
+        tensorboard_purge_step: int | None = None
     else:
         resume = load_short_resume_checkpoint(
             resume_checkpoint_path,
@@ -1114,10 +1178,19 @@ def run_short_distill_stage(
         structured_physical_row = resume.state.cursor.structured_physical_row
         last_checkpoint_tokens = resume.last_checkpoint_tokens
         remaining_structured_tokens = resume.remaining_structured_tokens
-        reconcile_short_resume_metrics(
+        resume_boundary_metric = reconcile_short_resume_metrics(
             metrics_path,
             checkpoint_global_tokens=structured_phase_tokens,
             checkpoint_optimizer_steps=optimizer_steps,
+        )
+        last_eval_tokens = reconcile_periodic_eval_metrics(
+            periodic_metrics_path,
+            checkpoint_global_tokens=structured_phase_tokens,
+        )
+        tensorboard_purge_step = short_resume_tensorboard_purge_step(
+            structured_phase_tokens,
+            last_eval_tokens,
+            config.profile.rolling_checkpoint_tokens,
         )
     compiled = compile_student_buckets_strict(student)
     accumulator = TokenWeightedGradientAccumulator(
@@ -1208,12 +1281,47 @@ def run_short_distill_stage(
             resume=resume_checkpoint_path is not None,
         ) as metric_writer, TensorBoardMetricWriter(
             output_dir / "tensorboard",
-            purge_step=(
-                structured_phase_tokens + 1
-                if resume_checkpoint_path is not None
-                else None
-            ),
-        ) as tensorboard_writer:
+            purge_step=tensorboard_purge_step,
+        ) as tensorboard_writer, PeriodicEvalJsonlWriter(
+            periodic_metrics_path,
+            resume=resume_checkpoint_path is not None,
+        ) as periodic_writer:
+            def run_periodic_eval(*, save_checkpoint: bool) -> None:
+                nonlocal last_eval_tokens
+                report = publish_periodic_training_evaluation(
+                    save_checkpoint=save_rolling if save_checkpoint else None,
+                    evaluation_allowed_after_checkpoint=(
+                        (lambda: not stop_controller.stop_requested)
+                        if save_checkpoint
+                        else None
+                    ),
+                    evaluate=lambda: run_periodic_training_evaluation(
+                        teacher,
+                        student,
+                        tokenizer,
+                        chat_template_source,
+                        frozen_embedding,
+                        accumulator.global_eligible_tokens,
+                    ),
+                    write_tensorboard=tensorboard_writer.write_periodic_eval,
+                    write_history=periodic_writer.write,
+                )
+                if report is None:
+                    return
+                last_eval_tokens = int(report["global_eligible_tokens"])
+
+            resume_eval_missing = periodic_milestone_due(
+                accumulator.global_eligible_tokens,
+                last_eval_tokens,
+                config.profile.rolling_checkpoint_tokens,
+            )
+            if resume_eval_missing:
+                if resume_boundary_metric is None:
+                    raise RuntimeError(
+                        "missing resume boundary metric for TensorBoard replay"
+                    )
+                tensorboard_writer.write(resume_boundary_metric)
+                run_periodic_eval(save_checkpoint=False)
             for batch in iter_static_short_batches(
                 structured_stream,
                 phase="short_structured",
@@ -1231,15 +1339,16 @@ def run_short_distill_stage(
                 structured_physical_row = max(row for row in batch.physical_rows if row >= 0)
                 if step is not None:
                     write_step_metric(metric_writer, tensorboard_writer, step)
-                    if (
-                        structured_phase_tokens < config.profile.structured_tokens
-                        and rolling_checkpoint_due(
-                            accumulator.global_eligible_tokens,
-                            last_checkpoint_tokens,
-                            config.profile.rolling_checkpoint_tokens,
-                        )
+                    if short_periodic_eval_due_after_step(
+                        stop_requested=stop_controller.stop_requested,
+                        phase_eligible_tokens=structured_phase_tokens,
+                        structured_token_budget=config.profile.structured_tokens,
+                        global_eligible_tokens=accumulator.global_eligible_tokens,
+                        last_checkpoint_tokens=last_checkpoint_tokens,
+                        last_eval_tokens=last_eval_tokens,
+                        interval_tokens=config.profile.rolling_checkpoint_tokens,
                     ):
-                        save_rolling()
+                        run_periodic_eval(save_checkpoint=True)
                 if stop_controller.stop_requested:
                     partial = accumulator.force_partial_step()
                     if partial is not None:
@@ -1273,6 +1382,12 @@ def run_short_distill_stage(
                     raise RuntimeError(
                         "short-distill global progress differs from structured budget"
                     )
+                if periodic_milestone_due(
+                    accumulator.global_eligible_tokens,
+                    last_eval_tokens,
+                    config.profile.rolling_checkpoint_tokens,
+                ):
+                    run_periodic_eval(save_checkpoint=False)
     finally:
         for signum, previous in previous_handlers.items():
             signal.signal(signum, previous)

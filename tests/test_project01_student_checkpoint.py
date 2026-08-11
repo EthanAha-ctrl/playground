@@ -339,6 +339,109 @@ class UpdateAndMetricsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "purge_step"):
             TensorBoardMetricWriter(Path("events"), purge_step=-1)
 
+    def test_tensorboard_writer_emits_strict_periodic_eval_scalars(self) -> None:
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+        metrics = {
+            "schema_version": 1,
+            "objective": "full_gemma_hidden_mse_cosine_v1",
+            "global_eligible_tokens": 10_000_000,
+            "prompt_count": 10,
+            "teacher_entropy": 2.0,
+            "student_entropy": 2.5,
+            "top1_agreement": 0.4,
+            "hidden_mse": 1.25,
+            "hidden_cosine_similarity": 0.75,
+            **{f"hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)},
+            **{
+                f"hidden_layer_{layer}_cosine_similarity": 1.0 - layer / 100
+                for layer in range(1, 16)
+            },
+        }
+        expected_tags = {
+            "eval/teacher_entropy",
+            "eval/student_entropy",
+            "eval/top1_agreement",
+            "eval/hidden_mse",
+            "eval/hidden_cosine_similarity",
+            *{f"eval/hidden_layer_{layer}_mse" for layer in range(1, 16)},
+            *{
+                f"eval/hidden_layer_{layer}_cosine_similarity"
+                for layer in range(1, 16)
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            log_dir = Path(temporary) / "events"
+            with TensorBoardMetricWriter(log_dir) as writer:
+                writer.write_periodic_eval(metrics)
+                with self.assertRaisesRegex(ValueError, "unknown"):
+                    writer.write_periodic_eval({**metrics, "mystery": 1.0})
+                with self.assertRaisesRegex(FloatingPointError, "non-finite"):
+                    writer.write_periodic_eval(
+                        {**metrics, "student_entropy": float("nan")}
+                    )
+            accumulator = EventAccumulator(str(log_dir)).Reload()
+            self.assertEqual(set(accumulator.Tags()["scalars"]), expected_tags)
+            for tag in expected_tags:
+                events = accumulator.Scalars(tag)
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0].step, 10_000_000)
+
+    def test_tensorboard_checkpoint_step_purge_removes_partial_eval_before_replay(self) -> None:
+        from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
+
+        step = 10_100_000
+        training = {
+            "step": 77,
+            "phase": "short_structured",
+            "objective": "full_gemma_hidden_mse_cosine_v1",
+            "global_eligible_tokens": step,
+            "total_loss": 1.25,
+            "hidden_mse": 0.75,
+            "hidden_cosine_loss": 0.5,
+            "hidden_cosine_similarity": 0.5,
+            "learning_rate": 3e-4,
+            "gradient_norm": 1.5,
+            "tokens_per_second": 2_000.0,
+            "gpu_memory_allocated_mib": 800.0,
+            "gpu_memory_reserved_mib": 2_400.0,
+            **{f"hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)},
+            **{
+                f"hidden_layer_{layer}_cosine_similarity": 1.0 - layer / 100
+                for layer in range(1, 16)
+            },
+        }
+        periodic = {
+            "schema_version": 1,
+            "objective": "full_gemma_hidden_mse_cosine_v1",
+            "global_eligible_tokens": step,
+            "prompt_count": 10,
+            "teacher_entropy": 2.0,
+            "student_entropy": 9.0,
+            "top1_agreement": 0.0,
+            "hidden_mse": 8.0,
+            "hidden_cosine_similarity": 0.1,
+            **{f"hidden_layer_{layer}_mse": 8.0 for layer in range(1, 16)},
+            **{
+                f"hidden_layer_{layer}_cosine_similarity": 0.1
+                for layer in range(1, 16)
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            log_dir = Path(temporary) / "events"
+            with TensorBoardMetricWriter(log_dir) as writer:
+                writer.write(training)
+                writer.write_periodic_eval(periodic)
+            replayed = {**periodic, "student_entropy": 2.5}
+            with TensorBoardMetricWriter(log_dir, purge_step=step) as writer:
+                writer.write(training)
+                writer.write_periodic_eval(replayed)
+            accumulator = EventAccumulator(str(log_dir)).Reload()
+            self.assertEqual(len(accumulator.Scalars("loss/total")), 1)
+            student_entropy = accumulator.Scalars("eval/student_entropy")
+            self.assertEqual(len(student_entropy), 1)
+            self.assertAlmostEqual(student_entropy[0].value, 2.5)
+
 
 if __name__ == "__main__":
     unittest.main()

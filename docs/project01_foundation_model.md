@@ -1,7 +1,7 @@
 # Project01 Foundation Model
 
 Date: 2026-08-10
-Status: Phase-1 stopped at 29,430,203 tokens; no training process active
+Status: Phase-1 stopped at 2,223,817 tokens with a resumable rolling checkpoint; no training process active
 
 The active detailed contract is `docs/project01_student_distillation_design.md`. The active code
 plan is `docs/project01_full_width_student_implementation_plan.md`. Older 8K-tokenizer, PCA,
@@ -115,7 +115,9 @@ teacher-faithful two-block tail, and trained all 16 physical blocks plus final R
 was deliberately stopped on 2026-08-10 after 29,430,203 eligible tokens. The old trainer had no
 rolling checkpoint, so that run has metrics and TensorBoard history but no recoverable model state.
 Its ignored output directory is `artifacts/project01/student_full_random_mse_cosine_50m/`. No formal
-training process is active.
+training process is active. The subsequent resumable run was stopped at 2,223,817 eligible tokens;
+its recovery boundary is
+`artifacts/project01/student_full_random_mse_cosine_50m_resumable/checkpoints/short-rolling.pt`.
 
 ## 6. Data and stages
 
@@ -197,9 +199,10 @@ end of Phase 3 and is not reset between stages.
 
 ## 9. Phase-1 checkpoint and evaluation contract
 
-Phase 1 atomically replaces `checkpoints/short-rolling.pt` at optimizer boundaries whenever
-eligible-token progress advances by the profile's checked-in interval. The local profile uses
-10,000,000 tokens. `SIGINT` or `SIGTERM` requests a controlled stop: finish the current physical
+Phase 1 atomically replaces `checkpoints/short-rolling.pt` at optimizer boundaries whenever global
+eligible-token progress crosses a checked-in interval boundary. The local profile uses boundaries
+10M, 20M, 30M, and 40M; an early signal checkpoint does not shift them. `SIGINT` or `SIGTERM`
+requests a controlled stop: finish the current physical
 microbatch, commit any partial accumulation, write metrics, save the rolling checkpoint, publish
 `short_distill_interrupted_report.json`, and release the teacher and GPU. A second signal aborts
 immediately.
@@ -210,6 +213,17 @@ continues strictly after the saved physical JSONL row. If metrics contain optimi
 the selected checkpoint, resume atomically trims them to the exact checkpoint boundary and tells
 TensorBoard to purge the corresponding later events. Missing or inconsistent boundaries are fatal.
 There is no automatic checkpoint discovery.
+
+After each non-final rolling checkpoint is safely published, the resident teacher and student run
+a prefill-only evaluation on fixed prompt IDs `1..10` using structured non-thinking formatting.
+The 50M evaluation runs before immutable `short-complete.pt` publication. Aggregate teacher/student
+entropy, top-1 agreement, hidden MSE/cosine, and all 15 per-layer MSE/cosine values append to
+`periodic_eval_metrics.jsonl` and the existing training TensorBoard stream at the actual global-token
+step. Resume reconciles this history to the selected checkpoint and completes a missing
+checkpoint-boundary evaluation before reading another training batch. Evaluation failure terminates
+the stage while leaving the already published checkpoint recoverable. A missing-eval repair purges
+TensorBoard at the checkpoint step, replays the durable training row, and then publishes the full
+evaluation so crash-partial events cannot survive.
 
 Checkpoint evaluation computes teacher and student full-vocabulary logits in FP32 from the exact
 final hidden position through the same frozen `token_embd.weight`, applies the teacher's logit
