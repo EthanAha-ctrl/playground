@@ -16,6 +16,7 @@ from project01_student_generation import (
     load_special_student_ids,
     run_autoregressive_loop,
 )
+from run_project01_student_out_of_box import CHECKPOINT_PATH, MAX_NEW_TOKENS
 
 
 TOKENIZER_PATH = Path("cache/gemma/tokenizer/tokenizer_gemma4.model")
@@ -89,6 +90,29 @@ class StudentGenerationTests(unittest.TestCase):
         self.assertEqual(result.generated_ids, (2,))
         self.assertEqual(result.stop_reason, "context_exhausted")
         self.assertEqual(calls, 1)
+
+    def test_out_of_box_generation_stops_after_exactly_16_new_tokens(self) -> None:
+        result = run_autoregressive_loop(
+            (1, 2, 3),
+            next_token=lambda _token_ids: 4,
+            eog_ids=frozenset({7}),
+            max_context_tokens=MAX_CONTEXT_TOKENS,
+            max_new_tokens=MAX_NEW_TOKENS,
+        )
+
+        self.assertEqual(MAX_NEW_TOKENS, 16)
+        self.assertEqual(result.generated_ids, (4,) * 16)
+        self.assertEqual(result.stop_reason, "max_new_tokens")
+
+    def test_out_of_box_uses_latest_pre_final_norm_checkpoint(self) -> None:
+        self.assertEqual(
+            CHECKPOINT_PATH,
+            Path(
+                "artifacts/project01/"
+                "student_full_random_pre_final_norm_mse_cosine_50m_78948d8/"
+                "checkpoints/short-complete.pt"
+            ),
+        )
 
     def test_visible_decode_removes_special_tokens(self) -> None:
         think_id = self.tokenizer.encode("<|think|>", out_type=int)

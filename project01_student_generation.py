@@ -22,7 +22,7 @@ MAX_CONTEXT_TOKENS = 131_072
 @dataclasses.dataclass(frozen=True)
 class GenerationResult:
     generated_ids: tuple[int, ...]
-    stop_reason: Literal["eog", "context_exhausted"]
+    stop_reason: Literal["eog", "max_new_tokens", "context_exhausted"]
 
 
 def load_special_student_ids(model_path: Path) -> frozenset[int]:
@@ -94,6 +94,7 @@ def run_autoregressive_loop(
     next_token: Callable[[Sequence[int]], int],
     eog_ids: frozenset[int],
     max_context_tokens: int,
+    max_new_tokens: int | None = None,
 ) -> GenerationResult:
     ids = [int(token_id) for token_id in prompt_ids]
     if not ids:
@@ -107,6 +108,10 @@ def run_autoregressive_loop(
         )
     if not eog_ids or any(int(token_id) < 0 for token_id in eog_ids):
         raise ValueError("generation EOG IDs must be a nonempty set of nonnegative IDs")
+    if max_new_tokens is not None and (
+        type(max_new_tokens) is not int or max_new_tokens <= 0
+    ):
+        raise ValueError("max_new_tokens must be a positive integer when provided")
 
     generated: list[int] = []
     while len(ids) < max_context_tokens:
@@ -117,6 +122,8 @@ def run_autoregressive_loop(
         ids.append(token_id)
         if token_id in eog_ids:
             return GenerationResult(tuple(generated), "eog")
+        if max_new_tokens is not None and len(generated) == max_new_tokens:
+            return GenerationResult(tuple(generated), "max_new_tokens")
     return GenerationResult(tuple(generated), "context_exhausted")
 
 
@@ -137,6 +144,8 @@ def greedy_student_generation(
     student: torch.nn.Module,
     prompt_ids: Sequence[int],
     tokenizer: spm.SentencePieceProcessor,
+    *,
+    max_new_tokens: int | None = None,
 ) -> GenerationResult:
     architecture = getattr(student, "architecture", None)
     if architecture is None:
@@ -190,4 +199,5 @@ def greedy_student_generation(
         next_token=next_token,
         eog_ids=eog_ids,
         max_context_tokens=MAX_CONTEXT_TOKENS,
+        max_new_tokens=max_new_tokens,
     )

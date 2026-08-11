@@ -28,8 +28,11 @@ from project01_frozen_vocabulary import (
 
 
 CONFIG_PATH = UNIFIED_PHASE1_CONFIG_PATH
+MAX_NEW_TOKENS = 16
 CHECKPOINT_PATH = Path(
-    "artifacts/project01/student_full_width_100m/checkpoints/short-complete.pt"
+    "artifacts/project01/"
+    "student_full_random_pre_final_norm_mse_cosine_50m_78948d8/"
+    "checkpoints/short-complete.pt"
 )
 
 
@@ -88,7 +91,12 @@ def main() -> int:
             chat_template_source=chat_template,
         )
         started = time.monotonic()
-        result = greedy_student_generation(student, prompt_ids, tokenizer)
+        result = greedy_student_generation(
+            student,
+            prompt_ids,
+            tokenizer,
+            max_new_tokens=MAX_NEW_TOKENS,
+        )
         torch.cuda.synchronize()
         elapsed = time.monotonic() - started
         visible = decode_visible_tokens(tokenizer, result.generated_ids, special_ids)
