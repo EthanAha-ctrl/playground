@@ -31,7 +31,8 @@ unittest, uv.
 - TensorBoard path: `<output-dir>/tensorboard/`; global step: cumulative eligible tokens.
 - Any non-finite metric, TensorBoard import/open/write/flush/close failure, CUDA OOM, child
   nonzero exit, graph break, or recompile is fatal.
-- Do not delete or overwrite `artifacts/project01/student_local_100m_e307ce1/`.
+- Historical note: `artifacts/project01/student_local_100m_e307ce1/` was retired with the
+  768-wide/PCA pipeline and later removed from local storage.
 
 ---
 
