@@ -1,7 +1,7 @@
 # Project01 Short-Stage Checkpoint and Evaluation Design
 
 Date: 2026-08-10
-Status: implemented and verified
+Status: periodic in-training evaluation approved for implementation
 
 ## Scope
 
@@ -73,6 +73,41 @@ top-1 agreement rate. The existing generated text and hidden-alignment results r
 The JSON report, summary PNG, and evaluation TensorBoard directory expose the aggregate metrics.
 Evaluation never writes into training metrics. Wrong vocabulary width, hidden width, dtype, device,
 softcap, prompt ID, non-finite logits, invalid probabilities, or out-of-range top-1 IDs is fatal.
+
+## Automatic periodic evaluation
+
+Phase 1 automatically evaluates at each global
+`rolling_checkpoint_tokens` milestone. The local profile therefore evaluates when progress first
+crosses 10M, 20M, 30M, 40M, and 50M eligible tokens. Milestones stay anchored to global token zero;
+an early signal checkpoint does not shift the next milestone.
+
+At a non-final milestone, the trainer commits the optimizer step, writes training metrics, atomically
+publishes `short-rolling.pt`, and then evaluates fixed prompt IDs `1..10`. The 50M milestone runs the
+same evaluation before publishing `short-complete.pt`. Evaluation reuses the teacher, student, and
+frozen vocabulary table already resident in the training process. It does not launch another
+process, reload either model, allocate a second vocabulary table, or generate autoregressive text.
+
+Each prompt uses structured non-thinking formatting and one prefill pass. The trainer computes exact
+FP32 teacher/student full-vocabulary entropy and top-1, plus direct hidden MSE and cosine similarity
+over all prompt positions and all 15 semantic stages. Aggregate and per-layer scalars are appended to
+`periodic_eval_metrics.jsonl` and written into the existing training TensorBoard event stream at the
+actual checkpoint token count:
+
+```text
+eval/teacher_entropy
+eval/student_entropy
+eval/top1_agreement
+eval/hidden_mse
+eval/hidden_cosine_similarity
+eval/hidden_layer_1_mse ... eval/hidden_layer_15_mse
+eval/hidden_layer_1_cosine_similarity ... eval/hidden_layer_15_cosine_similarity
+```
+
+The periodic JSONL is strict and monotonic. Explicit resume reconciles it to the selected checkpoint.
+If a checkpoint was published but its scheduled evaluation did not finish, resume reruns that
+evaluation before consuming another training batch. An evaluation error terminates the stage after
+the checkpoint remains safely published; no prompt, metric, dtype, device, or runtime fallback is
+allowed.
 
 ## Verification
 
