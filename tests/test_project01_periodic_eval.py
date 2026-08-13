@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
+from unittest import mock
 
-from project01_distillation_contract import HIDDEN_OBJECTIVE, ROUTER_TEACHER_LAYERS
+import project01_periodic_eval as periodic_eval
+
+from project01_distillation_contract import HIDDEN_OBJECTIVE
 from project01_periodic_eval import (
     PeriodicEvalJsonlWriter,
     build_periodic_eval_report,
@@ -17,7 +22,95 @@ from project01_periodic_eval import (
 )
 
 
-def fixture_periodic_metrics(global_tokens: int) -> dict[str, object]:
+EXPECTED_ROUTER_TEACHER_LAYERS = tuple(range(2, 25, 2))
+EXPECTED_PERIODIC_BASE_FIELDS = {
+    "schema_version",
+    "objective",
+    "global_eligible_tokens",
+    "prompt_count",
+    "teacher_entropy",
+    "student_entropy",
+    "top1_agreement",
+    "hidden_mse",
+    "hidden_cosine_similarity",
+    "router_mse",
+    "router_cosine_similarity",
+    "final_output_mse",
+    "final_output_cosine_similarity",
+}
+
+
+def require_ling_periodic_schema() -> None:
+    expected_layer_fields = {
+        f"router_teacher_layer_{layer}_{metric}"
+        for layer in EXPECTED_ROUTER_TEACHER_LAYERS
+        for metric in ("mse", "cosine_similarity")
+    }
+    actual_layer_fields = {
+        field
+        for field in periodic_eval.PERIODIC_EVAL_FIELDS
+        if field.startswith("router_teacher_layer_")
+    }
+    if actual_layer_fields != expected_layer_fields:
+        missing = sorted(expected_layer_fields - actual_layer_fields)
+        unknown = sorted(actual_layer_fields - expected_layer_fields)
+        raise AssertionError(
+            "Ling periodic-eval layer schema mismatch: "
+            f"missing={missing!r}, unknown={unknown!r}"
+        )
+
+
+def validate_ling_periodic_payload(metrics: Mapping[str, object]) -> dict[str, object]:
+    if not isinstance(metrics, Mapping):
+        raise TypeError("publication payload must be a mapping")
+    row = dict(metrics)
+    expected_layer_fields = {
+        f"router_teacher_layer_{layer}_{metric}"
+        for layer in EXPECTED_ROUTER_TEACHER_LAYERS
+        for metric in ("mse", "cosine_similarity")
+    }
+    if set(row) != EXPECTED_PERIODIC_BASE_FIELDS | expected_layer_fields:
+        raise AssertionError(
+            "publication payload must contain exactly the Ling periodic-eval schema"
+        )
+    if row["objective"] != HIDDEN_OBJECTIVE:
+        raise AssertionError("publication payload has the wrong objective")
+    if row["schema_version"] != 1:
+        raise ValueError("publication payload schema_version must be 1")
+    for field in ("global_eligible_tokens", "prompt_count"):
+        value = row[field]
+        if type(value) is not int or value <= 0:
+            raise TypeError(f"publication payload {field} must be a positive integer")
+    metric_fields = set(row) - {
+        "schema_version",
+        "objective",
+        "global_eligible_tokens",
+        "prompt_count",
+    }
+    for field in metric_fields:
+        value = row[field]
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise TypeError(f"publication payload {field} must be numeric")
+        if not math.isfinite(float(value)):
+            raise FloatingPointError(f"publication payload {field} is non-finite")
+    if not 0.0 <= float(row["top1_agreement"]) <= 1.0:
+        raise ValueError("publication payload top1_agreement must be in [0, 1]")
+    cosine_fields = {
+        "hidden_cosine_similarity",
+        "router_cosine_similarity",
+        "final_output_cosine_similarity",
+        *(
+            f"router_teacher_layer_{layer}_cosine_similarity"
+            for layer in EXPECTED_ROUTER_TEACHER_LAYERS
+        ),
+    }
+    for field in cosine_fields:
+        if not -1.0 <= float(row[field]) <= 1.0:
+            raise ValueError(f"publication payload {field} must be in [-1, 1]")
+    return row
+
+
+def ling_periodic_metrics_payload(global_tokens: int) -> dict[str, object]:
     metrics: dict[str, object] = {
         "schema_version": 1,
         "objective": HIDDEN_OBJECTIVE,
@@ -36,16 +129,21 @@ def fixture_periodic_metrics(global_tokens: int) -> dict[str, object]:
     metrics.update(
         {
             f"router_teacher_layer_{layer}_mse": layer / 10
-            for layer in ROUTER_TEACHER_LAYERS
+            for layer in EXPECTED_ROUTER_TEACHER_LAYERS
         }
     )
     metrics.update(
         {
             f"router_teacher_layer_{layer}_cosine_similarity": 1.0 - layer / 100
-            for layer in ROUTER_TEACHER_LAYERS
+            for layer in EXPECTED_ROUTER_TEACHER_LAYERS
         }
     )
     return metrics
+
+
+def fixture_periodic_metrics(global_tokens: int) -> dict[str, object]:
+    require_ling_periodic_schema()
+    return ling_periodic_metrics_payload(global_tokens)
 
 
 class PeriodicMilestoneTests(unittest.TestCase):
@@ -134,6 +232,7 @@ class PeriodicHistoryTests(unittest.TestCase):
 
 
 def fixture_prompt_record(prompt_id: int, offset: float) -> dict[str, object]:
+    require_ling_periodic_schema()
     return {
         "prompt_id": prompt_id,
         "objective": HIDDEN_OBJECTIVE,
@@ -149,16 +248,34 @@ def fixture_prompt_record(prompt_id: int, offset: float) -> dict[str, object]:
         "final_output_mse": 0.8 + offset,
         "final_output_cosine_similarity": 0.9 - offset,
         "router_layer_mse": {
-            str(layer): layer / 10 + offset for layer in ROUTER_TEACHER_LAYERS
+            str(layer): layer / 10 + offset
+            for layer in EXPECTED_ROUTER_TEACHER_LAYERS
         },
         "router_layer_cosine_similarity": {
             str(layer): 0.9 - layer / 100 - offset
-            for layer in ROUTER_TEACHER_LAYERS
+            for layer in EXPECTED_ROUTER_TEACHER_LAYERS
         },
     }
 
 
 class PeriodicReportTests(unittest.TestCase):
+    def test_publication_boundary_rejects_invalid_ling_payloads(self) -> None:
+        valid = ling_periodic_metrics_payload(10_000_000)
+        mutations = (
+            ("schema version", {"schema_version": 2}),
+            ("global token count", {"global_eligible_tokens": 0}),
+            ("prompt count", {"prompt_count": True}),
+            ("numeric metric", {"teacher_entropy": "2.0"}),
+            ("finite metric", {"hidden_mse": float("nan")}),
+            ("top-1 range", {"top1_agreement": 1.01}),
+            ("cosine range", {"router_teacher_layer_24_cosine_similarity": -1.01}),
+        )
+        for label, mutation in mutations:
+            with self.subTest(label=label):
+                invalid = {**valid, **mutation}
+                with self.assertRaises((TypeError, ValueError, FloatingPointError)):
+                    validate_ling_periodic_payload(invalid)
+
     def test_report_aggregates_exact_prompt_set(self) -> None:
         records = [
             fixture_prompt_record(prompt_id, prompt_id / 1000)
@@ -175,9 +292,9 @@ class PeriodicReportTests(unittest.TestCase):
         self.assertAlmostEqual(report["hidden_cosine_similarity"], 0.7945)
         self.assertAlmostEqual(report["router_mse"], 1.2055)
         self.assertAlmostEqual(report["final_output_mse"], 0.8055)
-        self.assertAlmostEqual(report["router_teacher_layer_30_mse"], 3.0055)
+        self.assertAlmostEqual(report["router_teacher_layer_24_mse"], 2.4055)
         self.assertAlmostEqual(
-            report["router_teacher_layer_30_cosine_similarity"], 0.5945
+            report["router_teacher_layer_24_cosine_similarity"], 0.6545
         )
 
     def test_report_accepts_an_explicit_gate_prompt_subset(self) -> None:
@@ -211,27 +328,37 @@ class PeriodicReportTests(unittest.TestCase):
 
     def test_publication_orders_checkpoint_eval_tensorboard_then_history(self) -> None:
         events: list[str] = []
-        report = fixture_periodic_metrics(10_000_000)
-        published = publish_periodic_training_evaluation(
-            save_checkpoint=lambda: events.append("checkpoint"),
-            evaluate=lambda: events.append("evaluate") or report,
-            write_tensorboard=lambda _row: events.append("tensorboard"),
-            write_history=lambda _row: events.append("history"),
-        )
+        with mock.patch(
+            "project01_periodic_eval.validate_periodic_eval_metrics",
+            side_effect=validate_ling_periodic_payload,
+        ) as validate:
+            report = ling_periodic_metrics_payload(10_000_000)
+            published = publish_periodic_training_evaluation(
+                save_checkpoint=lambda: events.append("checkpoint"),
+                evaluate=lambda: events.append("evaluate") or report,
+                write_tensorboard=lambda _row: events.append("tensorboard"),
+                write_history=lambda _row: events.append("history"),
+            )
         self.assertIs(published, report)
+        validate.assert_called_once_with(report)
         self.assertEqual(
             events, ["checkpoint", "evaluate", "tensorboard", "history"]
         )
 
     def test_final_publication_skips_rolling_checkpoint(self) -> None:
         events: list[str] = []
-        publish_periodic_training_evaluation(
-            save_checkpoint=None,
-            evaluate=lambda: events.append("evaluate")
-            or fixture_periodic_metrics(50_000_000),
-            write_tensorboard=lambda _row: events.append("tensorboard"),
-            write_history=lambda _row: events.append("history"),
-        )
+        with mock.patch(
+            "project01_periodic_eval.validate_periodic_eval_metrics",
+            side_effect=validate_ling_periodic_payload,
+        ) as validate:
+            report = ling_periodic_metrics_payload(50_000_000)
+            publish_periodic_training_evaluation(
+                save_checkpoint=None,
+                evaluate=lambda: events.append("evaluate") or report,
+                write_tensorboard=lambda _row: events.append("tensorboard"),
+                write_history=lambda _row: events.append("history"),
+            )
+        validate.assert_called_once_with(report)
         self.assertEqual(events, ["evaluate", "tensorboard", "history"])
 
     def test_evaluation_failure_propagates_after_checkpoint(self) -> None:

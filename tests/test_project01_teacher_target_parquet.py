@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import tempfile
 import threading
 import time
@@ -15,7 +16,6 @@ import torch
 
 import project01_teacher_target_parquet as target_parquet
 
-from project01_distillation_contract import ROUTER_TEACHER_LAYERS
 from project01_teacher_target_fp8 import quantize_teacher_target_fp8
 from project01_teacher_target_parquet import (
     TARGET_CODEC,
@@ -29,17 +29,62 @@ from project01_teacher_target_parquet import (
 )
 
 
+EXPECTED_ROUTER_TEACHER_LAYERS = tuple(range(2, 25, 2))
+TEACHER_MODEL_REVISION = "94219734724fb6be94c2d5574333b499cf8cb632"
+RUNTIME_COMMIT = "92c1041123ddd8b40ae6faf7eafabac71a4c0b34"
+
+
+def require_ling_target_schema() -> None:
+    mismatches: list[str] = []
+    if tuple(target_parquet.ROUTER_TEACHER_LAYERS) != EXPECTED_ROUTER_TEACHER_LAYERS:
+        mismatches.append(
+            "router layers are "
+            f"{tuple(target_parquet.ROUTER_TEACHER_LAYERS)!r}, expected "
+            f"{EXPECTED_ROUTER_TEACHER_LAYERS!r}"
+        )
+    manifest_fields = tuple(
+        field.name for field in dataclasses.fields(TeacherTargetManifest)
+    )
+    expected_manifest_fields = (
+        "status",
+        "profile_name",
+        "teacher_model_revision",
+        "runtime_commit",
+        "shards",
+    )
+    if manifest_fields != expected_manifest_fields:
+        mismatches.append(
+            f"manifest fields are {manifest_fields!r}, expected "
+            f"{expected_manifest_fields!r}"
+        )
+    loader_parameters = set(
+        inspect.signature(load_teacher_target_manifest_strict).parameters
+    )
+    required_loader_parameters = {
+        "expected_teacher_model_revision",
+        "expected_runtime_commit",
+    }
+    if not required_loader_parameters <= loader_parameters:
+        mismatches.append(
+            "manifest loader misses provenance parameters "
+            f"{sorted(required_loader_parameters - loader_parameters)!r}"
+        )
+    if mismatches:
+        raise AssertionError("Ling target schema mismatch: " + "; ".join(mismatches))
+
+
 def fixture_record() -> LongTeacherTargetRecord:
+    require_ling_target_schema()
     token_count = 3
     router_inputs = {
         layer: quantize_teacher_target_fp8(
-            torch.arange(token_count * 2816, dtype=torch.float32).reshape(token_count, 2816)
+            torch.arange(token_count * 1536, dtype=torch.float32).reshape(token_count, 1536)
             * (layer / 1000.0)
         )
-        for layer in ROUTER_TEACHER_LAYERS
+        for layer in EXPECTED_ROUTER_TEACHER_LAYERS
     }
     final_output = quantize_teacher_target_fp8(
-        torch.arange(token_count * 2816, dtype=torch.float32).reshape(token_count, 2816)
+        torch.arange(token_count * 1536, dtype=torch.float32).reshape(token_count, 1536)
         * 0.031
     )
     return LongTeacherTargetRecord(
@@ -53,11 +98,11 @@ def fixture_record() -> LongTeacherTargetRecord:
 
 
 class TeacherTargetParquetTests(unittest.TestCase):
-    def test_schema_identifies_router15_plus_final1_contract(self) -> None:
-        self.assertEqual(TARGET_SHARD_SCHEMA_VERSION, 4)
+    def test_schema_identifies_router12_plus_final1_contract(self) -> None:
+        self.assertEqual(TARGET_SHARD_SCHEMA_VERSION, 5)
         self.assertEqual(
             TARGET_CODEC,
-            "scaled_fp8_e4m3fn_bf16_per_row_router15_final1_2816_v4",
+            "scaled_fp8_e4m3fn_bf16_per_row_router12_final1_1536_v5",
         )
 
     def test_record_offload_owns_detached_cpu_tensor_copies(self) -> None:
@@ -70,7 +115,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
             offloaded.eligible_mask,
             *(
                 tensor
-                for layer in ROUTER_TEACHER_LAYERS
+                for layer in EXPECTED_ROUTER_TEACHER_LAYERS
                 for tensor in (
                     offloaded.router_inputs[layer].values,
                     offloaded.router_inputs[layer].scales,
@@ -96,7 +141,8 @@ class TeacherTargetParquetTests(unittest.TestCase):
             expected = TeacherTargetManifest(
                 status="complete",
                 profile_name="local_100m",
-                deferred_manifest_sha256="a" * 64,
+                teacher_model_revision=TEACHER_MODEL_REVISION,
+                runtime_commit=RUNTIME_COMMIT,
                 shards=shards,
             )
             write_teacher_target_manifest_atomic(manifest_path, expected)
@@ -117,7 +163,8 @@ class TeacherTargetParquetTests(unittest.TestCase):
                     manifest_path,
                     target_dir=root,
                     expected_profile_name="local_100m",
-                    expected_deferred_manifest_sha256="a" * 64,
+                    expected_teacher_model_revision=TEACHER_MODEL_REVISION,
+                    expected_runtime_commit=RUNTIME_COMMIT,
                     require_complete=True,
                     verification_workers=4,
                 )
@@ -126,6 +173,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
             self.assertEqual(counts, {shard.filename: 1 for shard in shards})
 
     def test_prefetched_records_complete_out_of_order_and_yield_in_manifest_order(self) -> None:
+        require_ling_target_schema()
         shards = tuple(
             target_parquet.TeacherTargetShardMetadata(
                 filename=f"row-{row}.parquet",
@@ -140,7 +188,8 @@ class TeacherTargetParquetTests(unittest.TestCase):
         manifest = TeacherTargetManifest(
             status="complete",
             profile_name="local_100m",
-            deferred_manifest_sha256="a" * 64,
+            teacher_model_revision=TEACHER_MODEL_REVISION,
+            runtime_commit=RUNTIME_COMMIT,
             shards=shards,
         )
         completion_order: list[int] = []
@@ -208,7 +257,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
             self.assertTrue(torch.equal(actual.token_ids, expected.token_ids))
             self.assertTrue(torch.equal(actual.valid_loss_mask, expected.valid_loss_mask))
             self.assertTrue(torch.equal(actual.eligible_mask, expected.eligible_mask))
-            for layer in ROUTER_TEACHER_LAYERS:
+            for layer in EXPECTED_ROUTER_TEACHER_LAYERS:
                 self.assertTrue(
                     torch.equal(
                         actual.router_inputs[layer].values.view(torch.uint8),
@@ -276,7 +325,8 @@ class TeacherTargetParquetTests(unittest.TestCase):
             expected = TeacherTargetManifest(
                 status="complete",
                 profile_name="local_100m",
-                deferred_manifest_sha256="a" * 64,
+                teacher_model_revision=TEACHER_MODEL_REVISION,
+                runtime_commit=RUNTIME_COMMIT,
                 shards=(first, second),
             )
             write_teacher_target_manifest_atomic(manifest_path, expected)
@@ -284,7 +334,8 @@ class TeacherTargetParquetTests(unittest.TestCase):
                 manifest_path,
                 target_dir=root,
                 expected_profile_name="local_100m",
-                expected_deferred_manifest_sha256="a" * 64,
+                expected_teacher_model_revision=TEACHER_MODEL_REVISION,
+                expected_runtime_commit=RUNTIME_COMMIT,
                 require_complete=True,
             )
             self.assertEqual(actual, expected)
@@ -297,7 +348,8 @@ class TeacherTargetParquetTests(unittest.TestCase):
                     manifest_path,
                     target_dir=root,
                     expected_profile_name="local_100m",
-                    expected_deferred_manifest_sha256="a" * 64,
+                    expected_teacher_model_revision=TEACHER_MODEL_REVISION,
+                    expected_runtime_commit=RUNTIME_COMMIT,
                 )
 
     def test_manifest_resume_rejects_unlisted_final_or_temporary_shards(self) -> None:
@@ -310,7 +362,8 @@ class TeacherTargetParquetTests(unittest.TestCase):
             manifest = TeacherTargetManifest(
                 status="in_progress",
                 profile_name="local_100m",
-                deferred_manifest_sha256="a" * 64,
+                teacher_model_revision=TEACHER_MODEL_REVISION,
+                runtime_commit=RUNTIME_COMMIT,
                 shards=(listed,),
             )
             write_teacher_target_manifest_atomic(manifest_path, manifest)
@@ -323,7 +376,8 @@ class TeacherTargetParquetTests(unittest.TestCase):
                     manifest_path,
                     target_dir=root,
                     expected_profile_name="local_100m",
-                    expected_deferred_manifest_sha256="a" * 64,
+                    expected_teacher_model_revision=TEACHER_MODEL_REVISION,
+                    expected_runtime_commit=RUNTIME_COMMIT,
                 )
 
             (root / "row-23.parquet").unlink()
@@ -333,8 +387,38 @@ class TeacherTargetParquetTests(unittest.TestCase):
                     manifest_path,
                     target_dir=root,
                     expected_profile_name="local_100m",
-                    expected_deferred_manifest_sha256="a" * 64,
+                    expected_teacher_model_revision=TEACHER_MODEL_REVISION,
+                    expected_runtime_commit=RUNTIME_COMMIT,
                 )
+
+    def test_manifest_rejects_teacher_and_runtime_provenance_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            listed = write_teacher_target_shard_atomic(
+                root / "row-17.parquet", fixture_record()
+            )
+            manifest_path = root / "targets.json"
+            manifest = TeacherTargetManifest(
+                status="complete",
+                profile_name="local_100m",
+                teacher_model_revision=TEACHER_MODEL_REVISION,
+                runtime_commit=RUNTIME_COMMIT,
+                shards=(listed,),
+            )
+            write_teacher_target_manifest_atomic(manifest_path, manifest)
+
+            for expected_teacher_revision, expected_runtime_commit, pattern in (
+                ("0" * 40, RUNTIME_COMMIT, "teacher model revision"),
+                (TEACHER_MODEL_REVISION, "0" * 40, "runtime commit"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, pattern):
+                    load_teacher_target_manifest_strict(
+                        manifest_path,
+                        target_dir=root,
+                        expected_profile_name="local_100m",
+                        expected_teacher_model_revision=expected_teacher_revision,
+                        expected_runtime_commit=expected_runtime_commit,
+                    )
 
     def test_manifest_rejects_reordered_shards_and_stale_temporary(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -346,7 +430,8 @@ class TeacherTargetParquetTests(unittest.TestCase):
                 TeacherTargetManifest(
                     status="complete",
                     profile_name="local_100m",
-                    deferred_manifest_sha256="a" * 64,
+                    teacher_model_revision=TEACHER_MODEL_REVISION,
+                    runtime_commit=RUNTIME_COMMIT,
                     shards=(first, earlier),
                 ).validate()
 
@@ -358,7 +443,8 @@ class TeacherTargetParquetTests(unittest.TestCase):
                     TeacherTargetManifest(
                         status="in_progress",
                         profile_name="local_100m",
-                        deferred_manifest_sha256="a" * 64,
+                        teacher_model_revision=TEACHER_MODEL_REVISION,
+                        runtime_commit=RUNTIME_COMMIT,
                         shards=(first,),
                     ),
                 )
