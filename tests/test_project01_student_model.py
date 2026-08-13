@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import unittest
 from unittest import mock
 
@@ -211,26 +212,121 @@ class StudentModelTests(unittest.TestCase):
         with mock.patch("torch.compiler.is_compiling", return_value=True):
             metadata.validate_for_model_forward(2)
 
-    def test_production_trainable_parameters_exclude_both_vocabulary_tables(self) -> None:
+    def test_production_trainable_parameters_exclude_both_vocabulary_tables(
+        self,
+    ) -> None:
         architecture = StudentArchitecture()
+        expected_shape = (architecture.vocab_size, architecture.hidden_size)
         with torch.device("meta"):
-            vocabulary = torch.empty(
-                architecture.vocab_size,
-                architecture.hidden_size,
-                dtype=torch.bfloat16,
+            input_embedding = torch.empty(expected_shape, dtype=torch.bfloat16)
+            lm_head = torch.empty(expected_shape, dtype=torch.bfloat16)
+            try:
+                model = Project01Student(
+                    architecture,
+                    frozen_embedding=input_embedding,
+                    frozen_lm_head=lm_head,
+                    **fake_attention_kwargs(),
+                )
+            except TypeError as exc:
+                self.fail(f"Ling student frozen LM-head interface is missing: {exc}")
+
+        self.assertFalse(
+            any(
+                parameter.requires_grad and tuple(parameter.shape) == expected_shape
+                for parameter in model.parameters()
             )
+        )
+
+    def test_untied_frozen_lm_head_makes_logits_independently_of_embedding(
+        self,
+    ) -> None:
+        architecture = tiny_architecture()
+        input_embedding = torch.zeros(
+            architecture.vocab_size,
+            architecture.hidden_size,
+            dtype=torch.bfloat16,
+        )
+        input_embedding[3] = torch.arange(
+            1,
+            architecture.hidden_size + 1,
+            dtype=torch.bfloat16,
+        )
+        lm_head = (
+            torch.arange(
+                architecture.vocab_size * architecture.hidden_size,
+                dtype=torch.float32,
+            )
+            .reshape(architecture.vocab_size, architecture.hidden_size)
+            .to(torch.bfloat16)
+        )
+        try:
             model = Project01Student(
                 architecture,
-                frozen_embedding=vocabulary,
+                frozen_embedding=input_embedding,
+                frozen_lm_head=lm_head,
                 **fake_attention_kwargs(),
             )
+        except TypeError as exc:
+            self.fail(f"Ling student frozen LM-head interface is missing: {exc}")
 
-        vocabulary_parameter_names = [
-            name
-            for name, _parameter in model.named_parameters()
-            if "embedding" in name or "lm_head" in name
+        expected_shape = (architecture.vocab_size, architecture.hidden_size)
+        vocabulary_buffers = [
+            buffer
+            for _name, buffer in model.named_buffers()
+            if tuple(buffer.shape) == expected_shape
         ]
-        self.assertEqual(vocabulary_parameter_names, [])
+        self.assertEqual(len(vocabulary_buffers), 2)
+        input_matches = [
+            buffer for buffer in vocabulary_buffers if torch.equal(buffer, input_embedding)
+        ]
+        lm_head_matches = [
+            buffer for buffer in vocabulary_buffers if torch.equal(buffer, lm_head)
+        ]
+        self.assertEqual(len(input_matches), 1)
+        self.assertEqual(len(lm_head_matches), 1)
+        self.assertFalse(input_matches[0].requires_grad)
+        self.assertFalse(lm_head_matches[0].requires_grad)
+        self.assertNotEqual(
+            input_matches[0].untyped_storage().data_ptr(),
+            lm_head_matches[0].untyped_storage().data_ptr(),
+        )
+        self.assertFalse(
+            any(
+                parameter.requires_grad and tuple(parameter.shape) == expected_shape
+                for parameter in model.parameters()
+            )
+        )
+
+        class PassThroughBlock(torch.nn.Module):
+            def forward_with_router_input(self, hidden, _metadata):
+                return hidden, hidden
+
+        model.blocks = torch.nn.ModuleList(
+            PassThroughBlock() for _ in range(architecture.layers)
+        )
+        model.final_norm = torch.nn.Identity()
+        input_ids = torch.tensor([3], dtype=torch.long)
+        metadata = VarlenAttentionMetadata(
+            cu_seqlens=torch.tensor([0, 1], dtype=torch.int32),
+            positions=torch.tensor([0], dtype=torch.long),
+            max_seqlen=1,
+        )
+        output = model(input_ids, metadata, return_logits=True)
+        expected_hidden = input_embedding[input_ids] * math.sqrt(
+            architecture.hidden_size
+        )
+        expected_logits = torch.tanh(
+            torch.nn.functional.linear(expected_hidden.float(), lm_head.float()) / 30.0
+        ).mul(30.0)
+        tied_logits = torch.tanh(
+            torch.nn.functional.linear(
+                expected_hidden.float(),
+                input_embedding.float(),
+            )
+            / 30.0
+        ).mul(30.0)
+        self.assertFalse(torch.equal(expected_logits, tied_logits))
+        torch.testing.assert_close(output.logits, expected_logits)
 
     def test_attention_uses_kind_specific_kv_heads_and_head_dimensions(self) -> None:
         architecture = tiny_architecture()

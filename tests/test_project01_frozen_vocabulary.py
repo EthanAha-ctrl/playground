@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import tempfile
 import unittest
 from pathlib import Path
+from typing import get_type_hints
 
 import torch
 
@@ -46,7 +48,17 @@ def checkpoint_tensors(
 
 
 class FrozenVocabularyTests(unittest.TestCase):
-    def load_weights(self, path: Path, architecture: StudentArchitecture):
+    def frozen_vocabulary_weights_type(self) -> type:
+        weights_type = getattr(
+            frozen_vocabulary_module,
+            "FrozenVocabularyWeights",
+            None,
+        )
+        if weights_type is None:
+            self.fail("Ling FrozenVocabularyWeights public type is missing")
+        return weights_type
+
+    def frozen_vocabulary_loader(self):
         loader = getattr(
             frozen_vocabulary_module,
             "load_frozen_teacher_vocabulary",
@@ -54,7 +66,18 @@ class FrozenVocabularyTests(unittest.TestCase):
         )
         if loader is None:
             self.fail("Ling checkpoint frozen-vocabulary loader is missing")
-        return loader(path, architecture, device="cpu")
+        return loader
+
+    def load_weights(self, path: Path, architecture: StudentArchitecture):
+        loader = self.frozen_vocabulary_loader()
+        weights_type = self.frozen_vocabulary_weights_type()
+        weights = loader(
+            path,
+            architecture,
+            device="cpu",
+        )
+        self.assertIsInstance(weights, weights_type)
+        return weights
 
     def write_checkpoint(
         self,
@@ -64,6 +87,57 @@ class FrozenVocabularyTests(unittest.TestCase):
         path = Path(directory) / "tiny_teacher.pt"
         torch.save(tensors, path)
         return path
+
+    def test_public_weights_type_has_exact_frozen_vocabulary_fields(self) -> None:
+        weights_type = self.frozen_vocabulary_weights_type()
+
+        self.assertEqual(
+            get_type_hints(weights_type),
+            {
+                "input_embedding": torch.Tensor,
+                "lm_head": torch.Tensor,
+                "final_norm": torch.Tensor,
+            },
+        )
+
+    def test_loader_has_fixed_keyword_only_device_signature_and_return_type(
+        self,
+    ) -> None:
+        loader = self.frozen_vocabulary_loader()
+        weights_type = self.frozen_vocabulary_weights_type()
+        signature = inspect.signature(loader)
+
+        self.assertEqual(
+            tuple(signature.parameters),
+            ("checkpoint_path", "architecture", "device"),
+        )
+        self.assertEqual(
+            signature.parameters["checkpoint_path"].kind,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        self.assertEqual(
+            signature.parameters["architecture"].kind,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        self.assertEqual(
+            signature.parameters["device"].kind,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        self.assertTrue(
+            all(
+                parameter.default is inspect.Parameter.empty
+                for parameter in signature.parameters.values()
+            )
+        )
+        self.assertEqual(
+            get_type_hints(loader),
+            {
+                "checkpoint_path": Path,
+                "architecture": StudentArchitecture,
+                "device": torch.device | str,
+                "return": weights_type,
+            },
+        )
 
     def test_loader_reads_independent_embedding_and_lm_head_as_frozen_bf16(self) -> None:
         architecture = tiny_architecture()
@@ -81,6 +155,10 @@ class FrozenVocabularyTests(unittest.TestCase):
         self.assertNotEqual(
             weights.input_embedding.data_ptr(),
             weights.lm_head.data_ptr(),
+        )
+        self.assertNotEqual(
+            weights.input_embedding.untyped_storage().data_ptr(),
+            weights.lm_head.untyped_storage().data_ptr(),
         )
         torch.testing.assert_close(
             weights.input_embedding,
