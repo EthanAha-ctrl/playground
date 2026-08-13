@@ -17,9 +17,8 @@ All blocks map directly to llama.cpp's dense Gemma 4 path with attention pattern
 or special tail block.
 
 GGUF metadata records 8 Q heads in every block and KV-head pattern `[4,4,1] x 5`. Local/full head
-dimensions remain 256/512, preserving GQA ratios 2:1 and 8:1. The residual width remains 2816. These
-head counts are deliberately half the teacher's `16/8/2`; tokenizer geometry, router-input mapping,
-and the 15-plus-1 training loss contract are unchanged.
+dimensions remain 256/512, preserving GQA ratios 2:1 and 8:1. The residual width remains 2816.
+Tokenizer geometry, router-input mapping, and the 15-plus-1 training loss contract are unchanged.
 
 The frozen teacher token embedding and frozen final RMSNorm are included in GGUF. The output tensor
 is omitted so llama.cpp ties the LM head to the token embedding. Tokenizer arrays, special-token IDs,

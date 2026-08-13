@@ -66,8 +66,8 @@ attention scale, pre/post RMSNorm order, residual order, layer-output scale, and
 follow the teacher runtime exactly. The model-wide final RMSNorm scale is copied from the teacher
 GGUF and frozen.
 
-Attention head counts are deliberately half the teacher's `16/8/2` Q/local-KV/full-KV values.
-Keeping head dimensions at 256/512 preserves the teacher's local 2:1 and full 8:1 GQA ratios.
+Attention head counts are deliberately reduced while head dimensions remain 256/512 and local/full
+GQA ratios remain 2:1 and 8:1.
 Residual width, router-input mapping, and the 15-plus-1 loss contract remain unchanged.
 
 The ten local-attention blocks call FA2 explicitly with packed `cu_seqlens`, causal masking, and a

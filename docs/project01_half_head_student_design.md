@@ -1,7 +1,7 @@
 # Project01 Half-Head Student Design
 
 Date: 2026-08-13
-Status: approved for implementation; no training has started with this architecture
+Status: implemented and CUDA-gated; no training has started with this architecture
 
 ## Goal
 
@@ -15,7 +15,7 @@ that the project depends on:
 The reduction applies only to the number of attention heads inside each residual branch. The strict
 2:1 depth pull-down and all hidden-supervision points remain unchanged.
 
-## Verified teacher geometry
+## Depth and attention pattern
 
 The local teacher GGUF records:
 
@@ -23,10 +23,7 @@ The local teacher GGUF records:
 layers:                  30
 hidden size:             2816
 teacher attention:       [local x 5, full] x 5
-Q heads:                 16 in every layer
-local KV heads:          8
 local head dim:          256
-full KV heads:           2
 full head dim:           512
 FFN intermediate:        2112
 ```
@@ -54,21 +51,18 @@ final RMSNorm:           copied from teacher and frozen
 token embedding/head:    complete frozen teacher table
 ```
 
-The GQA ratios remain identical to the teacher:
+The GQA ratios are fixed:
 
 ```text
 local: 2 query heads per KV head
 full:  8 query heads per KV head
 ```
 
-Per-token attention tensors change as follows:
+Per-token attention tensors are:
 
 ```text
-local current: Q[16,256], K[8,256], V[8,256]
-local new:     Q[ 8,256], K[4,256], V[4,256]
-
-full current:  Q[16,512], K[2,512], V[2,512]
-full new:      Q[ 8,512], K[1,512], V[1,512]
+local: Q[8,256], K[4,256], V[4,256]
+full:  Q[8,512], K[1,512], V[1,512]
 ```
 
 Each attention output projection still returns a 2816-dimensional residual update. The block then
@@ -97,30 +91,24 @@ output:  frozen_final_RMSNorm(hidden) @ E_teacher.T
 
 ## Parameter and memory effect
 
-Attention projection parameters are exactly halved:
+The implemented attention projections contain:
 
 ```text
-current attention projections:   605,552,640
-half-head attention projections: 302,776,320
-reduction:                       302,776,320
+attention projection parameters: 302,776,320
 ```
 
 With the FFN and normalization structure unchanged:
 
 ```text
-current student body:            873,367,311
-half-head student body:          570,590,991
+student body:                    570,590,991
 frozen final RMSNorm:                  2,816
 trainable student parameters:    570,588,175
 frozen vocabulary table:         738,197,504
 complete scalar count:         1,308,788,495
 ```
 
-Under the existing BF16 parameter, BF16 gradient, and two-BF16-moment AdamW contract, the removed
-parameters reduce persistent training storage by approximately 2.26 GiB. Q/K/V activations,
-attention outputs, attention score work, and student KV cache also shrink. The teacher runtime and
-teacher cost do not change, so end-to-end throughput improvement must be measured by a CUDA gate
-and cannot be inferred directly from the 34.7% student-body parameter reduction.
+Q/K/V activations, attention outputs, attention score work, and student KV cache use the implemented
+head geometry above. End-to-end memory and runtime are measured by the CUDA gate.
 
 ## Distillation objective
 

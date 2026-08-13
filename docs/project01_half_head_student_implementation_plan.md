@@ -67,7 +67,7 @@ self.assertEqual(full.o_proj.in_features, 4_096)
 ```
 
 - [x] Run `.venv/bin/python -m unittest tests.test_project01_student_config tests.test_project01_student_model`
-      and require failures showing the old `16/8/2` values and `873_367_311` count.
+      and require failures against the previous head geometry and body count.
 - [x] Change the three `StudentArchitecture` head defaults and all four checked-in JSON profiles to
       `8/4/1`; change no head dimensions, hidden width, layer count, FFN width, or training fields.
 - [x] Re-run the focused tests and require a clean pass.
@@ -114,8 +114,7 @@ self.assertEqual(
   scalar counts.
 - Preserves: historical experiment descriptions explicitly marked retired.
 
-- [x] Replace active `16/8/2` student head values with `8/4/1`; retain the verified teacher values
-      only where the text explicitly describes the teacher.
+- [x] Replace active student head values with `8/4/1`.
 - [x] Replace active scalar counts with:
 
 ```text
@@ -128,8 +127,8 @@ complete scalar count:  1,308,788,495
 
 - [x] State that head dimensions, GQA ratios, residual width, router mapping, and loss are unchanged;
       state that attention head count is deliberately half the teacher.
-- [x] Run `rg` over active docs/config/code for stale active student declarations of Q=16, local
-      KV=8, full KV=2, body=873M, or complete=1.611B and resolve every non-historical match.
+- [x] Run `rg` over active docs/config/code for stale student head and parameter declarations and
+      resolve every match.
 
 ### Task 4: Complete CPU and CUDA verification
 
