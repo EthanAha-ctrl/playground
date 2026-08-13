@@ -99,7 +99,7 @@ class EvaluationReportTests(unittest.TestCase):
             root = Path(temporary)
             metrics = root / "metrics.jsonl"
             rows = []
-            for step, phase in ((1, "short_structured"), (2, "long_reasoning")):
+            for step, phase in ((1, "phase1"), (2, "phase1")):
                 row = {
                     "step": step,
                     "phase": phase,
@@ -132,7 +132,7 @@ class EvaluationReportTests(unittest.TestCase):
             metrics = root / "metrics.jsonl"
             common = {
                 "step": 1,
-                "phase": "short_structured",
+                "phase": "phase1",
                 "global_eligible_tokens": 10,
                 "total_loss": 2.0,
                 "learning_rate": 3e-4,
