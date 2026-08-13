@@ -1,10 +1,58 @@
 {
-  "architecture": {"layers": 15, "hidden_size": 2816, "q_heads": 8, "local_kv_heads": 4, "full_kv_heads": 1, "local_head_dim": 256, "full_head_dim": 512, "intermediate_size": 2112, "vocab_size": 262144, "max_physical_tokens": 131072, "short_max_sequence_tokens": 8192, "sliding_window": 1024},
-  "loss": {"hidden_objective": "router_input_2to1_aux_output_mse_cosine_v1"},
-  "optimizer": {"name": "AdamW", "peak_lr": 0.0003, "betas": [0.9, 0.95], "eps": 1e-8, "weight_decay": 0.01, "grad_clip_norm": 1.0},
-  "paths": {"teacher_gguf": "/mnt/s8t/lm_studio/models/lmstudio-community/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf", "tokenizer_model": "cache/gemma/tokenizer/tokenizer_gemma4.model", "structured_corpus": "/mnt/s8t/dataset-corpus/jingyaogong/minimind_dataset/sft_t2t.jsonl", "reasoning_corpus": "reports/project01_teacher_reasoning_trajectory_manifest_128k_50m.json"},
-  "pipeline": {"phase2_input_workers": 4, "phase2_writer_workers": 4, "phase2_max_inflight_targets": 4, "phase3_verification_workers": 4, "phase3_reader_workers": 4, "phase3_max_prefetched_records": 4},
-  "precision": {"parameter_dtype": "bfloat16", "gradient_dtype": "bfloat16", "optimizer_moment_dtype": "bfloat16", "loss_dtype": "float32"},
-  "profile": {"name": "unified_phase1", "phase1_schedule_tokens": 1870000000, "reasoning_tokens": 0, "rolling_checkpoint_tokens": 10000000},
-  "schedule": {"warmup_fraction": 0.02, "final_lr_fraction": 0.1}
+  "teacher": {
+    "model": "inclusionAI/Ling-3.0-tiny-fp8",
+    "revision": "94219734724fb6be94c2d5574333b499cf8cb632",
+    "model_class": "BailingMoeV3ForCausalLM",
+    "runtime_repository": "https://github.com/inclusionAI/vllm-ling-v3.git",
+    "runtime_branch": "ling_3_0",
+    "runtime_commit": "92c1041123ddd8b40ae6faf7eafabac71a4c0b34",
+    "weight_precision": "fp8"
+  },
+  "architecture": {
+    "layers": 12,
+    "hidden_size": 1536,
+    "vocab_size": 157184,
+    "max_context_tokens": 131072,
+    "attention_pattern": ["KDA", "KDA", "KDA", "MLA"],
+    "attention_groups": 3,
+    "tie_word_embeddings": false
+  },
+  "supervision": {
+    "router_teacher_layers": [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24],
+    "router_student_blocks": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+    "final_output_teacher_layer": 24,
+    "router_capture": "pre_post_attention_layernorm_residual",
+    "final_output_capture": "pre_final_normalization"
+  },
+  "vocabulary": {
+    "input_embedding": "teacher_checkpoint",
+    "lm_head": "teacher_checkpoint",
+    "tables_independent": true,
+    "frozen": true
+  },
+  "loss": {
+    "hidden_objective": "router_input_2to1_aux_output_mse_cosine_v1",
+    "mse_weight": 0.5,
+    "cosine_weight": 0.5,
+    "alignment_count": 13,
+    "dtype": "float32"
+  },
+  "optimizer": {
+    "name": "AdamW",
+    "peak_lr": 0.0003,
+    "betas": [0.9, 0.95],
+    "eps": 1e-8,
+    "weight_decay": 0.01,
+    "grad_clip_norm": 1.0,
+    "moment_dtype": "bfloat16"
+  },
+  "schedule": {
+    "eligible_tokens": 1870000000,
+    "rolling_checkpoint_tokens": 10000000,
+    "warmup_fraction": 0.02,
+    "final_lr_fraction": 0.1
+  },
+  "paths": {
+    "structured_corpus": "/mnt/s8t/dataset-corpus/jingyaogong/minimind_dataset/sft_t2t.jsonl"
+  }
 }
