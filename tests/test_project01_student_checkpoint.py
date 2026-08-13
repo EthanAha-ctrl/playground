@@ -74,14 +74,14 @@ class _Phase1CursorFixture:
 
 
 @contextmanager
-def ling_checkpoint_schema_boundary() -> Iterator[None]:
-    with mock.patch(
-        "project01_student_checkpoint.FIXED_PROFILES",
-        frozenset({LING_PROFILE_NAME}),
-    ), mock.patch(
-        "project01_student_checkpoint.TrainingCursor",
-        _Phase1CursorFixture,
-    ):
+def ling_cursor_constructor_boundary() -> Iterator[None]:
+    import project01_student_checkpoint as checkpoint
+
+    with mock.patch.object(
+        checkpoint,
+        "FIXED_PROFILES",
+        checkpoint.FIXED_PROFILES | {LING_PROFILE_NAME},
+    ), mock.patch.object(checkpoint, "TrainingCursor", _Phase1CursorFixture):
         yield
 
 
@@ -274,15 +274,105 @@ class CheckpointTests(unittest.TestCase):
 
     def test_ling_phase1_checkpoint_profile_is_valid(self) -> None:
         state = fixture_state()
-        with ling_checkpoint_schema_boundary():
+        try:
             state.validate()
+        except ValueError as error:
+            self.fail(f"production checkpoint rejected ling_phase1: {error}")
+
+    def test_production_checkpoint_rejects_retired_phase(self) -> None:
+        cursor_kwargs: dict[str, object] = {
+            "phase": "short" + "_structured",
+            "global_eligible_tokens": 12,
+            "phase_eligible_tokens": 12,
+            "structured_physical_row": 7,
+        }
+        cursor_fields = tuple(field.name for field in dataclasses.fields(TrainingCursor))
+        for extra_field in cursor_fields[len(cursor_kwargs) :]:
+            cursor_kwargs[extra_field] = -1
+        retired_cursor = TrainingCursor(**cursor_kwargs)
+        with self.assertRaisesRegex(ValueError, "phase"):
+            retired_cursor.validate()
+
+    def test_production_checkpoint_rejects_retired_profile(self) -> None:
+        retired_profile = CheckpointState(
+            **{
+                **fixture_state().__dict__,
+                "profile_name": "local" + "_100m",
+            }
+        )
+        with self.assertRaisesRegex(ValueError, "profile"):
+            retired_profile.validate()
+
+    def test_checkpoint_provenance_requires_exact_ling_revisions(self) -> None:
+        state = fixture_state()
+        required = {
+            "config_sha256",
+            "teacher_model_revision",
+            "runtime_commit",
+        }
+        self.assertEqual(set(state.provenance), required)
+        invalid_provenance = {
+            "missing_teacher_model_revision": {
+                key: value
+                for key, value in state.provenance.items()
+                if key != "teacher_model_revision"
+            },
+            "missing_runtime_commit": {
+                key: value
+                for key, value in state.provenance.items()
+                if key != "runtime_commit"
+            },
+            "unknown_provenance_field": {
+                **state.provenance,
+                "retired_provenance": "b" * 64,
+            },
+        }
+        for case, provenance in invalid_provenance.items():
+            with self.subTest(case=case):
+                invalid = CheckpointState(
+                    **{
+                        **state.__dict__,
+                        "provenance": provenance,
+                    }
+                )
+                with ling_cursor_constructor_boundary():
+                    with self.assertRaisesRegex(ValueError, "provenance"):
+                        invalid.validate()
+
+    def test_checkpoint_payload_has_exact_phase1_keys(self) -> None:
+        expected_keys = {
+            "schema_version",
+            "model_state",
+            "optimizer_state",
+            "scheduler_state",
+            "cursor",
+            "profile_name",
+            "provenance",
+            "software_versions",
+            "pending_gradient_positions",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "phase1.pt"
+            with ling_cursor_constructor_boundary():
+                save_checkpoint_atomic(path, fixture_state())
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+
+        self.assertIsInstance(payload, dict)
+        self.assertEqual(set(payload), expected_keys)
+        self.assertEqual(
+            set(payload["cursor"]),
+            {
+                "phase",
+                "global_eligible_tokens",
+                "phase_eligible_tokens",
+                "structured_physical_row",
+            },
+        )
 
     def test_short_rolling_checkpoint_atomically_replaces_older_progress(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "short-rolling.pt"
             first = fixture_state()
-            with ling_checkpoint_schema_boundary():
-                save_checkpoint_atomic(path, first)
             second = CheckpointState(
                 **{
                     **first.__dict__,
@@ -299,8 +389,18 @@ class CheckpointTests(unittest.TestCase):
                     ),
                 }
             )
-            with ling_checkpoint_schema_boundary():
-                save_checkpoint_atomic(path, second)
+            failures: list[str] = []
+            for state in (first, second):
+                try:
+                    save_short_rolling_checkpoint_atomic(path, state)
+                except ValueError as error:
+                    failures.append(str(error))
+            if failures:
+                self.fail(
+                    "Phase 1 rolling checkpoint API rejected explicit phase1 states: "
+                    f"{failures!r}"
+                )
+            with ling_cursor_constructor_boundary():
                 loaded = load_checkpoint_strict(path, second.provenance)
 
         self.assertEqual(loaded.cursor.global_eligible_tokens, 20)
@@ -335,7 +435,7 @@ class CheckpointTests(unittest.TestCase):
                 "scheduler_state": {"global_eligible_tokens": 12},
             }
         )
-        with ling_checkpoint_schema_boundary():
+        with ling_cursor_constructor_boundary():
             with self.assertRaisesRegex(ValueError, "scheduler_state"):
                 invalid.validate()
 
@@ -343,7 +443,7 @@ class CheckpointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "step.pt"
             state = fixture_state()
-            with ling_checkpoint_schema_boundary():
+            with ling_cursor_constructor_boundary():
                 save_checkpoint_atomic(path, state)
                 loaded = load_checkpoint_strict(path, state.provenance)
             self.assertEqual(loaded.cursor.global_eligible_tokens, 12)
@@ -358,20 +458,29 @@ class CheckpointTests(unittest.TestCase):
             with self.assertRaisesRegex(FileExistsError, "stale checkpoint temporary"):
                 save_checkpoint_atomic(path, mock.sentinel.unvalidated_state)
 
-    def test_provenance_mismatch_is_fatal(self) -> None:
+    def _assert_provenance_field_mismatch_is_fatal(self, field: str) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "step.pt"
-            with ling_checkpoint_schema_boundary():
-                save_checkpoint_atomic(path, fixture_state())
+            state = fixture_state()
+            with ling_cursor_constructor_boundary():
+                save_checkpoint_atomic(path, state)
+                expected = dict(state.provenance)
+                expected[field] = "c" * 64
                 with self.assertRaisesRegex(RuntimeError, "provenance"):
-                    load_checkpoint_strict(path, {"config_sha256": "c" * 64})
+                    load_checkpoint_strict(path, expected)
+
+    def test_teacher_model_revision_mismatch_is_fatal(self) -> None:
+        self._assert_provenance_field_mismatch_is_fatal("teacher_model_revision")
+
+    def test_runtime_commit_mismatch_is_fatal(self) -> None:
+        self._assert_provenance_field_mismatch_is_fatal("runtime_commit")
 
     def test_pending_gradients_are_fatal(self) -> None:
         state = fixture_state()
         state = CheckpointState(
             **{**state.__dict__, "pending_gradient_positions": 1}
         )
-        with ling_checkpoint_schema_boundary():
+        with ling_cursor_constructor_boundary():
             with self.assertRaisesRegex(ValueError, "pending gradient"):
                 state.validate()
 

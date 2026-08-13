@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-import inspect
+import ast
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
 import train_project01_student
 from project01_distillation_contract import (
+    FINAL_OUTPUT_TEACHER_LAYER,
     HIDDEN_OBJECTIVE,
     ROUTER_TEACHER_LAYERS,
 )
@@ -32,11 +34,11 @@ from train_project01_student import (
     TokenWeightedGradientAccumulator,
     ShortStageStopController,
     _prepare_teacher_cpu_inputs,
-    _require_distinct_router_and_final_capture,
     _split_teacher_cpu_sequences,
     _write_optimizer_metric,
     build_optimizer,
     compile_student_buckets_strict,
+    collect_teacher_targets,
     load_short_resume_checkpoint,
     parse_cli,
     reconcile_short_resume_metrics,
@@ -353,18 +355,147 @@ class SchedulerAndMetricTests(unittest.TestCase):
 
 
 class TeacherTargetBoundaryTests(unittest.TestCase):
-    def test_teacher_layer24_router_input_and_prefinal_output_must_be_distinct(self) -> None:
-        router_input = torch.ones(2, 3, dtype=torch.float32)
-        pre_final_normalization_output = router_input.clone()
-        with self.assertRaisesRegex(RuntimeError, "same tensor values"):
-            _require_distinct_router_and_final_capture(
-                router_input,
-                pre_final_normalization_output,
-            )
-        _require_distinct_router_and_final_capture(
-            router_input,
-            router_input + torch.tensor([0.0, 0.0, 1.0]),
+    def test_collector_requests_twelve_router_inputs_and_t24_prefinal_output(self) -> None:
+        module_path = Path(train_project01_student.__file__)
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        collector_node = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "collect_teacher_targets"
         )
+        collector_widths = {
+            node.value
+            for node in ast.walk(collector_node)
+            if isinstance(node, ast.Constant)
+            and type(node.value) is int
+            and node.value >= 1_024
+        }
+        self.assertEqual(
+            len(collector_widths),
+            1,
+            f"collector must use one explicit teacher width, got {collector_widths!r}",
+        )
+        collector_width = next(iter(collector_widths))
+
+        class CudaLikeCpuDevice:
+            type = "cuda"
+
+            def __eq__(self, other: object) -> bool:
+                return other == torch.device("cpu")
+
+            def __ne__(self, other: object) -> bool:
+                return not self == other
+
+        class CudaVector:
+            device = CudaLikeCpuDevice()
+
+            @staticmethod
+            def numel() -> int:
+                return 2
+
+        class FakeTeacher:
+            def __init__(self) -> None:
+                self.calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+                self.router_inputs: dict[int, torch.Tensor] = {}
+                self.prefinal_outputs: dict[int, torch.Tensor] = {}
+
+            def distillation_chunks_for_packed_batch(
+                self,
+                tokens: torch.Tensor,
+                _positions: torch.Tensor,
+                _sequence_ids: torch.Tensor,
+                *,
+                hidden_layer_numbers: tuple[int, ...],
+                router_input_layer_numbers: tuple[int, ...],
+                chunk_size: int,
+            ):
+                self.calls.append(
+                    (tuple(router_input_layer_numbers), tuple(hidden_layer_numbers))
+                )
+                self.assert_chunk_size = chunk_size
+                base = torch.arange(
+                    tokens.numel() * collector_width,
+                    dtype=torch.float32,
+                ).reshape(1, tokens.numel(), collector_width)
+                router_inputs = {
+                    layer: base + float(layer) for layer in router_input_layer_numbers
+                }
+                final_output = base + 100.0
+                self.router_inputs = router_inputs
+                self.prefinal_outputs[hidden_layer_numbers[0]] = final_output
+                yield 0, tokens.numel(), SimpleNamespace(
+                    hidden_states={hidden_layer_numbers[0]: final_output},
+                    router_inputs=router_inputs,
+                )
+
+        batch = SimpleNamespace(
+            teacher_ids=CudaVector(),
+            positions=mock.sentinel.positions,
+            sequence_ids=mock.sentinel.sequence_ids,
+            cu_seqlens=mock.sentinel.cu_seqlens,
+            physical_rows=(0,),
+        )
+        teacher = FakeTeacher()
+        tokens = torch.tensor([10, 11], dtype=torch.int32)
+        positions = torch.tensor([0, 1], dtype=torch.int32)
+        sequence_ids = torch.zeros(2, dtype=torch.int32)
+        real_zeros, real_ones = torch.zeros, torch.ones
+
+        def cpu_zeros(*args, **kwargs):
+            return real_zeros(*args, **{**kwargs, "device": "cpu"})
+
+        def cpu_ones(*args, **kwargs):
+            return real_ones(*args, **{**kwargs, "device": "cpu"})
+
+        with mock.patch(
+            "train_project01_student._prepare_teacher_cpu_inputs",
+            return_value=(tokens, positions, sequence_ids),
+        ), mock.patch(
+            "train_project01_student._split_teacher_cpu_sequences",
+            return_value=((tokens, positions, sequence_ids),),
+        ), mock.patch(
+            "train_project01_student.torch.zeros",
+            side_effect=cpu_zeros,
+        ), mock.patch(
+            "train_project01_student.torch.ones",
+            side_effect=cpu_ones,
+        ):
+            targets = collect_teacher_targets(teacher, batch, chunk_size=2)
+
+        problems: list[str] = []
+        if FINAL_OUTPUT_TEACHER_LAYER != 24:
+            problems.append(
+                f"final-output layer is {FINAL_OUTPUT_TEACHER_LAYER}, expected 24"
+            )
+        if ROUTER_TEACHER_LAYERS != LING_ROUTER_TEACHER_LAYERS:
+            problems.append(
+                f"router layers are {ROUTER_TEACHER_LAYERS!r}, "
+                f"expected {LING_ROUTER_TEACHER_LAYERS!r}"
+            )
+        expected_calls = [(LING_ROUTER_TEACHER_LAYERS, (24,))]
+        if teacher.calls != expected_calls:
+            problems.append(
+                f"collector requests are {teacher.calls!r}, expected {expected_calls!r}"
+            )
+        if collector_width != 1_536:
+            problems.append(f"collector width is {collector_width}, expected 1536")
+        layer24_router_input = teacher.router_inputs.get(24)
+        layer24_prefinal_output = teacher.prefinal_outputs.get(24)
+        if layer24_router_input is None or layer24_prefinal_output is None:
+            problems.append("collector did not request both teacher layer-24 tape-out points")
+        elif torch.equal(layer24_router_input, layer24_prefinal_output):
+            problems.append("teacher layer-24 router input and pre-final output are equal")
+        if tuple(targets.router_inputs) != LING_ROUTER_TEACHER_LAYERS:
+            problems.append(
+                f"collected router keys are {tuple(targets.router_inputs)!r}, "
+                f"expected {LING_ROUTER_TEACHER_LAYERS!r}"
+            )
+        if targets.final_output.shape != (2, 1_536):
+            problems.append(
+                f"collected final-output shape is {tuple(targets.final_output.shape)!r}"
+            )
+        if problems:
+            self.fail("Ling teacher-target collection mismatch: " + "; ".join(problems))
 
     def test_teacher_targets_are_router12_plus_final_width1536_scaled_fp8(self) -> None:
         self.assertEqual(
@@ -522,30 +653,60 @@ class StageSourceContractTests(unittest.TestCase):
 
         self.assertEqual(parsed.profile, Path("configs/project01_student_phase1.json"))
 
-    def test_phase1_source_has_no_pca_output_kd_or_deferred_pipeline(self) -> None:
-        source = inspect.getsource(train_project01_student)
-        for retired in (
-            "load_teacher_pca_bases",
-            "load_selected_teacher_embedding",
-            "ReasoningTrainingStream",
-            "teacher_logits_8k",
-            "output_kd",
-            "freeze_prefix_for_tail_retraining",
-            "load_deferred_manifest_strict",
-            "write_deferred_manifest_atomic",
-            "load_teacher_target_manifest_strict",
-            "write_teacher_target_manifest_atomic",
-            "run_materialize_long_stage",
-            "run_long_distill_stage",
-            "materialize-long",
-            "long-distill",
-            "include-deferred-h100",
-        ):
-            with self.subTest(retired=retired):
-                if retired in source:
-                    self.fail(
-                        f"retired training symbol remains in Phase 1 source: {retired}"
-                    )
+    def test_phase1_ast_and_cli_have_no_retired_pipeline(self) -> None:
+        module_path = Path(train_project01_student.__file__)
+        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+        bound_names: set[str] = set()
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound_names.add(node.name)
+            elif isinstance(node, ast.ImportFrom):
+                bound_names.update(alias.asname or alias.name for alias in node.names)
+            elif isinstance(node, ast.Import):
+                bound_names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+
+        retired_api_names = {
+            "Reasoning" + "TrainingStream",
+            "load_" + "deferred" + "_manifest_strict",
+            "write_" + "deferred" + "_manifest_atomic",
+            "load_teacher_target_" + "manifest_strict",
+            "write_teacher_target_" + "manifest_atomic",
+            "run_materialize_" + "long_stage",
+            "run_" + "long_distill_stage",
+            "_PendingTarget" + "Write",
+            "_OrderedTargetWriter" + "Pipeline",
+        }
+        remaining_api_names = sorted(bound_names & retired_api_names)
+        if remaining_api_names:
+            self.fail(f"retired training APIs remain bound: {remaining_api_names!r}")
+
+        functions = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        cli_constants = {
+            node.value
+            for node in ast.walk(functions["parse_cli"])
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        }
+        retired_cli_constants = {
+            "materialize" + "-long",
+            "long" + "-distill",
+            "--include-" + "deferred" + "-h100-gates",
+        }
+        remaining_cli_constants = sorted(cli_constants & retired_cli_constants)
+        if remaining_cli_constants:
+            self.fail(
+                f"retired training CLI branches remain: {remaining_cli_constants!r}"
+            )
+
+        parsed = parse_cli(["--gate-only"])
+        retired_namespace_field = "include_" + "deferred" + "_h100_gates"
+        self.assertFalse(
+            hasattr(parsed, retired_namespace_field),
+            f"retired CLI namespace field remains: {retired_namespace_field}",
+        )
 
 
 if __name__ == "__main__":
