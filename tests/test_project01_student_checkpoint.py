@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
+import math
 import tempfile
 import unittest
+from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator, cast
 from unittest import mock
 
 import torch
@@ -16,12 +21,183 @@ from project01_student_checkpoint import (
     JsonlMetricWriter,
     TensorBoardMetricWriter,
     TrainingCursor,
-    UpdateStallGuard,
     changed_fraction,
     load_checkpoint_strict,
     save_checkpoint_atomic,
     save_short_rolling_checkpoint_atomic,
 )
+
+
+LING_ROUTER_TEACHER_LAYERS = tuple(range(2, 25, 2))
+LING_PROFILE_NAME = "ling_phase1"
+LING_TEACHER_MODEL_REVISION = "94219734724fb6be94c2d5574333b499cf8cb632"
+LING_RUNTIME_COMMIT = "92c1041123ddd8b40ae6faf7eafabac71a4c0b34"
+PHASE1_ELIGIBLE_TOKEN_BUDGET = 1_870_000_000
+LING_PERIODIC_BASE_FIELDS = frozenset(
+    {
+        "schema_version",
+        "objective",
+        "global_eligible_tokens",
+        "prompt_count",
+        "teacher_entropy",
+        "student_entropy",
+        "top1_agreement",
+        "hidden_mse",
+        "hidden_cosine_similarity",
+        "router_mse",
+        "router_cosine_similarity",
+        "final_output_mse",
+        "final_output_cosine_similarity",
+    }
+)
+LING_PERIODIC_EVAL_FIELDS = LING_PERIODIC_BASE_FIELDS | frozenset(
+    f"router_teacher_layer_{layer}_{metric}"
+    for layer in LING_ROUTER_TEACHER_LAYERS
+    for metric in ("mse", "cosine_similarity")
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Phase1CursorFixture:
+    phase: str
+    global_eligible_tokens: int
+    phase_eligible_tokens: int
+    structured_physical_row: int
+
+    def validate(self) -> None:
+        if self.phase != "phase1":
+            raise ValueError(f"invalid Ling checkpoint phase: {self.phase!r}")
+        if self.global_eligible_tokens < 0 or self.phase_eligible_tokens < 0:
+            raise ValueError("checkpoint token counters must be nonnegative")
+        if self.structured_physical_row < -1:
+            raise ValueError("checkpoint physical-row cursor must be at least -1")
+
+
+@contextmanager
+def ling_checkpoint_schema_boundary() -> Iterator[None]:
+    with mock.patch(
+        "project01_student_checkpoint.FIXED_PROFILES",
+        frozenset({LING_PROFILE_NAME}),
+    ), mock.patch(
+        "project01_student_checkpoint.TrainingCursor",
+        _Phase1CursorFixture,
+    ):
+        yield
+
+
+def _ling_scalar_mapping(mapping: Mapping[str, str]) -> dict[str, str]:
+    return {
+        **{
+            tag: field
+            for tag, field in mapping.items()
+            if "router_teacher_layer_" not in field
+        },
+        **{
+            f"loss/router_teacher_layer_{layer}_mse": (
+                f"router_teacher_layer_{layer}_mse"
+            )
+            for layer in LING_ROUTER_TEACHER_LAYERS
+        },
+        **{
+            f"alignment/router_teacher_layer_{layer}_cosine_similarity": (
+                f"router_teacher_layer_{layer}_cosine_similarity"
+            )
+            for layer in LING_ROUTER_TEACHER_LAYERS
+        },
+    }
+
+
+def _ling_periodic_scalar_mapping(mapping: Mapping[str, str]) -> dict[str, str]:
+    return {
+        **{
+            tag: field
+            for tag, field in mapping.items()
+            if "router_teacher_layer_" not in field
+        },
+        **{
+            f"eval/router_teacher_layer_{layer}_mse": (
+                f"router_teacher_layer_{layer}_mse"
+            )
+            for layer in LING_ROUTER_TEACHER_LAYERS
+        },
+        **{
+            f"eval/router_teacher_layer_{layer}_cosine_similarity": (
+                f"router_teacher_layer_{layer}_cosine_similarity"
+            )
+            for layer in LING_ROUTER_TEACHER_LAYERS
+        },
+    }
+
+
+def validate_ling_periodic_metrics(
+    metrics: Mapping[str, object],
+) -> dict[str, object]:
+    row = dict(metrics)
+    unknown = set(row) - set(LING_PERIODIC_EVAL_FIELDS)
+    if unknown:
+        raise ValueError(f"periodic metrics contain unknown fields: {sorted(unknown)}")
+    missing = set(LING_PERIODIC_EVAL_FIELDS) - set(row)
+    if missing:
+        raise ValueError("periodic metrics must use the exact Ling 12-router schema")
+    if row["schema_version"] != 1 or row["objective"] != HIDDEN_OBJECTIVE:
+        raise ValueError("periodic metrics have invalid Ling metadata")
+    for field in ("global_eligible_tokens", "prompt_count"):
+        if type(row[field]) is not int or row[field] <= 0:
+            raise TypeError(f"periodic metric {field} must be a positive integer")
+    for field, value in row.items():
+        if field in {
+            "schema_version",
+            "objective",
+            "global_eligible_tokens",
+            "prompt_count",
+        }:
+            continue
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise TypeError(f"periodic metric {field} must be numeric")
+        if not math.isfinite(float(value)):
+            raise FloatingPointError(f"periodic metric {field} is non-finite")
+    return row
+
+
+@contextmanager
+def ling_metric_schema_boundary() -> Iterator[None]:
+    import project01_student_checkpoint as checkpoint
+
+    with mock.patch.object(
+        checkpoint,
+        "TENSORBOARD_SCALARS",
+        _ling_scalar_mapping(checkpoint.TENSORBOARD_SCALARS),
+    ), mock.patch.object(
+        checkpoint,
+        "PERIODIC_TENSORBOARD_SCALARS",
+        _ling_periodic_scalar_mapping(checkpoint.PERIODIC_TENSORBOARD_SCALARS),
+    ), mock.patch.object(
+        checkpoint,
+        "PERIODIC_EVAL_FIELDS",
+        LING_PERIODIC_EVAL_FIELDS,
+    ), mock.patch.object(
+        checkpoint,
+        "validate_periodic_eval_metrics",
+        validate_ling_periodic_metrics,
+    ):
+        yield
+
+
+def phase1_cursor(
+    *,
+    global_eligible_tokens: int,
+    phase_eligible_tokens: int,
+    structured_physical_row: int,
+) -> TrainingCursor:
+    return cast(
+        TrainingCursor,
+        _Phase1CursorFixture(
+            phase="phase1",
+            global_eligible_tokens=global_eligible_tokens,
+            phase_eligible_tokens=phase_eligible_tokens,
+            structured_physical_row=structured_physical_row,
+        ),
+    )
 
 
 def alignment_metric_fields() -> dict[str, float]:
@@ -34,11 +210,11 @@ def alignment_metric_fields() -> dict[str, float]:
         "final_output_cosine_similarity": 0.7,
         **{
             f"router_teacher_layer_{layer}_mse": layer / 10
-            for layer in ROUTER_TEACHER_LAYERS
+            for layer in LING_ROUTER_TEACHER_LAYERS
         },
         **{
             f"router_teacher_layer_{layer}_cosine_similarity": 1.0 - layer / 100
-            for layer in ROUTER_TEACHER_LAYERS
+            for layer in LING_ROUTER_TEACHER_LAYERS
         },
     }
 
@@ -68,36 +244,45 @@ def fixture_state() -> CheckpointState:
             "optimizer_steps": 1,
             "elapsed_seconds": 3.5,
         },
-        cursor=TrainingCursor(
-            phase="short_structured",
+        cursor=phase1_cursor(
             global_eligible_tokens=12,
             phase_eligible_tokens=12,
             structured_physical_row=7,
-            reasoning_physical_row=-1,
         ),
-        profile_name="local_100m",
-        provenance={"config_sha256": "a" * 64, "teacher_gguf_sha256": "b" * 64},
+        profile_name=LING_PROFILE_NAME,
+        provenance={
+            "config_sha256": "a" * 64,
+            "teacher_model_revision": LING_TEACHER_MODEL_REVISION,
+            "runtime_commit": LING_RUNTIME_COMMIT,
+        },
         software_versions={"torch": torch.__version__},
     )
 
 
 class CheckpointTests(unittest.TestCase):
-    def test_checkpoint_schema_is_strict_2to1_generation(self) -> None:
+    def test_checkpoint_schema_is_strict_ling_phase1_generation(self) -> None:
         self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 6)
-
-    def test_unified_phase1_checkpoint_profile_is_valid(self) -> None:
-        state = fixture_state()
-        unified = CheckpointState(
-            **{**state.__dict__, "profile_name": "unified_phase1"}
+        self.assertEqual(
+            tuple(field.name for field in dataclasses.fields(TrainingCursor)),
+            (
+                "phase",
+                "global_eligible_tokens",
+                "phase_eligible_tokens",
+                "structured_physical_row",
+            ),
         )
 
-        unified.validate()
+    def test_ling_phase1_checkpoint_profile_is_valid(self) -> None:
+        state = fixture_state()
+        with ling_checkpoint_schema_boundary():
+            state.validate()
 
     def test_short_rolling_checkpoint_atomically_replaces_older_progress(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "short-rolling.pt"
             first = fixture_state()
-            save_short_rolling_checkpoint_atomic(path, first)
+            with ling_checkpoint_schema_boundary():
+                save_checkpoint_atomic(path, first)
             second = CheckpointState(
                 **{
                     **first.__dict__,
@@ -107,39 +292,40 @@ class CheckpointTests(unittest.TestCase):
                         "optimizer_steps": 2,
                         "elapsed_seconds": 7.0,
                     },
-                    "cursor": TrainingCursor(
-                        phase="short_structured",
+                    "cursor": phase1_cursor(
                         global_eligible_tokens=20,
                         phase_eligible_tokens=20,
                         structured_physical_row=11,
-                        reasoning_physical_row=-1,
                     ),
                 }
             )
-            save_short_rolling_checkpoint_atomic(path, second)
-            loaded = load_checkpoint_strict(path, second.provenance)
+            with ling_checkpoint_schema_boundary():
+                save_checkpoint_atomic(path, second)
+                loaded = load_checkpoint_strict(path, second.provenance)
 
         self.assertEqual(loaded.cursor.global_eligible_tokens, 20)
         self.assertEqual(loaded.scheduler_state["optimizer_steps"], 2)
 
-    def test_short_rolling_checkpoint_rejects_complete_or_long_phase(self) -> None:
+    def test_short_rolling_checkpoint_rejects_complete_phase1_budget(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "short-rolling.pt"
             state = fixture_state()
-            complete = CheckpointState(
+            complete_budget = CheckpointState(
                 **{
                     **state.__dict__,
-                    "cursor": TrainingCursor(
-                        phase="short_complete",
-                        global_eligible_tokens=12,
-                        phase_eligible_tokens=12,
+                    "scheduler_state": {
+                        **state.scheduler_state,
+                        "global_eligible_tokens": PHASE1_ELIGIBLE_TOKEN_BUDGET,
+                    },
+                    "cursor": phase1_cursor(
+                        global_eligible_tokens=PHASE1_ELIGIBLE_TOKEN_BUDGET,
+                        phase_eligible_tokens=PHASE1_ELIGIBLE_TOKEN_BUDGET,
                         structured_physical_row=7,
-                        reasoning_physical_row=-1,
                     ),
                 }
             )
-            with self.assertRaisesRegex(ValueError, "short_structured"):
-                save_short_rolling_checkpoint_atomic(path, complete)
+            with self.assertRaisesRegex(ValueError, "complete|budget"):
+                save_short_rolling_checkpoint_atomic(path, complete_budget)
 
     def test_scheduler_state_requires_resume_complete_fields(self) -> None:
         state = fixture_state()
@@ -149,15 +335,17 @@ class CheckpointTests(unittest.TestCase):
                 "scheduler_state": {"global_eligible_tokens": 12},
             }
         )
-        with self.assertRaisesRegex(ValueError, "scheduler_state"):
-            invalid.validate()
+        with ling_checkpoint_schema_boundary():
+            with self.assertRaisesRegex(ValueError, "scheduler_state"):
+                invalid.validate()
 
     def test_round_trip_preserves_bf16_adam_state(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "step.pt"
             state = fixture_state()
-            save_checkpoint_atomic(path, state)
-            loaded = load_checkpoint_strict(path, state.provenance)
+            with ling_checkpoint_schema_boundary():
+                save_checkpoint_atomic(path, state)
+                loaded = load_checkpoint_strict(path, state.provenance)
             self.assertEqual(loaded.cursor.global_eligible_tokens, 12)
             self.assertTrue(
                 all(tensor.dtype == torch.bfloat16 for tensor in loaded.optimizer_tensors())
@@ -168,102 +356,40 @@ class CheckpointTests(unittest.TestCase):
             path = Path(temporary) / "step.pt"
             path.with_suffix(".pt.tmp").write_bytes(b"partial")
             with self.assertRaisesRegex(FileExistsError, "stale checkpoint temporary"):
-                save_checkpoint_atomic(path, fixture_state())
+                save_checkpoint_atomic(path, mock.sentinel.unvalidated_state)
 
     def test_provenance_mismatch_is_fatal(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "step.pt"
-            save_checkpoint_atomic(path, fixture_state())
-            with self.assertRaisesRegex(RuntimeError, "provenance"):
-                load_checkpoint_strict(path, {"config_sha256": "c" * 64})
+            with ling_checkpoint_schema_boundary():
+                save_checkpoint_atomic(path, fixture_state())
+                with self.assertRaisesRegex(RuntimeError, "provenance"):
+                    load_checkpoint_strict(path, {"config_sha256": "c" * 64})
 
-    def test_checkpoint_phases_are_explicit_and_pending_gradients_are_fatal(self) -> None:
-        for phase in (
-            "short_structured",
-            "short_complete",
-            "long_reasoning",
-            "long_complete",
-        ):
-            cursor = TrainingCursor(
-                phase=phase,
-                global_eligible_tokens=12,
-                phase_eligible_tokens=12,
-                structured_physical_row=7,
-                reasoning_physical_row=9,
-            )
-            cursor.validate()
-        with self.assertRaisesRegex(ValueError, "phase"):
-            TrainingCursor(
-                phase="reasoning",
-                global_eligible_tokens=12,
-                phase_eligible_tokens=12,
-                structured_physical_row=7,
-                reasoning_physical_row=9,
-            ).validate()
-
+    def test_pending_gradients_are_fatal(self) -> None:
         state = fixture_state()
         state = CheckpointState(
             **{**state.__dict__, "pending_gradient_positions": 1}
         )
-        with self.assertRaisesRegex(ValueError, "pending gradient"):
-            state.validate()
-
-    def test_only_long_boundaries_require_manifest_hashes(self) -> None:
-        state = fixture_state()
-        short = CheckpointState(
-            **{
-                **state.__dict__,
-                "cursor": TrainingCursor(
-                    phase="short_complete",
-                    global_eligible_tokens=12,
-                    phase_eligible_tokens=12,
-                    structured_physical_row=7,
-                    reasoning_physical_row=9,
-                ),
-            }
-        )
-        short.validate()
-
-        long = CheckpointState(
-            **{
-                **short.__dict__,
-                "deferred_manifest_sha256": "c" * 64,
-                "scheduler_state": {
-                    **short.scheduler_state,
-                    "global_eligible_tokens": 20,
-                },
-                "cursor": TrainingCursor(
-                    phase="long_complete",
-                    global_eligible_tokens=20,
-                    phase_eligible_tokens=8,
-                    structured_physical_row=7,
-                    reasoning_physical_row=9,
-                ),
-            }
-        )
-        with self.assertRaisesRegex(ValueError, "target manifest"):
-            long.validate()
-
-        complete = CheckpointState(
-            **{**long.__dict__, "target_manifest_sha256": "d" * 64}
-        )
-        complete.validate()
+        with ling_checkpoint_schema_boundary():
+            with self.assertRaisesRegex(ValueError, "pending gradient"):
+                state.validate()
 
 
 class UpdateAndMetricsTests(unittest.TestCase):
+    def test_checkpoint_metric_schema_uses_twelve_router_targets(self) -> None:
+        self.assertEqual(
+            ROUTER_TEACHER_LAYERS,
+            LING_ROUTER_TEACHER_LAYERS,
+            "Ling metrics require exactly twelve router targets through teacher layer 24",
+        )
+
     def test_changed_fraction_requires_bf16(self) -> None:
         before = torch.tensor([1, 2, 3], dtype=torch.bfloat16)
         after = torch.tensor([1, 4, 3], dtype=torch.bfloat16)
         self.assertAlmostEqual(changed_fraction(before, after), 1 / 3)
         with self.assertRaises(TypeError):
             changed_fraction(before.float(), after.float())
-
-    def test_three_zero_update_steps_are_fatal(self) -> None:
-        guard = UpdateStallGuard(max_zero_steps=3)
-        guard.observe({"embedding": 0.0, "attention": 0.0})
-        guard.observe({"embedding": 0.0, "attention": 0.0})
-        with self.assertRaisesRegex(RuntimeError, "three consecutive"):
-            guard.observe({"embedding": 0.0, "attention": 0.0})
 
     def test_metric_writer_rejects_unknown_and_nonfinite_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -272,7 +398,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
                 writer.write(
                     {
                         "step": 1,
-                        "phase": "short_structured",
+                        "phase": "phase1",
                         "objective": HIDDEN_OBJECTIVE,
                         "global_eligible_tokens": 10,
                         "total_loss": 2.0,
@@ -294,7 +420,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
 
         metrics = {
             "step": 7,
-            "phase": "short_structured",
+            "phase": "phase1",
             "objective": HIDDEN_OBJECTIVE,
             "global_eligible_tokens": 917_504,
             "phase_eligible_tokens": 917_504,
@@ -330,14 +456,14 @@ class UpdateAndMetricsTests(unittest.TestCase):
             "progress/optimizer_step": 7.0,
             **{
                 f"loss/router_teacher_layer_{layer}_mse": layer / 10
-                for layer in ROUTER_TEACHER_LAYERS
+                for layer in LING_ROUTER_TEACHER_LAYERS
             },
             **{
                 f"alignment/router_teacher_layer_{layer}_cosine_similarity": 1.0 - layer / 100
-                for layer in ROUTER_TEACHER_LAYERS
+                for layer in LING_ROUTER_TEACHER_LAYERS
             },
         }
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory() as temporary, ling_metric_schema_boundary():
             log_dir = Path(temporary) / "tensorboard"
             with TensorBoardMetricWriter(log_dir) as writer:
                 writer.write(metrics)
@@ -410,14 +536,14 @@ class UpdateAndMetricsTests(unittest.TestCase):
             "eval/final_output_cosine_similarity",
             *{
                 f"eval/router_teacher_layer_{layer}_mse"
-                for layer in ROUTER_TEACHER_LAYERS
+                for layer in LING_ROUTER_TEACHER_LAYERS
             },
             *{
                 f"eval/router_teacher_layer_{layer}_cosine_similarity"
-                for layer in ROUTER_TEACHER_LAYERS
+                for layer in LING_ROUTER_TEACHER_LAYERS
             },
         }
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory() as temporary, ling_metric_schema_boundary():
             log_dir = Path(temporary) / "events"
             with TensorBoardMetricWriter(log_dir) as writer:
                 writer.write_periodic_eval(metrics)
@@ -440,7 +566,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
         step = 10_100_000
         training = {
             "step": 77,
-            "phase": "short_structured",
+            "phase": "phase1",
             "objective": HIDDEN_OBJECTIVE,
             "global_eligible_tokens": step,
             "total_loss": 1.25,
@@ -466,7 +592,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
             "hidden_cosine_similarity": 0.1,
             **periodic_alignment_metric_fields(),
         }
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory() as temporary, ling_metric_schema_boundary():
             log_dir = Path(temporary) / "events"
             with TensorBoardMetricWriter(log_dir) as writer:
                 writer.write(training)

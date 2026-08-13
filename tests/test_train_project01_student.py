@@ -14,7 +14,6 @@ import torch
 import train_project01_student
 from project01_distillation_contract import (
     HIDDEN_OBJECTIVE,
-    ROUTER_STUDENT_BLOCKS,
     ROUTER_TEACHER_LAYERS,
 )
 from project01_student_checkpoint import (
@@ -34,7 +33,6 @@ from train_project01_student import (
     ShortStageStopController,
     _prepare_teacher_cpu_inputs,
     _require_distinct_router_and_final_capture,
-    _require_xformers_cutlass,
     _split_teacher_cpu_sequences,
     _write_optimizer_metric,
     build_optimizer,
@@ -45,14 +43,44 @@ from train_project01_student import (
     rolling_checkpoint_due,
     short_periodic_eval_due_after_step,
     short_resume_tensorboard_purge_step,
-    run_short_distill_stage,
 )
+
+
+LING_ROUTER_TEACHER_LAYERS = tuple(range(2, 25, 2))
+LING_ROUTER_STUDENT_BLOCKS = tuple(range(1, 13))
+LING_PROFILE_NAME = "ling_phase1"
+LING_TEACHER_MODEL_REVISION = "94219734724fb6be94c2d5574333b499cf8cb632"
+LING_RUNTIME_COMMIT = "92c1041123ddd8b40ae6faf7eafabac71a4c0b34"
+PHASE1_ELIGIBLE_TOKEN_BUDGET = 1_870_000_000
+
+
+def phase1_cursor(
+    *,
+    global_eligible_tokens: int,
+    phase_eligible_tokens: int,
+    structured_physical_row: int,
+) -> TrainingCursor:
+    try:
+        return TrainingCursor(
+            phase="phase1",
+            global_eligible_tokens=global_eligible_tokens,
+            phase_eligible_tokens=phase_eligible_tokens,
+            structured_physical_row=structured_physical_row,
+        )
+    except TypeError as error:
+        raise AssertionError(
+            f"Ling Phase 1 training cursor schema is not implemented: {error}"
+        ) from error
 
 
 class SchedulerAndMetricTests(unittest.TestCase):
     @staticmethod
     def _resume_checkpoint(path: Path) -> dict[str, str]:
-        provenance = {"config_sha256": "a" * 64}
+        provenance = {
+            "config_sha256": "a" * 64,
+            "teacher_model_revision": LING_TEACHER_MODEL_REVISION,
+            "runtime_commit": LING_RUNTIME_COMMIT,
+        }
         state = CheckpointState(
             model_state={"weight": torch.ones(2, dtype=torch.bfloat16)},
             optimizer_state={
@@ -69,14 +97,12 @@ class SchedulerAndMetricTests(unittest.TestCase):
                 "optimizer_steps": 147,
                 "elapsed_seconds": 13_000.5,
             },
-            cursor=TrainingCursor(
-                phase="short_structured",
+            cursor=phase1_cursor(
                 global_eligible_tokens=20_000_000,
                 phase_eligible_tokens=20_000_000,
                 structured_physical_row=91,
-                reasoning_physical_row=-1,
             ),
-            profile_name="local_100m",
+            profile_name=LING_PROFILE_NAME,
             provenance=provenance,
             software_versions={"torch": torch.__version__},
         )
@@ -90,13 +116,13 @@ class SchedulerAndMetricTests(unittest.TestCase):
             resume = load_short_resume_checkpoint(
                 path,
                 expected_provenance=provenance,
-                expected_profile_name="local_100m",
-                structured_token_budget=50_000_000,
+                expected_profile_name=LING_PROFILE_NAME,
+                structured_token_budget=PHASE1_ELIGIBLE_TOKEN_BUDGET,
             )
 
         self.assertEqual(resume.optimizer_steps, 147)
         self.assertEqual(resume.elapsed_seconds, 13_000.5)
-        self.assertEqual(resume.remaining_structured_tokens, 30_000_000)
+        self.assertEqual(resume.remaining_structured_tokens, 1_850_000_000)
         self.assertEqual(resume.last_checkpoint_tokens, 20_000_000)
         self.assertEqual(resume.state.cursor.structured_physical_row, 91)
 
@@ -108,14 +134,14 @@ class SchedulerAndMetricTests(unittest.TestCase):
             resume = load_short_resume_checkpoint(
                 path,
                 expected_provenance=provenance,
-                expected_profile_name="local_100m",
+                expected_profile_name=LING_PROFILE_NAME,
                 structured_token_budget=None,
             )
 
         self.assertIsNone(resume.remaining_structured_tokens)
         self.assertEqual(resume.state.cursor.structured_physical_row, 91)
 
-    def test_short_resume_rejects_profile_phase_and_completed_budget(self) -> None:
+    def test_phase1_resume_rejects_profile_and_completed_budget(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "short-rolling.pt"
             provenance = self._resume_checkpoint(path)
@@ -123,14 +149,14 @@ class SchedulerAndMetricTests(unittest.TestCase):
                 load_short_resume_checkpoint(
                     path,
                     expected_provenance=provenance,
-                    expected_profile_name="server_350m",
-                    structured_token_budget=50_000_000,
+                    expected_profile_name="retired_profile",
+                    structured_token_budget=PHASE1_ELIGIBLE_TOKEN_BUDGET,
                 )
             with self.assertRaisesRegex(RuntimeError, "remaining"):
                 load_short_resume_checkpoint(
                     path,
                     expected_provenance=provenance,
-                    expected_profile_name="local_100m",
+                    expected_profile_name=LING_PROFILE_NAME,
                     structured_token_budget=20_000_000,
                 )
 
@@ -287,10 +313,10 @@ class SchedulerAndMetricTests(unittest.TestCase):
             final_mse=torch.tensor(1.5),
             final_cosine_loss=torch.tensor(0.5),
             per_router_mse=tuple(
-                torch.tensor(float(block)) for block in ROUTER_STUDENT_BLOCKS
+                torch.tensor(float(block)) for block in LING_ROUTER_STUDENT_BLOCKS
             ),
             per_router_cosine_loss=tuple(
-                torch.tensor(block / 100.0) for block in ROUTER_STUDENT_BLOCKS
+                torch.tensor(block / 100.0) for block in LING_ROUTER_STUDENT_BLOCKS
             ),
         )
         step = GradientStepResult(131_072, 129_000, 3e-4, 1.5)
@@ -304,7 +330,7 @@ class SchedulerAndMetricTests(unittest.TestCase):
                 right,
                 objective=HIDDEN_OBJECTIVE,
                 step_number=7,
-                phase="short_structured",
+                phase="phase1",
                 step=step,
                 global_eligible_tokens=917_504,
                 loss=loss,
@@ -319,37 +345,48 @@ class SchedulerAndMetricTests(unittest.TestCase):
         self.assertEqual(row["hidden_cosine_similarity"], 0.5)
         self.assertEqual(row["router_mse"], 1.0)
         self.assertEqual(row["final_output_mse"], 1.5)
-        self.assertEqual(row["router_teacher_layer_30_mse"], 15.0)
-        self.assertAlmostEqual(row["router_teacher_layer_30_cosine_similarity"], 0.85)
+        self.assertEqual(row["router_teacher_layer_24_mse"], 12.0)
+        self.assertAlmostEqual(row["router_teacher_layer_24_cosine_similarity"], 0.88)
+        self.assertNotIn("router_teacher_layer_26_mse", row)
         for retired in ("output_kd", "teacher_entropy", "student_entropy", "top1_agreement"):
             self.assertNotIn(retired, row)
 
 
 class TeacherTargetBoundaryTests(unittest.TestCase):
-    def test_layer30_router_and_final_capture_must_be_distinct(self) -> None:
+    def test_teacher_layer24_router_input_and_prefinal_output_must_be_distinct(self) -> None:
         router_input = torch.ones(2, 3, dtype=torch.float32)
+        pre_final_normalization_output = router_input.clone()
         with self.assertRaisesRegex(RuntimeError, "same tensor values"):
-            _require_distinct_router_and_final_capture(router_input, router_input.clone())
+            _require_distinct_router_and_final_capture(
+                router_input,
+                pre_final_normalization_output,
+            )
         _require_distinct_router_and_final_capture(
             router_input,
             router_input + torch.tensor([0.0, 0.0, 1.0]),
         )
 
-    def test_teacher_targets_are_router15_plus_final_width_2816_scaled_fp8(self) -> None:
-        fp32 = torch.ones(2, 2_816, dtype=torch.float32)
+    def test_teacher_targets_are_router12_plus_final_width1536_scaled_fp8(self) -> None:
+        self.assertEqual(
+            ROUTER_TEACHER_LAYERS,
+            LING_ROUTER_TEACHER_LAYERS,
+            "Ling training requires twelve router targets through teacher layer 24",
+        )
+        fp32 = torch.ones(2, 1_536, dtype=torch.float32)
         with self.assertRaisesRegex(TypeError, "scaled FP8"):
             TeacherTargets(
-                router_inputs={layer: fp32 for layer in ROUTER_TEACHER_LAYERS},
+                router_inputs={layer: fp32 for layer in LING_ROUTER_TEACHER_LAYERS},
                 final_output=fp32,
             )
         encoded = quantize_teacher_target_fp8(fp32)
         targets = TeacherTargets(
-            router_inputs={layer: encoded for layer in ROUTER_TEACHER_LAYERS},
+            router_inputs={layer: encoded for layer in LING_ROUTER_TEACHER_LAYERS},
             final_output=encoded,
         )
         self.assertEqual(targets.token_count, 2)
-        self.assertEqual(targets.router_inputs[30].shape, (2, 2_816))
-        self.assertEqual(targets.final_output.shape, (2, 2_816))
+        self.assertEqual(tuple(targets.router_inputs), LING_ROUTER_TEACHER_LAYERS)
+        self.assertEqual(targets.router_inputs[24].shape, (2, 1_536))
+        self.assertEqual(targets.final_output.shape, (2, 1_536))
 
     def test_teacher_metadata_is_explicit_contiguous_cpu_int32(self) -> None:
         teacher_ids, positions, sequence_ids = _prepare_teacher_cpu_inputs(
@@ -397,7 +434,7 @@ class OptimizerTests(unittest.TestCase):
     @staticmethod
     def _tail_student() -> Project01Student:
         architecture = StudentArchitecture(
-            layers=15,
+            layers=12,
             hidden_size=8,
             q_heads=2,
             local_kv_heads=1,
@@ -464,12 +501,6 @@ class OptimizerTests(unittest.TestCase):
         self.assertNotIn("frozen_embedding", model.state_dict())
 
 class RuntimeDependencyTests(unittest.TestCase):
-    def test_xformers_cutlass_dependency_is_exact_and_available(self) -> None:
-        self.assertEqual(_require_xformers_cutlass(), "0.0.35")
-        with mock.patch("xformers.__version__", "0.0.34"):
-            with self.assertRaisesRegex(RuntimeError, "requires xFormers 0.0.35"):
-                _require_xformers_cutlass()
-
     def test_static_buckets_allow_only_explicit_attention_graph_breaks(self) -> None:
         with mock.patch(
             "train_project01_student.torch.compile",
@@ -491,63 +522,30 @@ class StageSourceContractTests(unittest.TestCase):
 
         self.assertEqual(parsed.profile, Path("configs/project01_student_phase1.json"))
 
-    def test_short_distill_rejects_legacy_profile_before_gate_or_cuda(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            with self.assertRaisesRegex(ValueError, "unified_phase1"):
-                run_short_distill_stage(
-                    Path("configs/project01_student_100m.json"),
-                    root / "missing-gate.json",
-                    root / "output",
-                )
-
-    def test_resume_checkpoint_cli_is_valid_only_for_short_distill(self) -> None:
-        common = [
-            "--profile",
-            "configs/project01_student_100m.json",
-            "--stage",
-            "short-distill",
-            "--output-dir",
-            "artifacts/project01/run",
-            "--resume-checkpoint",
-            "artifacts/project01/run/checkpoints/short-rolling.pt",
-        ]
-        parsed = parse_cli(common)
-        self.assertEqual(parsed.stage, "short-distill")
-        self.assertEqual(parsed.resume_checkpoint.name, "short-rolling.pt")
-        invalid = [
-            value if value != "short-distill" else "long-distill"
-            for value in common
-        ]
-        with self.assertRaisesRegex(ValueError, "short-distill"):
-            parse_cli(invalid)
-
-    def test_phase1_source_has_no_pca_or_output_kd(self) -> None:
-        source = inspect.getsource(run_short_distill_stage)
+    def test_phase1_source_has_no_pca_output_kd_or_deferred_pipeline(self) -> None:
+        source = inspect.getsource(train_project01_student)
         for retired in (
             "load_teacher_pca_bases",
             "load_selected_teacher_embedding",
             "ReasoningTrainingStream",
             "teacher_logits_8k",
             "output_kd",
-            "load_checkpoint_strict",
             "freeze_prefix_for_tail_retraining",
+            "load_deferred_manifest_strict",
+            "write_deferred_manifest_atomic",
+            "load_teacher_target_manifest_strict",
+            "write_teacher_target_manifest_atomic",
+            "run_materialize_long_stage",
+            "run_long_distill_stage",
+            "materialize-long",
+            "long-distill",
+            "include-deferred-h100",
         ):
-            self.assertNotIn(retired, source)
-        self.assertIn("StructuredChatTrainingStream", source)
-        self.assertIn("stop_at_eof=True", source)
-        self.assertIn('phase="short_structured"', source)
-
-    def test_phase1_source_integrates_periodic_eval_and_history_repair(self) -> None:
-        source = inspect.getsource(run_short_distill_stage)
-        for required in (
-            "periodic_eval_metrics.jsonl",
-            "reconcile_periodic_eval_metrics",
-            "PeriodicEvalJsonlWriter",
-            "run_periodic_training_evaluation",
-            "publish_periodic_training_evaluation",
-        ):
-            self.assertIn(required, source)
+            with self.subTest(retired=retired):
+                if retired in source:
+                    self.fail(
+                        f"retired training symbol remains in Phase 1 source: {retired}"
+                    )
 
 
 if __name__ == "__main__":

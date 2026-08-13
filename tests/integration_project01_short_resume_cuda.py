@@ -21,6 +21,11 @@ from project01_student_checkpoint import (
 from train_project01_student import reconcile_short_resume_metrics
 
 
+LING_PROFILE_NAME = "ling_phase1"
+LING_TEACHER_MODEL_REVISION = "94219734724fb6be94c2d5574333b499cf8cb632"
+LING_RUNTIME_COMMIT = "92c1041123ddd8b40ae6faf7eafabac71a4c0b34"
+
+
 def _optimizer_step(
     model: torch.nn.Module,
     optimizer: torch.optim.AdamW,
@@ -55,13 +60,12 @@ def _state(
             "elapsed_seconds": float(optimizer_steps),
         },
         cursor=TrainingCursor(
-            phase="short_structured",
+            phase="phase1",
             global_eligible_tokens=global_tokens,
             phase_eligible_tokens=global_tokens,
             structured_physical_row=physical_row,
-            reasoning_physical_row=-1,
         ),
-        profile_name="local_100m",
+        profile_name=LING_PROFILE_NAME,
         provenance=provenance,
         software_versions={"torch": torch.__version__, "cuda": str(torch.version.cuda)},
     )
@@ -74,7 +78,11 @@ def run_gate(workspace: Path) -> dict[str, object]:
     workspace.mkdir(parents=True, exist_ok=False)
     checkpoint_path = workspace / "short-rolling.pt"
     metrics_path = workspace / "metrics.jsonl"
-    provenance = {"gate": "project01-short-resume-cuda-v1"}
+    provenance = {
+        "gate": "project01-phase1-resume-cuda-v1",
+        "teacher_model_revision": LING_TEACHER_MODEL_REVISION,
+        "runtime_commit": LING_RUNTIME_COMMIT,
+    }
 
     torch.manual_seed(7)
     torch.cuda.manual_seed_all(7)
