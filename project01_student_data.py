@@ -482,6 +482,12 @@ class StructuredChatTrainingStream:
         )
         if not rendered.startswith(self.bos_piece):
             raise RuntimeError(f"structured row {physical_row} rendered without initial BOS")
+        final_turn_suffix = "<turn|>\n"
+        if not rendered.endswith(final_turn_suffix):
+            raise RuntimeError(
+                f"structured row {physical_row} lacks the exact final turn terminator suffix"
+            )
+        rendered = rendered[:-1]
         remainder = rendered[len(self.bos_piece) :]
         ids = [self.bos_id] + [
             int(token_id)
@@ -496,6 +502,10 @@ class StructuredChatTrainingStream:
             raise RuntimeError(f"structured row {physical_row} does not contain exactly one BOS")
         if ids.count(self.turn_end_id) != len(messages):
             raise RuntimeError(f"structured row {physical_row} lacks a real turn terminator")
+        if ids[-1] != self.turn_end_id:
+            raise RuntimeError(
+                f"structured row {physical_row} has tokens after the final turn terminator"
+            )
         if len(ids) > self.MAX_LOGICAL_SEQUENCE_TOKENS:
             return None
         return LogicalSequence.from_identity_ids(

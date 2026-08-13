@@ -212,6 +212,58 @@ class StructuredChatStreamTests(unittest.TestCase):
         self.assertTrue(result.valid_loss_mask[0])
         self.assertEqual(result.eligible_count, 1)
 
+    def test_complete_conversation_ends_at_final_turn_eog_without_newline(self) -> None:
+        rows = [
+            {
+                "conversations": [
+                    {"role": "user", "content": "First question"},
+                    {"role": "assistant", "content": "First answer"},
+                    {"role": "user", "content": "Second question"},
+                    {"role": "assistant", "content": "Second answer"},
+                ]
+            }
+        ]
+        tokenizer = FakeGemmaTokenizer()
+        newline_id = 100 + ord("\n")
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, rows)
+            result = next(
+                iter(
+                    StructuredChatTrainingStream(
+                        path,
+                        tokenizer,
+                        STRUCTURED_TEMPLATE,
+                        required_eligible_positions=1,
+                    )
+                )
+            )
+
+        self.assertEqual(result.teacher_ids[-1], tokenizer.piece_to_id("<turn|>"))
+        self.assertNotEqual(result.teacher_ids[-1], newline_id)
+        self.assertEqual(
+            sum(
+                result.teacher_ids[index : index + 3] == (4, newline_id, 3)
+                for index in range(len(result.teacher_ids) - 2)
+            ),
+            3,
+        )
+
+    def test_unexpected_complete_conversation_suffix_fails_loudly(self) -> None:
+        rows = self._valid_rows(1)
+        malformed_template = STRUCTURED_TEMPLATE + "unexpected"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            write_jsonl(path, rows)
+            stream = StructuredChatTrainingStream(
+                path,
+                FakeGemmaTokenizer(),
+                malformed_template,
+                required_eligible_positions=1,
+            )
+            with self.assertRaisesRegex(RuntimeError, "final turn terminator"):
+                list(stream)
+
     def test_tool_samples_are_skipped_and_overlength_is_counted(self) -> None:
         rows = [
             {
@@ -282,7 +334,7 @@ class StructuredChatStreamTests(unittest.TestCase):
                 add_bos=False,
                 add_eos=False,
             )
-        )
+        ) - 1
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "sft_t2t.jsonl"
             write_jsonl(path, rows)
