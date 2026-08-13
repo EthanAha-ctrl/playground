@@ -70,11 +70,11 @@ def validate_ling_periodic_payload(metrics: Mapping[str, object]) -> dict[str, o
         for metric in ("mse", "cosine_similarity")
     }
     if set(row) != EXPECTED_PERIODIC_BASE_FIELDS | expected_layer_fields:
-        raise AssertionError(
+        raise ValueError(
             "publication payload must contain exactly the Ling periodic-eval schema"
         )
     if row["objective"] != HIDDEN_OBJECTIVE:
-        raise AssertionError("publication payload has the wrong objective")
+        raise ValueError("publication payload has the wrong objective")
     if row["schema_version"] != 1:
         raise ValueError("publication payload schema_version must be 1")
     for field in ("global_eligible_tokens", "prompt_count"):
@@ -259,22 +259,65 @@ def fixture_prompt_record(prompt_id: int, offset: float) -> dict[str, object]:
 
 
 class PeriodicReportTests(unittest.TestCase):
-    def test_publication_boundary_rejects_invalid_ling_payloads(self) -> None:
+    def test_publication_propagates_invalid_ling_payloads_before_writers(self) -> None:
         valid = ling_periodic_metrics_payload(10_000_000)
         mutations = (
-            ("schema version", {"schema_version": 2}),
-            ("global token count", {"global_eligible_tokens": 0}),
-            ("prompt count", {"prompt_count": True}),
-            ("numeric metric", {"teacher_entropy": "2.0"}),
-            ("finite metric", {"hidden_mse": float("nan")}),
-            ("top-1 range", {"top1_agreement": 1.01}),
-            ("cosine range", {"router_teacher_layer_24_cosine_similarity": -1.01}),
+            ("missing key", lambda row: row.pop("teacher_entropy")),
+            ("unknown key", lambda row: row.update(legacy_metric=1.0)),
+            ("wrong objective", lambda row: row.update(objective="legacy")),
+            ("schema version", lambda row: row.update(schema_version=2)),
+            ("global token count", lambda row: row.update(global_eligible_tokens=0)),
+            ("prompt count", lambda row: row.update(prompt_count=True)),
+            ("numeric metric", lambda row: row.update(teacher_entropy="2.0")),
+            ("finite metric", lambda row: row.update(hidden_mse=float("nan"))),
+            ("top-1 range", lambda row: row.update(top1_agreement=1.01)),
+            (
+                "cosine range",
+                lambda row: row.update(
+                    router_teacher_layer_24_cosine_similarity=-1.01
+                ),
+            ),
         )
         for label, mutation in mutations:
             with self.subTest(label=label):
-                invalid = {**valid, **mutation}
-                with self.assertRaises((TypeError, ValueError, FloatingPointError)):
-                    validate_ling_periodic_payload(invalid)
+                invalid = dict(valid)
+                mutation(invalid)
+                events: list[str] = []
+                validation_errors: list[BaseException] = []
+
+                def capture_validation_error(row):
+                    try:
+                        return validate_ling_periodic_payload(row)
+                    except (TypeError, ValueError, FloatingPointError) as error:
+                        validation_errors.append(error)
+                        raise
+
+                with mock.patch(
+                    "project01_periodic_eval.validate_periodic_eval_metrics",
+                    side_effect=capture_validation_error,
+                ) as validate, self.assertRaises(
+                    (TypeError, ValueError, FloatingPointError)
+                ) as published_error:
+                    publish_periodic_training_evaluation(
+                        save_checkpoint=lambda: events.append("checkpoint"),
+                        evaluate=lambda: events.append("evaluate") or invalid,
+                        write_tensorboard=lambda _row: events.append("tensorboard"),
+                        write_history=lambda _row: events.append("history"),
+                    )
+                validate.assert_called_once_with(invalid)
+                self.assertEqual(len(validation_errors), 1)
+                self.assertIs(published_error.exception, validation_errors[0])
+                self.assertEqual(events, ["checkpoint", "evaluate"])
+
+    def test_production_validator_rejects_legacy_router_layers_26_to_30(self) -> None:
+        legacy = ling_periodic_metrics_payload(10_000_000)
+        for layer in (26, 28, 30):
+            legacy[f"router_teacher_layer_{layer}_mse"] = layer / 10
+            legacy[f"router_teacher_layer_{layer}_cosine_similarity"] = (
+                1.0 - layer / 100
+            )
+        with self.assertRaisesRegex(ValueError, "unknown"):
+            periodic_eval.validate_periodic_eval_metrics(legacy)
 
     def test_report_aggregates_exact_prompt_set(self) -> None:
         records = [
@@ -328,6 +371,17 @@ class PeriodicReportTests(unittest.TestCase):
 
     def test_publication_orders_checkpoint_eval_tensorboard_then_history(self) -> None:
         events: list[str] = []
+        tensorboard_reports: list[dict[str, object]] = []
+        history_reports: list[dict[str, object]] = []
+
+        def write_tensorboard(row) -> None:
+            events.append("tensorboard")
+            tensorboard_reports.append(row)
+
+        def write_history(row) -> None:
+            events.append("history")
+            history_reports.append(row)
+
         with mock.patch(
             "project01_periodic_eval.validate_periodic_eval_metrics",
             side_effect=validate_ling_periodic_payload,
@@ -336,17 +390,32 @@ class PeriodicReportTests(unittest.TestCase):
             published = publish_periodic_training_evaluation(
                 save_checkpoint=lambda: events.append("checkpoint"),
                 evaluate=lambda: events.append("evaluate") or report,
-                write_tensorboard=lambda _row: events.append("tensorboard"),
-                write_history=lambda _row: events.append("history"),
+                write_tensorboard=write_tensorboard,
+                write_history=write_history,
             )
         self.assertIs(published, report)
         validate.assert_called_once_with(report)
         self.assertEqual(
             events, ["checkpoint", "evaluate", "tensorboard", "history"]
         )
+        self.assertEqual(tensorboard_reports, [report])
+        self.assertEqual(history_reports, [report])
+        self.assertIs(tensorboard_reports[0], report)
+        self.assertIs(history_reports[0], report)
 
     def test_final_publication_skips_rolling_checkpoint(self) -> None:
         events: list[str] = []
+        tensorboard_reports: list[dict[str, object]] = []
+        history_reports: list[dict[str, object]] = []
+
+        def write_tensorboard(row) -> None:
+            events.append("tensorboard")
+            tensorboard_reports.append(row)
+
+        def write_history(row) -> None:
+            events.append("history")
+            history_reports.append(row)
+
         with mock.patch(
             "project01_periodic_eval.validate_periodic_eval_metrics",
             side_effect=validate_ling_periodic_payload,
@@ -355,11 +424,15 @@ class PeriodicReportTests(unittest.TestCase):
             publish_periodic_training_evaluation(
                 save_checkpoint=None,
                 evaluate=lambda: events.append("evaluate") or report,
-                write_tensorboard=lambda _row: events.append("tensorboard"),
-                write_history=lambda _row: events.append("history"),
+                write_tensorboard=write_tensorboard,
+                write_history=write_history,
             )
         validate.assert_called_once_with(report)
         self.assertEqual(events, ["evaluate", "tensorboard", "history"])
+        self.assertEqual(tensorboard_reports, [report])
+        self.assertEqual(history_reports, [report])
+        self.assertIs(tensorboard_reports[0], report)
+        self.assertIs(history_reports[0], report)
 
     def test_evaluation_failure_propagates_after_checkpoint(self) -> None:
         events: list[str] = []

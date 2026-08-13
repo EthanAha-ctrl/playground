@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import json
 import tempfile
 import threading
 import time
@@ -32,6 +33,37 @@ from project01_teacher_target_parquet import (
 EXPECTED_ROUTER_TEACHER_LAYERS = tuple(range(2, 25, 2))
 TEACHER_MODEL_REVISION = "94219734724fb6be94c2d5574333b499cf8cb632"
 RUNTIME_COMMIT = "92c1041123ddd8b40ae6faf7eafabac71a4c0b34"
+EXPECTED_MANIFEST_FIELDS = (
+    "status",
+    "profile_name",
+    "teacher_model_revision",
+    "runtime_commit",
+    "shards",
+)
+EXPECTED_MANIFEST_JSON_KEYS = {
+    "schema_version",
+    *EXPECTED_MANIFEST_FIELDS,
+}
+EXPECTED_PARQUET_COLUMNS = (
+    "schema_version",
+    "codec",
+    "physical_row_index",
+    "token_count",
+    "eligible_count",
+    "token_ids",
+    "valid_loss_mask",
+    "eligible_mask",
+    *(
+        column
+        for layer in EXPECTED_ROUTER_TEACHER_LAYERS
+        for column in (
+            f"router_l{layer:02d}_values",
+            f"router_l{layer:02d}_scales",
+        )
+    ),
+    "final_output_values",
+    "final_output_scales",
+)
 
 
 def require_ling_target_schema() -> None:
@@ -45,17 +77,10 @@ def require_ling_target_schema() -> None:
     manifest_fields = tuple(
         field.name for field in dataclasses.fields(TeacherTargetManifest)
     )
-    expected_manifest_fields = (
-        "status",
-        "profile_name",
-        "teacher_model_revision",
-        "runtime_commit",
-        "shards",
-    )
-    if manifest_fields != expected_manifest_fields:
+    if manifest_fields != EXPECTED_MANIFEST_FIELDS:
         mismatches.append(
             f"manifest fields are {manifest_fields!r}, expected "
-            f"{expected_manifest_fields!r}"
+            f"{EXPECTED_MANIFEST_FIELDS!r}"
         )
     loader_parameters = set(
         inspect.signature(load_teacher_target_manifest_strict).parameters
@@ -68,6 +93,10 @@ def require_ling_target_schema() -> None:
         mismatches.append(
             "manifest loader misses provenance parameters "
             f"{sorted(required_loader_parameters - loader_parameters)!r}"
+        )
+    if "expected_deferred_manifest_sha256" in loader_parameters:
+        mismatches.append(
+            "manifest loader still accepts expected_deferred_manifest_sha256"
         )
     if mismatches:
         raise AssertionError("Ling target schema mismatch: " + "; ".join(mismatches))
@@ -105,6 +134,14 @@ class TeacherTargetParquetTests(unittest.TestCase):
             "scaled_fp8_e4m3fn_bf16_per_row_router12_final1_1536_v5",
         )
 
+    def test_manifest_loader_only_accepts_ling_provenance_parameters(self) -> None:
+        parameters = set(
+            inspect.signature(load_teacher_target_manifest_strict).parameters
+        )
+        self.assertIn("expected_teacher_model_revision", parameters)
+        self.assertIn("expected_runtime_commit", parameters)
+        self.assertNotIn("expected_deferred_manifest_sha256", parameters)
+
     def test_record_offload_owns_detached_cpu_tensor_copies(self) -> None:
         source = fixture_record()
         offloaded = target_parquet.offload_teacher_target_record_to_cpu(source)
@@ -127,6 +164,41 @@ class TeacherTargetParquetTests(unittest.TestCase):
         self.assertTrue(all(tensor.device.type == "cpu" for tensor in tensors))
         self.assertTrue(all(not tensor.requires_grad for tensor in tensors))
         self.assertNotEqual(offloaded.token_ids.data_ptr(), source.token_ids.data_ptr())
+
+    def test_record_rejects_legacy_width_and_extra_router_layers(self) -> None:
+        record = fixture_record()
+        legacy_width = quantize_teacher_target_fp8(
+            torch.arange(record.token_count * 2816, dtype=torch.float32).reshape(
+                record.token_count, 2816
+            )
+        )
+        for label, mutation in (
+            (
+                "router width 2816",
+                {
+                    "router_inputs": {
+                        **record.router_inputs,
+                        2: legacy_width,
+                    }
+                },
+            ),
+            ("final width 2816", {"final_output": legacy_width}),
+            (
+                "legacy router layers 26/28/30",
+                {
+                    "router_inputs": {
+                        **record.router_inputs,
+                        26: record.router_inputs[24],
+                        28: record.router_inputs[24],
+                        30: record.router_inputs[24],
+                    }
+                },
+            ),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaisesRegex(ValueError, "shape|router inputs"):
+                    dataclasses.replace(record, **mutation)
+
     def test_parallel_manifest_verification_hashes_each_shard_once(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -257,6 +329,10 @@ class TeacherTargetParquetTests(unittest.TestCase):
             self.assertTrue(torch.equal(actual.token_ids, expected.token_ids))
             self.assertTrue(torch.equal(actual.valid_loss_mask, expected.valid_loss_mask))
             self.assertTrue(torch.equal(actual.eligible_mask, expected.eligible_mask))
+            self.assertEqual(
+                tuple(actual.router_inputs),
+                EXPECTED_ROUTER_TEACHER_LAYERS,
+            )
             for layer in EXPECTED_ROUTER_TEACHER_LAYERS:
                 self.assertTrue(
                     torch.equal(
@@ -290,6 +366,10 @@ class TeacherTargetParquetTests(unittest.TestCase):
             parquet = pq.ParquetFile(path)
             self.assertEqual(parquet.num_row_groups, 1)
             self.assertEqual(parquet.metadata.num_rows, 1)
+            self.assertEqual(
+                tuple(parquet.schema_arrow.names),
+                EXPECTED_PARQUET_COLUMNS,
+            )
             self.assertEqual(parquet.schema_arrow.field("codec").type.__str__(), "string")
             self.assertEqual(parquet.read(columns=["codec"])["codec"][0].as_py(), TARGET_CODEC)
             row_group = parquet.metadata.row_group(0)
@@ -297,6 +377,34 @@ class TeacherTargetParquetTests(unittest.TestCase):
                 column = row_group.column(index)
                 self.assertEqual(column.compression, "UNCOMPRESSED")
                 self.assertNotIn("RLE_DICTIONARY", column.encodings)
+
+    def test_manifest_json_has_exact_v5_schema_and_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shard = write_teacher_target_shard_atomic(
+                root / "row-17.parquet", fixture_record()
+            )
+            manifest_path = root / "targets.json"
+            manifest = TeacherTargetManifest(
+                status="complete",
+                profile_name="local_100m",
+                teacher_model_revision=TEACHER_MODEL_REVISION,
+                runtime_commit=RUNTIME_COMMIT,
+                shards=(shard,),
+            )
+            write_teacher_target_manifest_atomic(manifest_path, manifest)
+
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(payload), EXPECTED_MANIFEST_JSON_KEYS)
+            self.assertEqual(payload["schema_version"], 5)
+            self.assertEqual(payload["status"], "complete")
+            self.assertEqual(payload["profile_name"], "local_100m")
+            self.assertEqual(
+                payload["teacher_model_revision"],
+                TEACHER_MODEL_REVISION,
+            )
+            self.assertEqual(payload["runtime_commit"], RUNTIME_COMMIT)
+            self.assertEqual(payload["shards"], [dataclasses.asdict(shard)])
 
     def test_stale_temporary_and_published_corruption_fail_loudly(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
