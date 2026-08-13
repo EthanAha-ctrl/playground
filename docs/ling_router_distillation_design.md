@@ -1,154 +1,148 @@
-# Ling Router Distillation Design
+# Ling Router 蒸馏设计
 
-Date: 2026-08-13  
-Status: approved design; non-source migration precedes source implementation
+日期：2026-08-13
+状态：设计已批准；先迁移非源码部分，再实现源码
 
-## Purpose
+## 目标
 
-Build a reusable router-distillation system whose initial experts may contribute exactly zero while
-the student approaches teacher behavior. The router and expert slots will later support plasticity
-experiments.
+构建一套可复用的 router 蒸馏系统。初始 expert 可以严格输出零，同时 student 仍能逼近
+teacher。后续研究将利用 router 和 expert 槽位探索 plasticity。
 
-Gemma 4, llama.cpp, GGUF teacher loading, the hybrid teacher-tail experiment, and the deferred
-three-stage pipeline are retired. Git history is the only archive for those designs.
+Gemma 4、llama.cpp、GGUF teacher loader、hybrid teacher-tail 实验以及 deferred 三阶段
+pipeline 全部退役。Git 历史是这些设计的唯一存档。
 
-The current top-level Python implementation still targets the retired system. Until the source
-migration is complete, it is not a valid implementation of this document.
+当前顶层 Python 源码仍实现已经退役的系统。在源码迁移完成前，它不符合本文档定义，
+禁止把它当作当前设计运行。
 
-## Teacher contract
+## Teacher 合同
 
-The only teacher is:
-
-```text
-model:    inclusionAI/Ling-3.0-tiny-fp8
-revision: 94219734724fb6be94c2d5574333b499cf8cb632
-runtime:  inclusionAI/vllm-ling-v3
-branch:   ling_3_0
-commit:   92c1041123ddd8b40ae6faf7eafabac71a4c0b34
-precision: official FP8 weights
-```
-
-The runtime must load `BailingMoeV3ForCausalLM` through the pinned InclusionAI vLLM fork. Loading
-BF16, INT4, GGUF, upstream vLLM, Transformers eager, CPU offload, or another model is fatal. There
-is no automatic fallback.
-
-Relevant teacher architecture:
+唯一 teacher：
 
 ```text
-vocabulary:             157,184
-hidden width:           1,536
-layers:                 24
-attention group:        [KDA, KDA, KDA, MLA]
-attention groups:       6
-native context:         131,072
-routed experts:         128
-selected routed experts: 8 per token
-shared experts:         1
-tie_word_embeddings:    false
+model:     inclusionAI/Ling-3.0-tiny-fp8
+revision:  94219734724fb6be94c2d5574333b499cf8cb632
+runtime:   inclusionAI/vllm-ling-v3
+branch:    ling_3_0
+commit:    92c1041123ddd8b40ae6faf7eafabac71a4c0b34
+precision: 官方 FP8 权重
 ```
 
-Input embedding and LM head are separate frozen tables. Both must be loaded exactly from the
-teacher checkpoint and excluded from the optimizer.
+runtime 必须通过固定 commit 的 InclusionAI vLLM fork 加载
+`BailingMoeV3ForCausalLM`。加载 BF16、INT4、GGUF、upstream vLLM、Transformers eager、
+CPU offload 或其他模型时立即报错。禁止自动 fallback。
 
-## Student contract
+相关 teacher 结构：
 
-The student keeps the teacher tokenizer, vocabulary, hidden width, and hybrid-attention period. It
-halves depth by reducing six complete attention groups to three:
+```text
+vocabulary:               157,184
+hidden width:             1,536
+layers:                   24
+attention group:          [KDA, KDA, KDA, MLA]
+attention groups:         6
+native context:           131,072
+routed experts:           128
+selected routed experts:  每个 token 选择 8 个
+shared experts:           1
+tie_word_embeddings:      false
+```
+
+input embedding 和 LM head 是两张独立冻结表。两者都必须从 teacher checkpoint 精确加载，
+并且不得进入 optimizer。
+
+## Student 合同
+
+Student 保留 teacher tokenizer、vocabulary、hidden width 和 hybrid-attention 周期。深度压缩
+通过完整 attention group 数量从六组减到三组实现：
 
 ```text
 student blocks:     12
-student attention:  [KDA, KDA, KDA, MLA] x 3
+student attention:  [KDA, KDA, KDA, MLA] × 3
 hidden width:       1,536
 vocabulary:         157,184
 maximum context:    131,072
 ```
 
-Each student block approximates two consecutive teacher blocks:
+每个 student block 逼近连续两个 teacher block：
 
 ```text
-student S1  approximates teacher (T1,  T2)
-student S2  approximates teacher (T3,  T4)
+student S1  逼近 teacher (T1,  T2)
+student S2  逼近 teacher (T3,  T4)
 ...
-student S12 approximates teacher (T23, T24)
+student S12 逼近 teacher (T23, T24)
 ```
 
-The attention kind of a student block is determined solely by the student 3:1 KDA/MLA pattern.
-It does not have to equal the attention kind of the even teacher layer providing that block's
-target.
+Student block 的 attention 类型只由 student 的 3:1 KDA/MLA pattern 决定。它与提供 target
+的偶数 teacher layer 无需使用相同 attention 类型。
 
-## Supervision contract
+## Supervision 合同
 
-The twelve router-input targets are teacher layers:
+十二个 router-input target 对应以下 teacher layer：
 
 ```text
 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24
 ```
 
-Student block `i` is compared with the router input at teacher layer `2i`. The router input is the
-mathematical sum of the incoming residual and attention output, captured immediately before
-`post_attention_layernorm`. It is the raw pre-normalization residual that feeds the teacher's
-MoE/router path after that normalization.
+Student block `i` 与 teacher layer `2i` 的 router input 对齐。router input 的精确定义是：
+incoming residual 与 attention output 的数学和，在 `post_attention_layernorm` 之前捕获。
+它是原始、尚未归一化的 residual；经过该 norm 后进入 teacher 的 MoE/router 路径。
 
-Student block 12 output is also compared with teacher layer 24 output before the model-wide final
-normalization. The final-output target trains the last student block's post-router transformation.
+Student block 12 的 output 还要与 teacher layer 24 在 model-wide final normalization 之前的
+output 对齐。这个 final-output target 负责训练最后一个 student block 的 post-router 变换。
 
-The loss keeps the existing FP32 raw-MSE plus cosine-alignment semantics. All twelve router targets
-and the final-output target receive equal weight:
+loss 延续现有 FP32 raw-MSE 加 cosine-alignment 语义。十二个 router target 和一个
+final-output target 权重完全相同：
 
 ```text
 alignment(x, y) = 0.5 * raw_mse(x, y) + 0.5 * cosine_loss(x, y)
 total = (sum(router_alignments) + final_output_alignment) / 13
 ```
 
-Teacher targets are encoded as FP8 E4M3FN values with one BF16 scale per row. Quantization,
-serialization, and decoding must reject wrong dtype, wrong shape, non-finite values, stale temporary
-files, schema drift, and digest mismatch.
+Teacher target 使用 FP8 E4M3FN value 编码，每行配一个 BF16 scale。量化、序列化和解码
+必须拒绝错误 dtype、错误 shape、非有限值、残留临时文件、schema drift 和 digest mismatch。
 
-## Training invariants retained across the migration
+## 迁移后继续保留的训练不变量
 
-- The canonical Phase 1 schedule is 1,870,000,000 eligible tokens.
-- Rolling checkpoints are anchored to global token zero and published every 10,000,000 eligible
-  tokens.
-- Checkpoints atomically replace the rolling path and contain model, optimizer, scheduler, cursor,
-  elapsed-time, provenance, and software-version state.
-- Resume restores exact token, optimizer-step, physical-row, metric-history, and TensorBoard purge
-  boundaries.
-- Packed documents restart positions and cannot attend across document boundaries.
-- Exact-budget masking preserves complete context and masks only loss positions beyond the budget.
-- Fixed out-of-box prompts use the same Ling chat-template contract as training.
-- Generation stops on an end-of-generation token, context exhaustion, or the exact new-token cap.
-- Periodic evaluation publishes checkpoint, evaluation, TensorBoard, and JSONL history in that
-  order. Failures propagate.
-- Frozen parameters and frozen vocabulary tables never enter the optimizer.
-- Missing CUDA kernels, OOM, non-finite tensors, model/runtime mismatch, and unsupported execution
-  paths are fatal.
+- canonical Phase 1 schedule 是 1,870,000,000 eligible tokens。
+- rolling checkpoint 以 global token zero 为锚点，每 10,000,000 eligible tokens 发布一次。
+- checkpoint 原子替换 rolling path，并完整包含 model、optimizer、scheduler、cursor、
+  elapsed time、provenance 和 software version state。
+- resume 精确恢复 token、optimizer step、physical row、metric history 和 TensorBoard purge
+  boundary。
+- packed document 各自从 position zero 开始，document 之间禁止跨界 attention。
+- exact-budget masking 保留完整 context，只屏蔽超过预算的 loss position。
+- 固定 OOB prompts 与训练使用同一套 Ling chat-template contract。
+- generation 只允许因 EOG token、context exhaustion 或精确 new-token cap 停止。
+- periodic evaluation 按 checkpoint、evaluation、TensorBoard、JSONL history 的顺序发布；
+  任一步失败都必须传播。
+- 冻结参数与两张冻结 vocabulary 表永远不得进入 optimizer。
+- CUDA kernel 缺失、OOM、非有限 tensor、model/runtime mismatch 和不支持的执行路径均为
+  fatal error。
 
-## Non-source cleanup
+## 非源码清理
 
-### Documentation
+### 文档
 
-Delete every previous Markdown file under `docs/`. This file is the only canonical document after
-cleanup. No legacy archive is kept in the working tree.
+删除 `docs/` 下此前存在的全部 Markdown。清理后本文档是唯一 canonical document。
+working tree 中不保留 legacy archive。
 
 ### Artifacts
 
-Delete `artifacts/project01/` in full, including old GGUF output, checkpoints, metrics, TensorBoard
-events, OOB generations, gate workspaces, and cached wheels. These artifacts were produced by the
-retired Gemma system and cannot initialize or validate the Ling system.
+完整删除 `artifacts/project01/`，包括旧 GGUF output、checkpoint、metrics、TensorBoard event、
+OOB generation、gate workspace 和 cached wheel。这些 artifact 全部由退役的 Gemma 系统产生，
+无法初始化或验证 Ling 系统。
 
-### Configuration
+### 配置
 
-Delete the `100m`, `350m`, and `10b` legacy profiles. Rewrite the canonical Phase 1 configuration
-for the pinned Ling teacher, the 12-block student, the twelve router targets, separate frozen input
-and output vocabulary tables, the 1.87B-token schedule, and the 10M-token rolling interval.
+删除 `100m`、`350m` 和 `10b` 三个 legacy profile。重写唯一的 canonical Phase 1 config，
+固定 Ling teacher、12-block student、十二个 router target、两张独立冻结 vocabulary 表、
+1.87B-token schedule 和 10M-token rolling interval。
 
-Because the top-level source remains unchanged during this migration stage, the rewritten config
-is allowed to be rejected by the old source. Silent compatibility fields are forbidden.
+本阶段保持顶层源码不变，因此旧源码可以拒绝重写后的 config。禁止为了兼容旧源码加入
+silent compatibility field。
 
-### Tests to delete
+### 删除的测试
 
-Delete only tests whose purpose is inseparable from a retired runtime, format, architecture, or
-pipeline:
+仅删除用途与退役 runtime、format、architecture 或 pipeline 无法分离的测试：
 
 ```text
 tests/integration_llama_cpp_streaming.py
@@ -160,45 +154,40 @@ tests/test_project01_hybrid_tail_diagnostic.py
 tests/test_project01_student_gguf.py
 ```
 
-Delete every `tests/__pycache__` artifact.
+删除全部 `tests/__pycache__` artifact。
 
-### Tests to retain and migrate
+### 保留并迁移的测试
 
-Retain the other nineteen test files. Preserve their cross-model behavior while changing their
-model-specific fixtures and constants to the Ling contract. In particular:
+保留其余十九个测试文件。跨模型行为继续存在，模型相关 fixture 和常量改为 Ling contract：
 
-- checkpoint, resume, 10M milestones, TensorBoard purge, metric history, and signal behavior stay;
-- OOB prompt construction, template parity, EOG stopping, context exhaustion, and exact token caps
-  stay;
-- structured-stream validation, packing, sequence isolation, exact-budget masking, and ordered
-  parallel reads stay;
-- FP8 target quantization and Parquet publication, hashing, prefetch ordering, and corruption
-  detection stay;
-- optimizer exclusion, token-weighted accumulation, scheduler, MSE/cosine metrics, and fatal error
-  propagation stay;
-- student-model assertions change to twelve `[KDA,KDA,KDA,MLA] x 3` blocks and twelve router taps;
-- frozen-vocabulary assertions change from one GGUF embedding to two independent frozen checkpoint
-  tables;
-- vLLM assertions change from upstream v0.26 to the pinned InclusionAI fork and official Ling FP8
-  model;
-- teacher-target shapes change from width 2,816 and fifteen routers to width 1,536 and twelve
-  routers.
+- checkpoint、resume、10M milestone、TensorBoard purge、metric history 和 signal behavior 保留；
+- OOB prompt construction、template parity、EOG stopping、context exhaustion 和精确 token cap
+  保留；
+- structured-stream validation、packing、sequence isolation、exact-budget masking 和有序并行读取
+  保留；
+- FP8 target quantization，以及 Parquet publication、hashing、prefetch ordering 和 corruption
+  detection 保留；
+- optimizer exclusion、token-weighted accumulation、scheduler、MSE/cosine metrics 和 fatal
+  error propagation 保留；
+- student-model assertion 改为十二个 `[KDA,KDA,KDA,MLA] × 3` block 和十二个 router tap；
+- frozen-vocabulary assertion 从一张 GGUF embedding 改为两张独立冻结 checkpoint table；
+- vLLM assertion 从 upstream v0.26 改为固定 commit 的 InclusionAI fork 和官方 Ling FP8 model；
+- teacher-target shape 从 width 2,816、十五个 router 改为 width 1,536、十二个 router。
 
-The migrated tests are expected to fail against the unchanged top-level source. That red state is
-intentional and becomes the executable contract for the source migration. Tests must fail for
-specific missing Ling behavior; import errors, missing fixtures, and silent skips do not qualify.
+迁移后的测试预期会在未修改的顶层源码上失败。这个 red state 是下一阶段源码迁移的
+executable contract。测试必须因为缺少明确的 Ling behavior 而失败；import error、fixture
+缺失和 silent skip 都不算有效的 red test。
 
-## Verification for the cleanup stage
+## 清理阶段验收标准
 
-The cleanup stage is complete only when all of the following are true:
+满足以下全部条件后，清理阶段才算完成：
 
-1. `docs/` contains only this file.
-2. `artifacts/project01/` is absent.
-3. Only the canonical Ling Phase 1 config remains.
-4. The seven retired test files and all Python bytecode caches are absent.
-5. The nineteen retained test files still encode their reusable behavior and contain no llama.cpp,
-   GGUF teacher, Gemma tokenizer, 15-block, width-2,816, or teacher-layer-30 contract.
-6. Git changes in this stage touch only `docs/`, `artifacts/`, `configs/`, and `tests/`.
-7. Running the retained tests produces explicit Ling-contract failures attributable to unchanged
-   source. Unexpected passes, collection errors, skips caused by missing fixtures, and fallback are
-   fatal.
+1. `docs/` 只包含本文档。
+2. `artifacts/project01/` 已不存在。
+3. config 只剩 canonical Ling Phase 1 config。
+4. 七个退役测试文件和全部 Python bytecode cache 已不存在。
+5. 十九个保留测试文件仍覆盖公共行为，并且不含 llama.cpp、GGUF teacher、Gemma tokenizer、
+   15-block、width-2,816 或 teacher-layer-30 contract。
+6. 本阶段 Git 变更只涉及 `docs/`、`artifacts/`、`configs/` 和 `tests/`。
+7. 运行保留测试后，只允许出现由未迁移源码导致的明确 Ling-contract failure。
+   unexpected pass、collection error、fixture 缺失导致的 skip 和 fallback 均为 fatal。
