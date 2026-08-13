@@ -350,32 +350,18 @@ class SchedulerAndMetricTests(unittest.TestCase):
         self.assertEqual(row["router_teacher_layer_24_mse"], 12.0)
         self.assertAlmostEqual(row["router_teacher_layer_24_cosine_similarity"], 0.88)
         self.assertNotIn("router_teacher_layer_26_mse", row)
-        for retired in ("output_kd", "teacher_entropy", "student_entropy", "top1_agreement"):
+        for retired in (
+            "output" + "_kd",
+            "teacher_entropy",
+            "student_entropy",
+            "top1_agreement",
+        ):
             self.assertNotIn(retired, row)
 
 
 class TeacherTargetBoundaryTests(unittest.TestCase):
     def test_collector_requests_twelve_router_inputs_and_t24_prefinal_output(self) -> None:
-        module_path = Path(train_project01_student.__file__)
-        tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
-        collector_node = next(
-            node
-            for node in tree.body
-            if isinstance(node, ast.FunctionDef) and node.name == "collect_teacher_targets"
-        )
-        collector_widths = {
-            node.value
-            for node in ast.walk(collector_node)
-            if isinstance(node, ast.Constant)
-            and type(node.value) is int
-            and node.value >= 1_024
-        }
-        self.assertEqual(
-            len(collector_widths),
-            1,
-            f"collector must use one explicit teacher width, got {collector_widths!r}",
-        )
-        collector_width = next(iter(collector_widths))
+        allocated_target_widths: set[int] = set()
 
         class CudaLikeCpuDevice:
             type = "cuda"
@@ -398,6 +384,7 @@ class TeacherTargetBoundaryTests(unittest.TestCase):
                 self.calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
                 self.router_inputs: dict[int, torch.Tensor] = {}
                 self.prefinal_outputs: dict[int, torch.Tensor] = {}
+                self.final_output: torch.Tensor | None = None
 
             def distillation_chunks_for_packed_batch(
                 self,
@@ -413,16 +400,26 @@ class TeacherTargetBoundaryTests(unittest.TestCase):
                     (tuple(router_input_layer_numbers), tuple(hidden_layer_numbers))
                 )
                 self.assert_chunk_size = chunk_size
-                base = torch.arange(
-                    tokens.numel() * collector_width,
+                if len(allocated_target_widths) != 1:
+                    raise AssertionError(
+                        "collector must allocate exactly one teacher target width before "
+                        f"requesting chunks, got {allocated_target_widths!r}"
+                    )
+                collector_width = next(iter(allocated_target_widths))
+                base = torch.linspace(
+                    -0.75,
+                    0.75,
+                    steps=tokens.numel() * collector_width,
                     dtype=torch.float32,
                 ).reshape(1, tokens.numel(), collector_width)
                 router_inputs = {
-                    layer: base + float(layer) for layer in router_input_layer_numbers
+                    layer: base + float(layer) / 100.0
+                    for layer in router_input_layer_numbers
                 }
-                final_output = base + 100.0
+                final_output = 1.5 - base / 2.0
                 self.router_inputs = router_inputs
                 self.prefinal_outputs[hidden_layer_numbers[0]] = final_output
+                self.final_output = final_output
                 yield 0, tokens.numel(), SimpleNamespace(
                     hidden_states={hidden_layer_numbers[0]: final_output},
                     router_inputs=router_inputs,
@@ -442,6 +439,9 @@ class TeacherTargetBoundaryTests(unittest.TestCase):
         real_zeros, real_ones = torch.zeros, torch.ones
 
         def cpu_zeros(*args, **kwargs):
+            shape = args[0]
+            if len(shape) == 2 and shape[1] >= 1_024:
+                allocated_target_widths.add(shape[1])
             return real_zeros(*args, **{**kwargs, "device": "cpu"})
 
         def cpu_ones(*args, **kwargs):
@@ -477,8 +477,10 @@ class TeacherTargetBoundaryTests(unittest.TestCase):
             problems.append(
                 f"collector requests are {teacher.calls!r}, expected {expected_calls!r}"
             )
-        if collector_width != 1_536:
-            problems.append(f"collector width is {collector_width}, expected 1536")
+        if allocated_target_widths != {1_536}:
+            problems.append(
+                f"collector target widths are {allocated_target_widths!r}, expected {{1536}}"
+            )
         layer24_router_input = teacher.router_inputs.get(24)
         layer24_prefinal_output = teacher.prefinal_outputs.get(24)
         if layer24_router_input is None or layer24_prefinal_output is None:
@@ -494,6 +496,54 @@ class TeacherTargetBoundaryTests(unittest.TestCase):
             problems.append(
                 f"collected final-output shape is {tuple(targets.final_output.shape)!r}"
             )
+        returned_router24 = targets.router_inputs.get(24)
+        if returned_router24 is None or layer24_router_input is None:
+            problems.append("collector returned no decodable teacher layer-24 router target")
+        else:
+            decoded_router24 = returned_router24.to_fp32()
+            try:
+                torch.testing.assert_close(
+                    decoded_router24,
+                    layer24_router_input.squeeze(0),
+                    rtol=0.08,
+                    atol=0.02,
+                )
+            except AssertionError as error:
+                problems.append(
+                    f"returned layer-24 router values mismatch fake tape-out: {error}"
+                )
+
+        if teacher.final_output is None:
+            problems.append("fake teacher produced no pre-final output oracle")
+        else:
+            decoded_final = targets.final_output.to_fp32()
+            expected_final = teacher.final_output.squeeze(0)
+            try:
+                torch.testing.assert_close(
+                    decoded_final,
+                    expected_final,
+                    rtol=0.08,
+                    atol=0.02,
+                )
+            except AssertionError as error:
+                problems.append(
+                    f"returned final values mismatch fake pre-final tape-out: {error}"
+                )
+            if returned_router24 is not None:
+                decoded_router24 = returned_router24.to_fp32()
+                try:
+                    torch.testing.assert_close(
+                        decoded_final,
+                        decoded_router24,
+                        rtol=0.0,
+                        atol=0.0,
+                    )
+                except AssertionError:
+                    pass
+                else:
+                    problems.append(
+                        "collector copied the layer-24 router target into final_output"
+                    )
         if problems:
             self.fail("Ling teacher-target collection mismatch: " + "; ".join(problems))
 
@@ -653,19 +703,61 @@ class StageSourceContractTests(unittest.TestCase):
 
         self.assertEqual(parsed.profile, Path("configs/project01_student_phase1.json"))
 
-    def test_phase1_ast_and_cli_have_no_retired_pipeline(self) -> None:
+    def test_phase1_ast_and_cli_have_no_retired_training_contracts(self) -> None:
         module_path = Path(train_project01_student.__file__)
         tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
-        bound_names: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                bound_names.add(node.name)
-            elif isinstance(node, ast.ImportFrom):
-                bound_names.update(alias.asname or alias.name for alias in node.names)
-            elif isinstance(node, ast.Import):
-                bound_names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        structural_names = {
+            node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
+        }
+        structural_names.update(
+            node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
+        )
+        structural_names.update(
+            node.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        )
+        structural_names.update(
+            node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)
+        )
+        structural_names.update(
+            node.arg
+            for node in ast.walk(tree)
+            if isinstance(node, ast.keyword) and node.arg is not None
+        )
+        structural_names.update(
+            alias.asname or alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+        )
+
+        docstring_nodes = {
+            id(owner.body[0].value)
+            for owner in ast.walk(tree)
+            if isinstance(
+                owner,
+                (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef),
+            )
+            and owner.body
+            and isinstance(owner.body[0], ast.Expr)
+            and isinstance(owner.body[0].value, ast.Constant)
+            and isinstance(owner.body[0].value.value, str)
+        }
+        operational_strings = {
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in docstring_nodes
+        }
 
         retired_api_names = {
+            "load_teacher_" + "pca_bases",
+            "load_selected_" + "teacher_embedding",
+            "teacher_" + "logits_8k",
+            "output" + "_kd",
+            "freeze_prefix_" + "for_tail_retraining",
             "Reasoning" + "TrainingStream",
             "load_" + "deferred" + "_manifest_strict",
             "write_" + "deferred" + "_manifest_atomic",
@@ -676,26 +768,20 @@ class StageSourceContractTests(unittest.TestCase):
             "_PendingTarget" + "Write",
             "_OrderedTargetWriter" + "Pipeline",
         }
-        remaining_api_names = sorted(bound_names & retired_api_names)
+        remaining_api_names = sorted(
+            (structural_names | operational_strings) & retired_api_names
+        )
         if remaining_api_names:
             self.fail(f"retired training APIs remain bound: {remaining_api_names!r}")
 
-        functions = {
-            node.name: node
-            for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        cli_constants = {
-            node.value
-            for node in ast.walk(functions["parse_cli"])
-            if isinstance(node, ast.Constant) and isinstance(node.value, str)
-        }
         retired_cli_constants = {
             "materialize" + "-long",
             "long" + "-distill",
             "--include-" + "deferred" + "-h100-gates",
         }
-        remaining_cli_constants = sorted(cli_constants & retired_cli_constants)
+        remaining_cli_constants = sorted(
+            operational_strings & retired_cli_constants
+        )
         if remaining_cli_constants:
             self.fail(
                 f"retired training CLI branches remain: {remaining_cli_constants!r}"

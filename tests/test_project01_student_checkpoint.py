@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import math
 import tempfile
@@ -14,6 +15,7 @@ from unittest import mock
 
 import torch
 
+import project01_student_checkpoint as student_checkpoint
 from project01_distillation_contract import HIDDEN_OBJECTIVE, ROUTER_TEACHER_LAYERS
 from project01_student_checkpoint import (
     CHECKPOINT_SCHEMA_VERSION,
@@ -259,6 +261,66 @@ def fixture_state() -> CheckpointState:
     )
 
 
+def production_cursor_phases() -> frozenset[str]:
+    module_path = Path(student_checkpoint.__file__)
+    tree = ast.parse(module_path.read_text(encoding="utf-8"), filename=str(module_path))
+    cursor_class = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "TrainingCursor"
+    )
+    validator = next(
+        node
+        for node in cursor_class.body
+        if isinstance(node, ast.FunctionDef) and node.name == "validate"
+    )
+    phase_comparators = [
+        comparator
+        for node in ast.walk(validator)
+        if isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Attribute)
+        and isinstance(node.left.value, ast.Name)
+        and node.left.value.id == "self"
+        and node.left.attr == "phase"
+        and len(node.ops) == 1
+        and isinstance(node.ops[0], (ast.Eq, ast.NotEq, ast.In, ast.NotIn))
+        for comparator in node.comparators
+        if isinstance(comparator, (ast.Constant, ast.Set, ast.Tuple, ast.List))
+    ]
+    if len(phase_comparators) != 1:
+        raise AssertionError(
+            "production TrainingCursor.validate must expose one explicit phase contract, "
+            f"found {len(phase_comparators)}"
+        )
+    comparator = phase_comparators[0]
+    elements = (
+        comparator.elts
+        if isinstance(comparator, (ast.Set, ast.Tuple, ast.List))
+        else [comparator]
+    )
+    values = {
+        element.value
+        for element in elements
+        if isinstance(element, ast.Constant) and isinstance(element.value, str)
+    }
+    if len(values) != len(elements):
+        raise AssertionError("production cursor phases must be explicit string literals")
+    return frozenset(values)
+
+
+def production_cursor_for_exposed_phase(phase: str) -> TrainingCursor:
+    values: dict[str, object] = {
+        "phase": phase,
+        "global_eligible_tokens": 12,
+        "phase_eligible_tokens": 12,
+        "structured_physical_row": 7,
+    }
+    for field in dataclasses.fields(TrainingCursor):
+        if field.name not in values:
+            values[field.name] = -1
+    return TrainingCursor(**values)
+
+
 class CheckpointTests(unittest.TestCase):
     def test_checkpoint_schema_is_strict_ling_phase1_generation(self) -> None:
         self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 6)
@@ -272,36 +334,67 @@ class CheckpointTests(unittest.TestCase):
             ),
         )
 
-    def test_ling_phase1_checkpoint_profile_is_valid(self) -> None:
-        state = fixture_state()
+    def test_production_ling_phase1_cursor_and_profile_are_valid(self) -> None:
+        try:
+            cursor = TrainingCursor(
+                phase="phase1",
+                global_eligible_tokens=12,
+                phase_eligible_tokens=12,
+                structured_physical_row=7,
+            )
+        except TypeError as error:
+            self.fail(
+                "production TrainingCursor cannot construct the exact Ling Phase 1 "
+                f"cursor schema: {error}"
+            )
+        try:
+            cursor.validate()
+        except ValueError as error:
+            self.fail(f"production TrainingCursor rejected phase1: {error}")
+
+        state = CheckpointState(
+            **{
+                **fixture_state().__dict__,
+                "cursor": cursor,
+            }
+        )
         try:
             state.validate()
         except ValueError as error:
             self.fail(f"production checkpoint rejected ling_phase1: {error}")
 
-    def test_production_checkpoint_rejects_retired_phase(self) -> None:
-        cursor_kwargs: dict[str, object] = {
-            "phase": "short" + "_structured",
-            "global_eligible_tokens": 12,
-            "phase_eligible_tokens": 12,
-            "structured_physical_row": 7,
-        }
-        cursor_fields = tuple(field.name for field in dataclasses.fields(TrainingCursor))
-        for extra_field in cursor_fields[len(cursor_kwargs) :]:
-            cursor_kwargs[extra_field] = -1
-        retired_cursor = TrainingCursor(**cursor_kwargs)
-        with self.assertRaisesRegex(ValueError, "phase"):
-            retired_cursor.validate()
-
-    def test_production_checkpoint_rejects_retired_profile(self) -> None:
-        retired_profile = CheckpointState(
-            **{
-                **fixture_state().__dict__,
-                "profile_name": "local" + "_100m",
-            }
+    def test_production_checkpoint_accepts_only_phase1(self) -> None:
+        exposed_phases = production_cursor_phases()
+        retired_phases = sorted(exposed_phases - {"phase1"})
+        for phase in retired_phases:
+            with self.subTest(retired_phase=phase):
+                cursor = production_cursor_for_exposed_phase(phase)
+                with self.assertRaisesRegex(ValueError, "phase"):
+                    cursor.validate()
+        self.assertEqual(
+            exposed_phases,
+            frozenset({"phase1"}),
+            "production TrainingCursor must expose phase1 as its only allowed phase",
         )
-        with self.assertRaisesRegex(ValueError, "profile"):
-            retired_profile.validate()
+
+    def test_production_checkpoint_accepts_only_ling_phase1_profile(self) -> None:
+        exposed_profiles = frozenset(student_checkpoint.FIXED_PROFILES)
+        retired_profiles = sorted(exposed_profiles - {LING_PROFILE_NAME})
+        for profile in retired_profiles:
+            with self.subTest(retired_profile=profile):
+                retired_profile = CheckpointState(
+                    **{
+                        **fixture_state().__dict__,
+                        "profile_name": profile,
+                    }
+                )
+                with self.assertRaisesRegex(ValueError, "profile"):
+                    retired_profile.validate()
+        self.assertEqual(
+            exposed_profiles,
+            frozenset({LING_PROFILE_NAME}),
+            "production checkpoint must expose ling_phase1 as its only profile",
+        )
 
     def test_checkpoint_provenance_requires_exact_ling_revisions(self) -> None:
         state = fixture_state()
