@@ -32,6 +32,24 @@ from project01_student_checkpoint import (
 
 LING_ROUTER_TEACHER_LAYERS = tuple(range(2, 25, 2))
 LING_PROFILE_NAME = "ling_phase1"
+KNOWN_RETIRED_PHASES = frozenset(
+    {
+        "short_structured",
+        "short_complete",
+        "long_reasoning",
+        "long_complete",
+    }
+)
+KNOWN_RETIRED_PROFILES = frozenset(
+    {
+        "unified_phase1",
+        "local_100m",
+        "server_350m",
+        "full_10b",
+    }
+)
+UNKNOWN_PHASES = frozenset({"unknown_phase", "phase_after_phase1"})
+UNKNOWN_PROFILES = frozenset({"unknown_profile", "ling_phase1_preview"})
 LING_TEACHER_MODEL_REVISION = "94219734724fb6be94c2d5574333b499cf8cb632"
 LING_RUNTIME_COMMIT = "92c1041123ddd8b40ae6faf7eafabac71a4c0b34"
 PHASE1_ELIGIBLE_TOKEN_BUDGET = 1_870_000_000
@@ -308,7 +326,7 @@ def production_cursor_phases() -> frozenset[str]:
     return frozenset(values)
 
 
-def production_cursor_for_exposed_phase(phase: str) -> TrainingCursor:
+def production_cursor_for_phase(phase: str) -> TrainingCursor:
     values: dict[str, object] = {
         "phase": phase,
         "global_eligible_tokens": 12,
@@ -334,7 +352,7 @@ class CheckpointTests(unittest.TestCase):
             ),
         )
 
-    def test_production_ling_phase1_cursor_and_profile_are_valid(self) -> None:
+    def test_production_phase1_cursor_is_valid(self) -> None:
         try:
             cursor = TrainingCursor(
                 phase="phase1",
@@ -352,25 +370,22 @@ class CheckpointTests(unittest.TestCase):
         except ValueError as error:
             self.fail(f"production TrainingCursor rejected phase1: {error}")
 
-        state = CheckpointState(
-            **{
-                **fixture_state().__dict__,
-                "cursor": cursor,
-            }
-        )
+    def test_production_ling_phase1_profile_is_valid(self) -> None:
+        state = fixture_state()
         try:
             state.validate()
         except ValueError as error:
             self.fail(f"production checkpoint rejected ling_phase1: {error}")
 
     def test_production_checkpoint_accepts_only_phase1(self) -> None:
-        exposed_phases = production_cursor_phases()
-        retired_phases = sorted(exposed_phases - {"phase1"})
-        for phase in retired_phases:
-            with self.subTest(retired_phase=phase):
-                cursor = production_cursor_for_exposed_phase(phase)
+        rejected_phases = KNOWN_RETIRED_PHASES | UNKNOWN_PHASES
+        for phase in sorted(rejected_phases):
+            with self.subTest(rejected_phase=phase):
+                cursor = production_cursor_for_phase(phase)
                 with self.assertRaisesRegex(ValueError, "phase"):
                     cursor.validate()
+
+        exposed_phases = production_cursor_phases()
         self.assertEqual(
             exposed_phases,
             frozenset({"phase1"}),
@@ -378,18 +393,19 @@ class CheckpointTests(unittest.TestCase):
         )
 
     def test_production_checkpoint_accepts_only_ling_phase1_profile(self) -> None:
-        exposed_profiles = frozenset(student_checkpoint.FIXED_PROFILES)
-        retired_profiles = sorted(exposed_profiles - {LING_PROFILE_NAME})
-        for profile in retired_profiles:
-            with self.subTest(retired_profile=profile):
-                retired_profile = CheckpointState(
+        rejected_profiles = KNOWN_RETIRED_PROFILES | UNKNOWN_PROFILES
+        for profile in sorted(rejected_profiles):
+            with self.subTest(rejected_profile=profile):
+                rejected_state = CheckpointState(
                     **{
                         **fixture_state().__dict__,
                         "profile_name": profile,
                     }
                 )
                 with self.assertRaisesRegex(ValueError, "profile"):
-                    retired_profile.validate()
+                    rejected_state.validate()
+
+        exposed_profiles = frozenset(student_checkpoint.FIXED_PROFILES)
         self.assertEqual(
             exposed_profiles,
             frozenset({LING_PROFILE_NAME}),
