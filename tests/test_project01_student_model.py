@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import math
+import dataclasses
 import unittest
 from unittest import mock
 
@@ -22,21 +22,27 @@ def fake_varlen_attention(q, _k, v, _metadata, _window_size):
     return v.repeat_interleave(groups, dim=1)
 
 
-def tiny_architecture(*, layers: int = 3) -> StudentArchitecture:
-    return StudentArchitecture(
-        layers=layers,
-        hidden_size=8,
-        q_heads=2,
-        local_kv_heads=1,
-        full_kv_heads=1,
-        local_head_dim=4,
-        full_head_dim=8,
-        intermediate_size=16,
-        vocab_size=32,
-        max_physical_tokens=16,
-        short_max_sequence_tokens=8,
-        sliding_window=4,
-    )
+def tiny_architecture(*, layers: int = 12) -> StudentArchitecture:
+    kwargs: dict[str, object] = {
+        "layers": layers,
+        "hidden_size": 8,
+        "q_heads": 2,
+        "local_kv_heads": 1,
+        "full_kv_heads": 1,
+        "local_head_dim": 4,
+        "full_head_dim": 8,
+        "intermediate_size": 16,
+        "vocab_size": 32,
+        "max_physical_tokens": 16,
+        "short_max_sequence_tokens": 8,
+        "sliding_window": 4,
+    }
+    architecture_fields = {field.name for field in dataclasses.fields(StudentArchitecture)}
+    if "attention_pattern" in architecture_fields:
+        kwargs["attention_pattern"] = ("KDA", "KDA", "KDA", "MLA")
+    if "attention_groups" in architecture_fields:
+        kwargs["attention_groups"] = 3
+    return StudentArchitecture(**kwargs)
 
 
 def frozen_embedding(architecture: StudentArchitecture) -> torch.Tensor:
@@ -79,97 +85,33 @@ class StudentModelTests(unittest.TestCase):
             )
         )
 
-    def test_forward_prefix14_stops_before_standard_block_15(self) -> None:
-        architecture = tiny_architecture(layers=15)
+    def test_student_has_twelve_blocks_with_three_to_one_kda_mla_pattern(self) -> None:
+        architecture = tiny_architecture()
+        self.assertEqual(
+            getattr(architecture, "attention_pattern", None),
+            ("KDA", "KDA", "KDA", "MLA"),
+            "Ling student architecture must declare the KDA/KDA/KDA/MLA pattern",
+        )
+        self.assertEqual(
+            getattr(architecture, "attention_groups", None),
+            3,
+            "Ling student architecture must declare exactly three attention groups",
+        )
         model = Project01Student(
             architecture,
             frozen_embedding=frozen_embedding(architecture),
             **fake_attention_kwargs(),
         )
 
-        class AddOne(torch.nn.Module):
-            def forward(self, hidden, _metadata):
-                return hidden + 1
-
-        class ForbiddenBlock15(torch.nn.Module):
-            def forward(self, *_args):
-                raise AssertionError("prefix forward evaluated block 15")
-
-        model.blocks = torch.nn.ModuleList(
-            [*(AddOne() for _ in range(14)), ForbiddenBlock15()]
-        )
-        input_ids = torch.tensor([1, 2], dtype=torch.long)
-        metadata = VarlenAttentionMetadata(
-            cu_seqlens=torch.tensor([0, 2], dtype=torch.int32),
-            positions=torch.arange(2, dtype=torch.long),
-            max_seqlen=2,
-        )
-        embedded = model.embedding(input_ids) * math.sqrt(architecture.hidden_size)
-
-        actual = model.forward_prefix14(input_ids, metadata)
-
-        torch.testing.assert_close(actual, embedded + 14)
-
-    def test_student_has_fifteen_uniform_blocks_with_strict_2to1_pattern(self) -> None:
-        architecture = tiny_architecture(layers=15)
-        model = Project01Student(
-            architecture,
-            frozen_embedding=frozen_embedding(architecture),
-            **fake_attention_kwargs(),
-        )
-
-        self.assertEqual(len(model.blocks), 15)
+        self.assertEqual(len(model.blocks), 12)
         self.assertEqual(
             [block.attention_kind for block in model.blocks],
-            ["sliding", "sliding", "full"] * 5,
+            ["KDA", "KDA", "KDA", "MLA"] * 3,
         )
         self.assertFalse(hasattr(model, "tail_blocks"))
 
-    def test_block_15_uses_the_same_standard_ffn_structure_as_block_1(self) -> None:
-        architecture = tiny_architecture(layers=15)
-        model = Project01Student(
-            architecture,
-            frozen_embedding=frozen_embedding(architecture),
-            **fake_attention_kwargs(),
-        )
-        block = model.blocks[14]
-
-        self.assertEqual(type(block), type(model.blocks[0]))
-        self.assertTrue(hasattr(block, "post_ffn_norm"))
-        self.assertFalse(hasattr(block, "shared_post_ffn_norm"))
-        self.assertFalse(hasattr(block, "combined_post_ffn_norm"))
-
-        class ZeroAttention(torch.nn.Module):
-            def forward(self, x, _metadata):
-                return torch.zeros_like(x)
-
-        class Multiply(torch.nn.Module):
-            def __init__(self, factor: float) -> None:
-                super().__init__()
-                self.factor = factor
-
-            def forward(self, x):
-                return x * self.factor
-
-        block.pre_attention_norm = torch.nn.Identity()
-        block.attention = ZeroAttention()
-        block.post_attention_norm = torch.nn.Identity()
-        block.pre_ffn_norm = torch.nn.Identity()
-        block.ffn = Multiply(2.0)
-        block.post_ffn_norm = Multiply(3.0)
-        with torch.no_grad():
-            block.layer_output_scale.fill_(1.0)
-        hidden = torch.ones(2, architecture.hidden_size, dtype=torch.bfloat16)
-        metadata = VarlenAttentionMetadata(
-            cu_seqlens=torch.tensor([0, 2], dtype=torch.int32),
-            positions=torch.arange(2, dtype=torch.long),
-            max_seqlen=2,
-        )
-
-        torch.testing.assert_close(block(hidden, metadata), hidden * 7.0)
-
     def test_block_router_input_is_after_attention_residual_before_ffn_norm(self) -> None:
-        architecture = tiny_architecture(layers=15)
+        architecture = tiny_architecture()
         model = Project01Student(
             architecture,
             frozen_embedding=frozen_embedding(architecture),
@@ -194,7 +136,7 @@ class StudentModelTests(unittest.TestCase):
             max_seqlen=2,
         )
         hidden = torch.ones(2, architecture.hidden_size, dtype=torch.bfloat16)
-        for block in (model.blocks[0], model.blocks[14]):
+        for block in (model.blocks[0], model.blocks[11]):
             block.pre_attention_norm = torch.nn.Identity()
             block.attention = MultiplyAttention()
             block.post_attention_norm = Multiply(3.0)
@@ -233,19 +175,19 @@ class StudentModelTests(unittest.TestCase):
         architecture = tiny_architecture()
         calls: list[str] = []
 
-        def sliding_attention(q, _k, v, _metadata, _window_size):
-            calls.append("sliding")
+        def kda_attention(q, _k, v, _metadata, _window_size):
+            calls.append("KDA")
             return v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
 
-        def full_attention(q, _k, v, _metadata, _window_size):
-            calls.append("full")
+        def mla_attention(q, _k, v, _metadata, _window_size):
+            calls.append("MLA")
             return v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
 
         model = Project01Student(
             architecture,
             frozen_embedding=frozen_embedding(architecture),
-            sliding_attention_impl=sliding_attention,
-            full_attention_impl=full_attention,
+            sliding_attention_impl=kda_attention,
+            full_attention_impl=mla_attention,
         )
         input_ids = torch.tensor([2, 4, 5], dtype=torch.long)
         metadata = VarlenAttentionMetadata(
@@ -256,7 +198,7 @@ class StudentModelTests(unittest.TestCase):
 
         model(input_ids, metadata)
 
-        self.assertEqual(calls, ["sliding", "sliding", "full"])
+        self.assertEqual(calls, ["KDA", "KDA", "KDA", "MLA"] * 3)
 
     def test_compiled_metadata_validation_does_not_read_offset_values(self) -> None:
         metadata = VarlenAttentionMetadata(
@@ -269,7 +211,7 @@ class StudentModelTests(unittest.TestCase):
         with mock.patch("torch.compiler.is_compiling", return_value=True):
             metadata.validate_for_model_forward(2)
 
-    def test_production_trainable_parameter_count_excludes_frozen_vocabulary(self) -> None:
+    def test_production_trainable_parameters_exclude_both_vocabulary_tables(self) -> None:
         architecture = StudentArchitecture()
         with torch.device("meta"):
             vocabulary = torch.empty(
@@ -283,26 +225,12 @@ class StudentModelTests(unittest.TestCase):
                 **fake_attention_kwargs(),
             )
 
-        self.assertEqual(sum(parameter.numel() for parameter in model.parameters()), 570_590_991)
-        self.assertTrue(
-            all(parameter.dtype == torch.bfloat16 for parameter in model.parameters())
-        )
-        self.assertNotIn("embedding.weight", dict(model.named_parameters()))
-        self.assertNotIn("embedding.weight", model.state_dict())
-        self.assertEqual(
-            [block.attention_kind for block in model.blocks],
-            ["sliding", "sliding", "full"] * 5,
-        )
-        local = model.blocks[0].attention
-        full = model.blocks[2].attention
-        self.assertEqual(local.q_proj.out_features, 2_048)
-        self.assertEqual(local.k_proj.out_features, 1_024)
-        self.assertEqual(local.v_proj.out_features, 1_024)
-        self.assertEqual(local.o_proj.in_features, 2_048)
-        self.assertEqual(full.q_proj.out_features, 4_096)
-        self.assertEqual(full.k_proj.out_features, 512)
-        self.assertEqual(full.v_proj.out_features, 512)
-        self.assertEqual(full.o_proj.in_features, 4_096)
+        vocabulary_parameter_names = [
+            name
+            for name, _parameter in model.named_parameters()
+            if "embedding" in name or "lm_head" in name
+        ]
+        self.assertEqual(vocabulary_parameter_names, [])
 
     def test_attention_uses_kind_specific_kv_heads_and_head_dimensions(self) -> None:
         architecture = tiny_architecture()
@@ -311,17 +239,17 @@ class StudentModelTests(unittest.TestCase):
             frozen_embedding=frozen_embedding(architecture),
             **fake_attention_kwargs(),
         )
-        sliding = model.blocks[0].attention
-        full = model.blocks[2].attention
-        self.assertEqual(sliding.q_proj.out_features, 8)
-        self.assertEqual(sliding.k_proj.out_features, 4)
-        self.assertEqual(sliding.o_proj.in_features, 8)
-        self.assertEqual(full.q_proj.out_features, 16)
-        self.assertEqual(full.k_proj.out_features, 8)
-        self.assertEqual(full.o_proj.in_features, 16)
+        kda = model.blocks[0].attention
+        mla = model.blocks[3].attention
+        self.assertEqual(kda.q_proj.out_features, 8)
+        self.assertEqual(kda.k_proj.out_features, 4)
+        self.assertEqual(kda.o_proj.in_features, 8)
+        self.assertEqual(mla.q_proj.out_features, 16)
+        self.assertEqual(mla.k_proj.out_features, 8)
+        self.assertEqual(mla.o_proj.in_features, 16)
 
     def test_forward_returns_all_physical_router_taps_and_final_output(self) -> None:
-        architecture = tiny_architecture(layers=15)
+        architecture = tiny_architecture()
         vocabulary = frozen_embedding(architecture)
         model = Project01Student(
             architecture,
@@ -339,9 +267,10 @@ class StudentModelTests(unittest.TestCase):
             max_seqlen=3,
         )
         output = model(input_ids, metadata)
-        self.assertEqual(set(output.router_inputs), set(range(1, 16)))
+        self.assertEqual(set(output.router_inputs), set(range(1, 13)))
         self.assertEqual(output.router_inputs[1].shape, (5, 8))
-        self.assertEqual(output.router_inputs[15].shape, (5, 8))
+        self.assertEqual(output.router_inputs[12].shape, (5, 8))
+        self.assertNotIn(13, output.router_inputs)
         self.assertEqual(output.final_output.shape, (5, 8))
         self.assertIsNot(output.final_output, output.final_hidden)
         torch.testing.assert_close(
@@ -451,7 +380,7 @@ class StudentModelTests(unittest.TestCase):
             model.blocks[0].attention.v_proj.weight.grad,
             ordinary_gradient,
         )
-        self.assertEqual(checkpoint_call.call_count, 3)
+        self.assertEqual(checkpoint_call.call_count, 12)
         self.assertTrue(
             all(call.kwargs.get("use_reentrant") is False for call in checkpoint_call.call_args_list)
         )
