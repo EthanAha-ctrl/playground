@@ -15,9 +15,11 @@ import torch
 
 import project01_teacher_target_parquet as target_parquet
 
+from project01_distillation_contract import ROUTER_TEACHER_LAYERS
 from project01_teacher_target_fp8 import quantize_teacher_target_fp8
 from project01_teacher_target_parquet import (
     TARGET_CODEC,
+    TARGET_SHARD_SCHEMA_VERSION,
     LongTeacherTargetRecord,
     TeacherTargetManifest,
     load_teacher_target_manifest_strict,
@@ -27,28 +29,37 @@ from project01_teacher_target_parquet import (
 )
 
 
-TEACHER_LAYERS = tuple(range(2, 31, 2))
-
-
 def fixture_record() -> LongTeacherTargetRecord:
     token_count = 3
-    hidden = {
+    router_inputs = {
         layer: quantize_teacher_target_fp8(
             torch.arange(token_count * 2816, dtype=torch.float32).reshape(token_count, 2816)
             * (layer / 1000.0)
         )
-        for layer in TEACHER_LAYERS
+        for layer in ROUTER_TEACHER_LAYERS
     }
+    final_output = quantize_teacher_target_fp8(
+        torch.arange(token_count * 2816, dtype=torch.float32).reshape(token_count, 2816)
+        * 0.031
+    )
     return LongTeacherTargetRecord(
         physical_row_index=17,
         token_ids=torch.tensor([2, 4, 5], dtype=torch.int32),
         valid_loss_mask=torch.tensor([True, True, False]),
         eligible_mask=torch.tensor([True, True, True]),
-        hidden=hidden,
+        router_inputs=router_inputs,
+        final_output=final_output,
     )
 
 
 class TeacherTargetParquetTests(unittest.TestCase):
+    def test_schema_identifies_router15_plus_final1_contract(self) -> None:
+        self.assertEqual(TARGET_SHARD_SCHEMA_VERSION, 4)
+        self.assertEqual(
+            TARGET_CODEC,
+            "scaled_fp8_e4m3fn_bf16_per_row_router15_final1_2816_v4",
+        )
+
     def test_record_offload_owns_detached_cpu_tensor_copies(self) -> None:
         source = fixture_record()
         offloaded = target_parquet.offload_teacher_target_record_to_cpu(source)
@@ -59,12 +70,14 @@ class TeacherTargetParquetTests(unittest.TestCase):
             offloaded.eligible_mask,
             *(
                 tensor
-                for layer in TEACHER_LAYERS
+                for layer in ROUTER_TEACHER_LAYERS
                 for tensor in (
-                    offloaded.hidden[layer].values,
-                    offloaded.hidden[layer].scales,
+                    offloaded.router_inputs[layer].values,
+                    offloaded.router_inputs[layer].scales,
                 )
             ),
+            offloaded.final_output.values,
+            offloaded.final_output.scales,
         ]
         self.assertTrue(all(tensor.device.type == "cpu" for tensor in tensors))
         self.assertTrue(all(not tensor.requires_grad for tensor in tensors))
@@ -195,19 +208,31 @@ class TeacherTargetParquetTests(unittest.TestCase):
             self.assertTrue(torch.equal(actual.token_ids, expected.token_ids))
             self.assertTrue(torch.equal(actual.valid_loss_mask, expected.valid_loss_mask))
             self.assertTrue(torch.equal(actual.eligible_mask, expected.eligible_mask))
-            for layer in TEACHER_LAYERS:
+            for layer in ROUTER_TEACHER_LAYERS:
                 self.assertTrue(
                     torch.equal(
-                        actual.hidden[layer].values.view(torch.uint8),
-                        expected.hidden[layer].values.view(torch.uint8),
+                        actual.router_inputs[layer].values.view(torch.uint8),
+                        expected.router_inputs[layer].values.view(torch.uint8),
                     )
                 )
                 self.assertTrue(
                     torch.equal(
-                        actual.hidden[layer].scales.view(torch.uint8),
-                        expected.hidden[layer].scales.view(torch.uint8),
+                        actual.router_inputs[layer].scales.view(torch.uint8),
+                        expected.router_inputs[layer].scales.view(torch.uint8),
                     )
                 )
+            self.assertTrue(
+                torch.equal(
+                    actual.final_output.values.view(torch.uint8),
+                    expected.final_output.values.view(torch.uint8),
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    actual.final_output.scales.view(torch.uint8),
+                    expected.final_output.scales.view(torch.uint8),
+                )
+            )
 
     def test_file_is_one_uncompressed_nondictionary_row_group_with_literal_schema(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

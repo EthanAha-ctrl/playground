@@ -23,7 +23,7 @@ from project01_student_data import (
     pack_static_student_bucket,
     pack_student_batch,
 )
-from project01_student_loss import chunked_project01_hidden_alignment
+from project01_student_loss import chunked_project01_alignment
 from project01_frozen_vocabulary import (
     load_frozen_teacher_embedding,
     load_frozen_teacher_final_norm,
@@ -73,7 +73,8 @@ def _student_backward(
     student,
     compiled,
     batch,
-    teacher_hidden,
+    teacher_router_inputs,
+    teacher_final_output,
     valid_mask,
     eligible_positions: int,
 ):
@@ -97,9 +98,11 @@ def _student_backward(
     if output.logits is not None:
         raise RuntimeError("CUDA gate student constructed forbidden full logits")
     real_tokens = valid_mask.numel()
-    loss = chunked_project01_hidden_alignment(
-        teacher_hidden,
-        {layer: value[:real_tokens] for layer, value in output.layer_hidden.items()},
+    loss = chunked_project01_alignment(
+        teacher_router_inputs,
+        {block: value[:real_tokens] for block, value in output.router_inputs.items()},
+        teacher_final_output,
+        output.final_output[:real_tokens],
         valid_mask,
         chunk_size=2_048,
         checkpoint_chunks=True,
@@ -233,7 +236,8 @@ def run_short(config_path: Path, workspace: Path) -> dict[str, object]:
             student,
             compiled,
             cuda_batch,
-            targets.hidden,
+            targets.router_inputs,
+            targets.final_output,
             cuda_batch.valid_loss_mask,
             batch.eligible_positions,
         )
@@ -309,14 +313,16 @@ def run_materialize(config_path: Path, workspace: Path) -> dict[str, object]:
             token_ids=cuda_batch.student_ids.to(torch.int32),
             valid_loss_mask=cuda_batch.valid_loss_mask,
             eligible_mask=cuda_batch.eligible_mask,
-            hidden=targets.hidden,
+            router_inputs=targets.router_inputs,
+            final_output=targets.final_output,
         )
         record = offload_teacher_target_record_to_cpu(cuda_record)
         record_devices = {
             record.token_ids.device.type,
             record.valid_loss_mask.device.type,
             record.eligible_mask.device.type,
-            *(target.values.device.type for target in record.hidden.values()),
+            *(target.values.device.type for target in record.router_inputs.values()),
+            record.final_output.values.device.type,
         }
         if record_devices != {"cpu"}:
             raise RuntimeError(f"CUDA gate target offload left devices {record_devices}")
@@ -387,7 +393,8 @@ def run_long(config_path: Path, workspace: Path) -> dict[str, object]:
         student,
         compiled,
         batch.to("cuda:0"),
-        dict(record.hidden),
+        dict(record.router_inputs),
+        record.final_output,
         record.valid_loss_mask,
         record.eligible_count,
     )

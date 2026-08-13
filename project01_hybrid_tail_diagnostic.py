@@ -38,9 +38,10 @@ def load_completed_prefix14_strict(
     student: Project01Student,
     checkpoint_state: Mapping[str, torch.Tensor],
 ) -> None:
-    if student.architecture.layers != 15 or len(student.blocks) != 14:
-        raise RuntimeError("completed prefix loading requires exactly 14 prefix blocks")
-    expected_local = student.blocks.state_dict()
+    if student.architecture.layers != 15 or len(student.blocks) != 15:
+        raise RuntimeError("completed prefix loading requires a 15-block student")
+    prefix_blocks = student.blocks[:14]
+    expected_local = prefix_blocks.state_dict()
     expected = {f"blocks.{name}": tensor for name, tensor in expected_local.items()}
     provided_names = set(checkpoint_state)
     missing = sorted(set(expected) - provided_names)
@@ -72,7 +73,7 @@ def load_completed_prefix14_strict(
                 f"{tuple(source.shape)} != {tuple(destination.shape)}"
             )
         prefix_state[full_name.removeprefix("blocks.")] = source
-    student.blocks.load_state_dict(prefix_state, strict=True)
+    prefix_blocks.load_state_dict(prefix_state, strict=True)
 
 
 @torch.inference_mode()

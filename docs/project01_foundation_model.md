@@ -1,10 +1,10 @@
 # Project01 Foundation Model
 
-Date: 2026-08-11
-Status: the legacy 50M experiment is complete; the unified Phase 1 trajectory has not started
+Date: 2026-08-12
+Status: router-boundary objective implemented; no training run has started under this objective
 
 The active detailed contract is `docs/project01_student_distillation_design.md`. The active code
-plan is `docs/project01_full_width_student_implementation_plan.md`. Older 8K-tokenizer, PCA,
+plan is `docs/project01_router_boundary_distillation_implementation_plan.md`. Older 8K-tokenizer, PCA,
 768-hidden, learnable-projector, and output-KD documents and artifacts record completed experiments
 and do not define the next run.
 
@@ -32,9 +32,11 @@ The fixed local GGUF is:
 gemma-4-26B-A4B-it-QAT-Q4_0.gguf
 ```
 
-Teacher hidden extraction points are layers `2,4,...,30`. Layer 30 is the final transformer-block
-output before the model-wide output RMSNorm. The post-output-norm feature is captured separately
-only when inference metrics require it. Teacher target buffers stay on CUDA during the short same-process pass and are
+Teacher router-input extraction points are layers `2,4,...,28,29,30`. Each point is the raw
+`attn_out` residual stream immediately before the layer's FFN normalization and router/shared-FFN
+split. Teacher layer 30's final transformer-block output `l_out-29` is captured as one additional
+target. The post-output-norm feature is captured separately only when inference metrics require it.
+Teacher target buffers stay on CUDA during the short same-process pass and are
 quantized to scaled FP8 E4M3FN with BF16 row scales whenever they leave that process.
 
 ## 3. Tokenizer and vocabulary
@@ -49,14 +51,12 @@ projection. The table is not trainable and is not duplicated inside checkpoints.
 ## 4. Student
 
 ```text
-semantic hidden stages: 15
-physical blocks:        16
+physical blocks:        15
 hidden size:            2816
 Q heads:                16
 local attention:        8 KV heads, head dim 256
 full attention:         2 KV heads, head dim 512
-prefix pattern:         [local, local, full] x 4 + [local, local]
-tail pattern:           [local, full]
+attention pattern:      [local, local, full] x 5
 sliding window:         1024
 FFN:                    2816 -> 2112 -> 2816 gated GELU-tanh
 routed MoE/router:      absent
@@ -64,11 +64,10 @@ local backend:          FlashAttention 2 varlen
 full backend:           xFormers 0.0.35 CUTLASS varlen
 ```
 
-Student semantic stages `1..14` correspond to teacher layers `2,4,...,28`. Semantic stage 15 is a
-two-block tail corresponding to teacher layers `29 → 30`: sliding attention followed by full
-attention. Both tail blocks preserve the teacher shared FFN path's inner and combined-output
-post-RMSNorms. Their routed branches are absent. RoPE, Q/K/V normalization, attention scale,
-RMSNorm/residual order, layer-output scale, embedding scale, and logit softcap follow the teacher.
+Student blocks `1..15` correspond to teacher layers `2,4,...,30` at a strict 2:1 ratio. Every block
+uses the same standard shared-FFN structure and all FFNs remain trainable. RoPE, Q/K/V
+normalization, attention scale, RMSNorm/residual order, layer-output scale, embedding scale, and
+logit softcap follow the teacher.
 The final RMSNorm scale is copied exactly from `output_norm.weight` in the GGUF and frozen.
 
 Local layers use explicit FA2 causal varlen attention. Full layers retain the teacher's 512-wide
@@ -81,50 +80,56 @@ operator; the remaining static student graph stays under `torch.compile` with re
 Approximate size:
 
 ```text
-frozen vocabulary:      738.2M parameters
-student body:            925,829,904 parameters
-complete scalar count:  1,664,027,408
+frozen vocabulary:       738,197,504 parameters
+student body:            873,367,311 parameters
+frozen final RMSNorm:          2,816 parameters
+trainable student:       873,364,495 parameters
+complete scalar count: 1,611,564,815
 ```
 
 ## 5. Distillation loss
 
-Every student layer is compared directly with its teacher layer in 2816-dimensional space:
+All 15 student blocks expose the residual stream after attention post-RMSNorm and residual add,
+before FFN pre-RMSNorm. They map to teacher router inputs `2,4,...,30`. The completed output of
+student block 15 separately maps to teacher layer 30's
+completed block output:
 
 ```python
-mse_i = raw_MSE(student_hidden[i], teacher_hidden[2 * i])
-cosine_i = 1 - cosine_similarity(student_hidden[i], teacher_hidden[2 * i])
-loss_i = 0.5 * mse_i + 0.5 * cosine_i
-total_loss = mean(loss_i for i in range(1, 16))
+alignment = 0.5 * raw_MSE(student, teacher) \
+          + 0.5 * (1 - cosine_similarity(student, teacher))
+router_alignments = [alignment(student_router[i], teacher_router[2 * i]) for i in 1..15]
+final_loss = alignment(student_block_15_output, teacher_layer_30_output)
+total_loss = (sum(router_alignments) + final_loss) / 16
 ```
 
-Both terms use FP32 arithmetic and are averaged over every valid position before the 15 layer means
-are averaged. The raw MSE has no teacher-energy normalization. All real positions participate,
+Every alignment uses FP32 arithmetic and is averaged over every valid position. Each of the 16
+supervision points has equal weight, giving router inputs 15/16 and the final auxiliary 1/16 of
+total loss. The raw MSE has no teacher-energy normalization. All real positions participate,
 including BOS, channel, turn, reasoning, and EOG tokens. Dummy padding and the exact post-budget
 suffix are excluded.
 
 The active objective has no PCA, hidden projector, hidden softmax, output KD, next-token CE, KL, or
-training-time logits. Student semantic layer 15 and teacher layer 30 are compared before their
-model-wide final RMSNorm. Inference then applies the frozen teacher final RMSNorm scale and frozen
-common vocabulary projection.
+training-time logits. Final-output supervision is before model-wide final RMSNorm. Inference then
+applies the frozen teacher final RMSNorm scale and frozen common vocabulary projection.
 
 The verified hybrid diagnostic reused the original teacher layers 29–30 after injecting completed
 student hidden14 at the teacher layer-29 input. The CUDA intervention positive control preserved the
 teacher first token (`818 → 818`), while student hidden14 generated 291 consecutive `<channel|>`
 tokens. That result retired the tail-only repair plan.
 
-The replacement Phase-1 experiment randomly initialized the complete current student body, kept the
-teacher-faithful two-block tail, and trained all 16 physical blocks plus final RMSNorm together. It
+The retired replacement Phase-1 experiment randomly initialized the former tail-expanded student
+body and trained all 16 of its physical blocks plus final RMSNorm together. It
 was deliberately stopped on 2026-08-10 after 29,430,203 eligible tokens. The old trainer had no
-rolling checkpoint, so that run has metrics and TensorBoard history but no recoverable model state.
-Its ignored output directory is `artifacts/project01/student_full_random_mse_cosine_50m/`. The
-subsequent resumable run was stopped at 2,223,817 eligible tokens; its recovery boundary is
-`artifacts/project01/student_full_random_mse_cosine_50m_resumable/checkpoints/short-rolling.pt`.
+rolling checkpoint, so that run has no recoverable model state. The subsequent resumable run was
+stopped at 2,223,817 eligible tokens. All obsolete Project01 student checkpoint and TensorBoard
+directories were deleted when the strict 2:1 router objective was adopted; no old run can resume.
 
 The pre-final-RMSNorm replacement run started from random initialization at token zero using commit
 `78948d8` and completed its legacy 50M budget. Its output directory is
 `artifacts/project01/student_full_random_pre_final_norm_mse_cosine_50m_78948d8/`. Hidden loss uses
 teacher layer 30 and student semantic layer 15 before their final RMSNorm. Inference applies the
-copied, frozen teacher `output_norm.weight` afterward.
+copied, frozen teacher `output_norm.weight` afterward. That completed run used the retired
+15-block-output objective and cannot initialize or resume the router-boundary objective.
 
 ## 6. Data and stages
 
@@ -177,7 +182,7 @@ adds the 131072-token Phase-2/3 gates.
 Phase 1 always uses `configs/project01_student_phase1.json`. The former 50M and 300M boundaries are
 observation or manual-stop points on this one trajectory. Passing `local_100m`, `server_350m`, or
 `full_10b` to `short-distill` terminates before gate or CUDA work. The old configs remain usable
-only with matching legacy checkpoints in the deferred Phase 2/3 paths.
+only as named deferred-stage profiles. Their legacy checkpoints have been deleted.
 
 ## 7. Optimization and precision
 
@@ -231,8 +236,8 @@ There is no automatic checkpoint discovery.
 After each non-final rolling checkpoint is safely published, the resident teacher and student run
 a prefill-only evaluation on fixed prompt IDs `1..10` using structured non-thinking formatting.
 Evaluation runs at every 10M boundary. The final completion evaluation runs before immutable
-`short-complete.pt` publication. Aggregate teacher/student entropy, top-1 agreement, hidden
-MSE/cosine, and all 15 per-layer MSE/cosine values append to
+`short-complete.pt` publication. Aggregate teacher/student entropy, top-1 agreement, equal-point
+MSE/cosine, router-group and final-output metrics, and all 15 router-input MSE/cosine values append to
 `periodic_eval_metrics.jsonl` and the existing training TensorBoard stream at the actual global-token
 step. Resume reconciles this history to the selected checkpoint and completes a missing
 checkpoint-boundary evaluation before reading another training batch. Evaluation failure terminates

@@ -9,7 +9,9 @@ from unittest import mock
 
 import torch
 
+from project01_distillation_contract import HIDDEN_OBJECTIVE, ROUTER_TEACHER_LAYERS
 from project01_student_checkpoint import (
+    CHECKPOINT_SCHEMA_VERSION,
     CheckpointState,
     JsonlMetricWriter,
     TensorBoardMetricWriter,
@@ -20,6 +22,32 @@ from project01_student_checkpoint import (
     save_checkpoint_atomic,
     save_short_rolling_checkpoint_atomic,
 )
+
+
+def alignment_metric_fields() -> dict[str, float]:
+    return {
+        "router_mse": 1.0,
+        "router_cosine_loss": 0.2,
+        "router_cosine_similarity": 0.8,
+        "final_output_mse": 1.5,
+        "final_output_cosine_loss": 0.3,
+        "final_output_cosine_similarity": 0.7,
+        **{
+            f"router_teacher_layer_{layer}_mse": layer / 10
+            for layer in ROUTER_TEACHER_LAYERS
+        },
+        **{
+            f"router_teacher_layer_{layer}_cosine_similarity": 1.0 - layer / 100
+            for layer in ROUTER_TEACHER_LAYERS
+        },
+    }
+
+
+def periodic_alignment_metric_fields() -> dict[str, float]:
+    fields = alignment_metric_fields()
+    fields.pop("router_cosine_loss")
+    fields.pop("final_output_cosine_loss")
+    return fields
 
 
 def fixture_state() -> CheckpointState:
@@ -54,6 +82,9 @@ def fixture_state() -> CheckpointState:
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_checkpoint_schema_is_strict_2to1_generation(self) -> None:
+        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 5)
+
     def test_unified_phase1_checkpoint_profile_is_valid(self) -> None:
         state = fixture_state()
         unified = CheckpointState(
@@ -242,7 +273,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
                     {
                         "step": 1,
                         "phase": "short_structured",
-                        "objective": "full_gemma_hidden_mse_cosine_v1",
+                        "objective": HIDDEN_OBJECTIVE,
                         "global_eligible_tokens": 10,
                         "total_loss": 2.0,
                         "hidden_mse": 2.1,
@@ -264,7 +295,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
         metrics = {
             "step": 7,
             "phase": "short_structured",
-            "objective": "full_gemma_hidden_mse_cosine_v1",
+            "objective": HIDDEN_OBJECTIVE,
             "global_eligible_tokens": 917_504,
             "phase_eligible_tokens": 917_504,
             "physical_tokens": 131_072,
@@ -278,27 +309,32 @@ class UpdateAndMetricsTests(unittest.TestCase):
             "elapsed_seconds": 10.0,
             "gpu_memory_allocated_mib": 800.0,
             "gpu_memory_reserved_mib": 2_400.0,
-            **{f"hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)},
-            **{
-                f"hidden_layer_{layer}_cosine_similarity": 1.0 - layer / 100
-                for layer in range(1, 16)
-            },
+            **alignment_metric_fields(),
         }
         expected = {
             "loss/total": 1.25,
             "loss/hidden_mse": 0.75,
             "loss/hidden_cosine_loss": 0.5,
             "alignment/hidden_cosine_similarity": 0.5,
+            "loss/router_mse": 1.0,
+            "loss/router_cosine_loss": 0.2,
+            "alignment/router_cosine_similarity": 0.8,
+            "loss/final_output_mse": 1.5,
+            "loss/final_output_cosine_loss": 0.3,
+            "alignment/final_output_cosine_similarity": 0.7,
             "optimization/learning_rate": 3e-4,
             "optimization/gradient_norm": 1.5,
             "performance/tokens_per_second": 2_000.0,
             "memory/allocated_mib": 800.0,
             "memory/reserved_mib": 2_400.0,
             "progress/optimizer_step": 7.0,
-            **{f"loss/hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)},
             **{
-                f"alignment/hidden_layer_{layer}_cosine_similarity": 1.0 - layer / 100
-                for layer in range(1, 16)
+                f"loss/router_teacher_layer_{layer}_mse": layer / 10
+                for layer in ROUTER_TEACHER_LAYERS
+            },
+            **{
+                f"alignment/router_teacher_layer_{layer}_cosine_similarity": 1.0 - layer / 100
+                for layer in ROUTER_TEACHER_LAYERS
             },
         }
         with tempfile.TemporaryDirectory() as temporary:
@@ -352,7 +388,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
 
         metrics = {
             "schema_version": 1,
-            "objective": "full_gemma_hidden_mse_cosine_v1",
+            "objective": HIDDEN_OBJECTIVE,
             "global_eligible_tokens": 10_000_000,
             "prompt_count": 10,
             "teacher_entropy": 2.0,
@@ -360,11 +396,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
             "top1_agreement": 0.4,
             "hidden_mse": 1.25,
             "hidden_cosine_similarity": 0.75,
-            **{f"hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)},
-            **{
-                f"hidden_layer_{layer}_cosine_similarity": 1.0 - layer / 100
-                for layer in range(1, 16)
-            },
+            **periodic_alignment_metric_fields(),
         }
         expected_tags = {
             "eval/teacher_entropy",
@@ -372,10 +404,17 @@ class UpdateAndMetricsTests(unittest.TestCase):
             "eval/top1_agreement",
             "eval/hidden_mse",
             "eval/hidden_cosine_similarity",
-            *{f"eval/hidden_layer_{layer}_mse" for layer in range(1, 16)},
+            "eval/router_mse",
+            "eval/router_cosine_similarity",
+            "eval/final_output_mse",
+            "eval/final_output_cosine_similarity",
             *{
-                f"eval/hidden_layer_{layer}_cosine_similarity"
-                for layer in range(1, 16)
+                f"eval/router_teacher_layer_{layer}_mse"
+                for layer in ROUTER_TEACHER_LAYERS
+            },
+            *{
+                f"eval/router_teacher_layer_{layer}_cosine_similarity"
+                for layer in ROUTER_TEACHER_LAYERS
             },
         }
         with tempfile.TemporaryDirectory() as temporary:
@@ -402,7 +441,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
         training = {
             "step": 77,
             "phase": "short_structured",
-            "objective": "full_gemma_hidden_mse_cosine_v1",
+            "objective": HIDDEN_OBJECTIVE,
             "global_eligible_tokens": step,
             "total_loss": 1.25,
             "hidden_mse": 0.75,
@@ -413,15 +452,11 @@ class UpdateAndMetricsTests(unittest.TestCase):
             "tokens_per_second": 2_000.0,
             "gpu_memory_allocated_mib": 800.0,
             "gpu_memory_reserved_mib": 2_400.0,
-            **{f"hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)},
-            **{
-                f"hidden_layer_{layer}_cosine_similarity": 1.0 - layer / 100
-                for layer in range(1, 16)
-            },
+            **alignment_metric_fields(),
         }
         periodic = {
             "schema_version": 1,
-            "objective": "full_gemma_hidden_mse_cosine_v1",
+            "objective": HIDDEN_OBJECTIVE,
             "global_eligible_tokens": step,
             "prompt_count": 10,
             "teacher_entropy": 2.0,
@@ -429,11 +464,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
             "top1_agreement": 0.0,
             "hidden_mse": 8.0,
             "hidden_cosine_similarity": 0.1,
-            **{f"hidden_layer_{layer}_mse": 8.0 for layer in range(1, 16)},
-            **{
-                f"hidden_layer_{layer}_cosine_similarity": 0.1
-                for layer in range(1, 16)
-            },
+            **periodic_alignment_metric_fields(),
         }
         with tempfile.TemporaryDirectory() as temporary:
             log_dir = Path(temporary) / "events"

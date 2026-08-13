@@ -11,12 +11,10 @@ available checkpoint is under-trained.
 
 ## Runtime representation
 
-The exported model uses GGUF architecture `gemma4` and contains 16 physical transformer blocks.
-Student blocks 0 through 13 map directly to the llama.cpp dense Gemma 4 graph. Student tail blocks
-14 and 15 retain the teacher shared-FFN path, shared-path RMSNorm, post-merge RMSNorm, and layer
-output scale. They select llama.cpp's existing Gemma 4 MoE graph with one zero-valued routed expert;
-the dummy routed branch contributes exactly zero and exists only as an export/runtime compatibility
-encoding. The PyTorch student continues to contain no router or routed expert.
+The exported model uses GGUF architecture `gemma4` and contains 15 physical transformer blocks.
+All blocks map directly to llama.cpp's dense Gemma 4 path with attention pattern
+`[sliding, sliding, full] x 5`. The exported graph contains no router, routed expert, dummy expert,
+or special tail block.
 
 The frozen teacher token embedding and frozen final RMSNorm are included in GGUF. The output tensor
 is omitted so llama.cpp ties the LM head to the token embedding. Tokenizer arrays, special-token IDs,

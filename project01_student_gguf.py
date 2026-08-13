@@ -16,12 +16,7 @@ import torch
 from project01_student_config import StudentArchitecture
 
 
-GGUF_PHYSICAL_BLOCKS = 16
-GGUF_DENSE_BLOCKS = 14
-GGUF_TAIL_BLOCKS = 2
-GGUF_DUMMY_EXPERTS = 1
-GGUF_DUMMY_EXPERTS_USED = 1
-GGUF_DUMMY_EXPERT_INTERMEDIATE_SIZE = 1
+GGUF_PHYSICAL_BLOCKS = 15
 
 
 def physical_attention_kinds(architecture: StudentArchitecture) -> tuple[str, ...]:
@@ -30,8 +25,7 @@ def physical_attention_kinds(architecture: StudentArchitecture) -> tuple[str, ..
             "Project01 GGUF export requires the 15-layer semantic architecture, "
             f"got {architecture.layers}"
         )
-    semantic = ("sliding", "sliding", "full") * 5
-    return semantic[:-1] + ("sliding", "full")
+    return ("sliding", "sliding", "full") * 5
 
 
 def _expected_state_shapes(
@@ -40,12 +34,7 @@ def _expected_state_shapes(
     shapes: dict[str, tuple[int, ...]] = {}
     kinds = physical_attention_kinds(architecture)
     for physical_layer, kind in enumerate(kinds):
-        if physical_layer < GGUF_DENSE_BLOCKS:
-            prefix = f"blocks.{physical_layer}"
-            tail = False
-        else:
-            prefix = f"tail_blocks.{physical_layer - GGUF_DENSE_BLOCKS}"
-            tail = True
+        prefix = f"blocks.{physical_layer}"
         head_dim = (
             architecture.full_head_dim
             if kind == "full"
@@ -79,13 +68,9 @@ def _expected_state_shapes(
                 f"{prefix}.ffn.gate.weight": (intermediate, hidden),
                 f"{prefix}.ffn.up.weight": (intermediate, hidden),
                 f"{prefix}.ffn.down.weight": (hidden, intermediate),
+                f"{prefix}.post_ffn_norm.weight": (hidden,),
             }
         )
-        if tail:
-            shapes[f"{prefix}.shared_post_ffn_norm.weight"] = (hidden,)
-            shapes[f"{prefix}.combined_post_ffn_norm.weight"] = (hidden,)
-        else:
-            shapes[f"{prefix}.post_ffn_norm.weight"] = (hidden,)
     shapes["final_norm.weight"] = (architecture.hidden_size,)
     return shapes
 
@@ -145,12 +130,7 @@ def build_project01_gguf_tensor_map(
 
     kinds = physical_attention_kinds(architecture)
     for physical_layer, kind in enumerate(kinds):
-        if physical_layer < GGUF_DENSE_BLOCKS:
-            prefix = f"blocks.{physical_layer}"
-            tail = False
-        else:
-            prefix = f"tail_blocks.{physical_layer - GGUF_DENSE_BLOCKS}"
-            tail = True
+        prefix = f"blocks.{physical_layer}"
         target = f"blk.{physical_layer}"
         tensors[f"{target}.attn_norm.weight"] = source[
             f"{prefix}.pre_attention_norm.weight"
@@ -170,53 +150,9 @@ def build_project01_gguf_tensor_map(
         tensors[f"{target}.ffn_gate.weight"] = source[f"{prefix}.ffn.gate.weight"]
         tensors[f"{target}.ffn_up.weight"] = source[f"{prefix}.ffn.up.weight"]
         tensors[f"{target}.ffn_down.weight"] = source[f"{prefix}.ffn.down.weight"]
-        if tail:
-            tensors[f"{target}.post_ffw_norm_1.weight"] = source[
-                f"{prefix}.shared_post_ffn_norm.weight"
-            ]
-            tensors[f"{target}.post_ffw_norm.weight"] = source[
-                f"{prefix}.combined_post_ffn_norm.weight"
-            ]
-            tensors[f"{target}.ffn_gate_inp.weight"] = np.zeros(
-                (GGUF_DUMMY_EXPERTS, architecture.hidden_size), dtype=np.float32
-            )
-            tensors[f"{target}.ffn_gate_inp.scale"] = np.ones(
-                (architecture.hidden_size,), dtype=np.float32
-            )
-            tensors[f"{target}.pre_ffw_norm_2.weight"] = np.ones(
-                (architecture.hidden_size,), dtype=np.float32
-            )
-            tensors[f"{target}.post_ffw_norm_2.weight"] = np.ones(
-                (architecture.hidden_size,), dtype=np.float32
-            )
-            tensors[f"{target}.ffn_gate_exps.weight"] = np.zeros(
-                (
-                    GGUF_DUMMY_EXPERTS,
-                    GGUF_DUMMY_EXPERT_INTERMEDIATE_SIZE,
-                    architecture.hidden_size,
-                ),
-                dtype=np.float32,
-            )
-            tensors[f"{target}.ffn_up_exps.weight"] = np.zeros(
-                (
-                    GGUF_DUMMY_EXPERTS,
-                    GGUF_DUMMY_EXPERT_INTERMEDIATE_SIZE,
-                    architecture.hidden_size,
-                ),
-                dtype=np.float32,
-            )
-            tensors[f"{target}.ffn_down_exps.weight"] = np.zeros(
-                (
-                    GGUF_DUMMY_EXPERTS,
-                    architecture.hidden_size,
-                    GGUF_DUMMY_EXPERT_INTERMEDIATE_SIZE,
-                ),
-                dtype=np.float32,
-            )
-        else:
-            tensors[f"{target}.post_ffw_norm.weight"] = source[
-                f"{prefix}.post_ffn_norm.weight"
-            ]
+        tensors[f"{target}.post_ffw_norm.weight"] = source[
+            f"{prefix}.post_ffn_norm.weight"
+        ]
         tensors[f"{target}.layer_output_scale.weight"] = source[
             f"{prefix}.layer_output_scale"
         ].reshape(1)
@@ -294,9 +230,6 @@ def _add_project01_metadata(*, writer: Any, architecture: StudentArchitecture, g
     writer.add_sliding_window(architecture.sliding_window)
     writer.add_sliding_window_pattern([kind == "sliding" for kind in kinds])
     writer.add_embedding_length_per_layer_input(0)
-    writer.add_expert_count(GGUF_DUMMY_EXPERTS)
-    writer.add_expert_used_count(GGUF_DUMMY_EXPERTS_USED)
-    writer.add_expert_feed_forward_length(GGUF_DUMMY_EXPERT_INTERMEDIATE_SIZE)
     writer.add_rope_dimension_count(architecture.full_head_dim)
     writer.add_rope_dimension_count_swa(architecture.local_head_dim)
     writer.add_rope_freq_base(1_000_000.0)

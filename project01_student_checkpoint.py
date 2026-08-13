@@ -18,10 +18,14 @@ from project01_periodic_eval import (
     PERIODIC_EVAL_FIELDS,
     validate_periodic_eval_metrics,
 )
+from project01_distillation_contract import (
+    HIDDEN_OBJECTIVE,
+    ROUTER_TEACHER_LAYERS,
+)
 from project01_student_config import UNIFIED_PHASE1_PROFILE_NAME
 
 
-CHECKPOINT_SCHEMA_VERSION = 4
+CHECKPOINT_SCHEMA_VERSION = 5
 ROUTER_STATUS = "deferred"
 FIXED_PROFILES = frozenset(
     {UNIFIED_PHASE1_PROFILE_NAME, "local_100m", "server_350m", "full_10b"}
@@ -39,6 +43,12 @@ METRIC_FIELDS = frozenset(
         "hidden_mse",
         "hidden_cosine_loss",
         "hidden_cosine_similarity",
+        "router_mse",
+        "router_cosine_loss",
+        "router_cosine_similarity",
+        "final_output_mse",
+        "final_output_cosine_loss",
+        "final_output_cosine_similarity",
         "learning_rate",
         "gradient_norm",
         "tokens_per_second",
@@ -50,15 +60,26 @@ METRIC_FIELDS = frozenset(
         "ffn_changed_fraction",
         "rmsnorm_changed_fraction",
     }
-    | {f"hidden_layer_{layer}_mse" for layer in range(1, 16)}
-    | {f"hidden_layer_{layer}_cosine_similarity" for layer in range(1, 16)}
+    | {
+        f"router_teacher_layer_{layer}_mse"
+        for layer in ROUTER_TEACHER_LAYERS
+    }
+    | {
+        f"router_teacher_layer_{layer}_cosine_similarity"
+        for layer in ROUTER_TEACHER_LAYERS
+    }
 )
-HIDDEN_OBJECTIVE = "full_gemma_hidden_mse_cosine_v1"
 TENSORBOARD_SCALARS = {
     "loss/total": "total_loss",
     "loss/hidden_mse": "hidden_mse",
     "loss/hidden_cosine_loss": "hidden_cosine_loss",
     "alignment/hidden_cosine_similarity": "hidden_cosine_similarity",
+    "loss/router_mse": "router_mse",
+    "loss/router_cosine_loss": "router_cosine_loss",
+    "alignment/router_cosine_similarity": "router_cosine_similarity",
+    "loss/final_output_mse": "final_output_mse",
+    "loss/final_output_cosine_loss": "final_output_cosine_loss",
+    "alignment/final_output_cosine_similarity": "final_output_cosine_similarity",
     "optimization/learning_rate": "learning_rate",
     "optimization/gradient_norm": "gradient_norm",
     "performance/tokens_per_second": "tokens_per_second",
@@ -66,14 +87,14 @@ TENSORBOARD_SCALARS = {
     "memory/reserved_mib": "gpu_memory_reserved_mib",
     "progress/optimizer_step": "step",
     **{
-        f"loss/hidden_layer_{layer}_mse": f"hidden_layer_{layer}_mse"
-        for layer in range(1, 16)
+        f"loss/router_teacher_layer_{layer}_mse": f"router_teacher_layer_{layer}_mse"
+        for layer in ROUTER_TEACHER_LAYERS
     },
     **{
-        f"alignment/hidden_layer_{layer}_cosine_similarity": (
-            f"hidden_layer_{layer}_cosine_similarity"
+        f"alignment/router_teacher_layer_{layer}_cosine_similarity": (
+            f"router_teacher_layer_{layer}_cosine_similarity"
         )
-        for layer in range(1, 16)
+        for layer in ROUTER_TEACHER_LAYERS
     },
 }
 PERIODIC_TENSORBOARD_SCALARS = {
@@ -82,15 +103,19 @@ PERIODIC_TENSORBOARD_SCALARS = {
     "eval/top1_agreement": "top1_agreement",
     "eval/hidden_mse": "hidden_mse",
     "eval/hidden_cosine_similarity": "hidden_cosine_similarity",
+    "eval/router_mse": "router_mse",
+    "eval/router_cosine_similarity": "router_cosine_similarity",
+    "eval/final_output_mse": "final_output_mse",
+    "eval/final_output_cosine_similarity": "final_output_cosine_similarity",
     **{
-        f"eval/hidden_layer_{layer}_mse": f"hidden_layer_{layer}_mse"
-        for layer in range(1, 16)
+        f"eval/router_teacher_layer_{layer}_mse": f"router_teacher_layer_{layer}_mse"
+        for layer in ROUTER_TEACHER_LAYERS
     },
     **{
-        f"eval/hidden_layer_{layer}_cosine_similarity": (
-            f"hidden_layer_{layer}_cosine_similarity"
+        f"eval/router_teacher_layer_{layer}_cosine_similarity": (
+            f"router_teacher_layer_{layer}_cosine_similarity"
         )
-        for layer in range(1, 16)
+        for layer in ROUTER_TEACHER_LAYERS
     },
 }
 

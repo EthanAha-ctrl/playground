@@ -26,6 +26,10 @@ import torch
 from gguf_reader import GGUFReader
 
 from llama_cpp_gemma4_teacher import LlamaCppGemma4Teacher
+from project01_distillation_contract import (
+    FINAL_OUTPUT_TEACHER_LAYER,
+    ROUTER_TEACHER_LAYERS,
+)
 from project01_student_config import (
     OptimizerConfig,
     Project01StudentConfig,
@@ -49,7 +53,7 @@ from project01_student_data import (
 )
 from project01_student_loss import (
     HiddenAlignmentOutput,
-    chunked_project01_hidden_alignment,
+    chunked_project01_alignment,
 )
 from project01_student_model import (
     Project01Student,
@@ -102,7 +106,6 @@ from project01_student_checkpoint import (
 )
 
 
-TEACHER_LAYERS = tuple(range(2, 31, 2))
 DEFAULT_TEACHER_CHUNK_TOKENS = 256
 MIN_128K_GATE_TOKENS = math.ceil(PHYSICAL_BATCH_TOKENS * 0.98)
 
@@ -659,30 +662,44 @@ def compile_student_buckets_strict(model: torch.nn.Module) -> CompiledStudentBuc
 
 @dataclasses.dataclass(frozen=True)
 class TeacherTargets:
-    hidden: dict[int, ScaledFP8Tensor]
+    router_inputs: dict[int, ScaledFP8Tensor]
+    final_output: ScaledFP8Tensor
 
     def __post_init__(self) -> None:
-        if set(self.hidden) != set(TEACHER_LAYERS):
-            raise ValueError(f"teacher targets must contain exactly layers {TEACHER_LAYERS}")
-        first = self.hidden[TEACHER_LAYERS[0]]
+        if set(self.router_inputs) != set(ROUTER_TEACHER_LAYERS):
+            raise ValueError(
+                "teacher router targets must contain exactly layers "
+                f"{ROUTER_TEACHER_LAYERS}"
+            )
+        first = self.router_inputs[ROUTER_TEACHER_LAYERS[0]]
         if not isinstance(first, ScaledFP8Tensor):
-            raise TypeError("teacher hidden targets must use scaled FP8 storage")
+            raise TypeError("teacher router targets must use scaled FP8 storage")
         token_count = first.shape[0]
         device = first.device
-        for layer in TEACHER_LAYERS:
-            target = self.hidden[layer]
+        for layer in ROUTER_TEACHER_LAYERS:
+            target = self.router_inputs[layer]
             if not isinstance(target, ScaledFP8Tensor):
-                raise TypeError(f"teacher layer {layer} target must use scaled FP8 storage")
+                raise TypeError(
+                    f"teacher router layer {layer} target must use scaled FP8 storage"
+                )
             if target.shape != (token_count, 2_816):
                 raise ValueError(
-                    f"teacher layer {layer} target must have shape ({token_count}, 2816)"
+                    f"teacher router layer {layer} target must have shape ({token_count}, 2816)"
                 )
             if target.device != device:
                 raise ValueError("all teacher targets must share one device")
+        if not isinstance(self.final_output, ScaledFP8Tensor):
+            raise TypeError("teacher final output target must use scaled FP8 storage")
+        if self.final_output.shape != (token_count, 2_816):
+            raise ValueError(
+                f"teacher final output target must have shape ({token_count}, 2816)"
+            )
+        if self.final_output.device != device:
+            raise ValueError("teacher final output target must share the router target device")
 
     @property
     def token_count(self) -> int:
-        return self.hidden[TEACHER_LAYERS[0]].shape[0]
+        return self.router_inputs[ROUTER_TEACHER_LAYERS[0]].shape[0]
 
 
 def _prepare_teacher_cpu_inputs(
@@ -754,6 +771,19 @@ def _split_teacher_cpu_sequences(
     return tuple(result)
 
 
+def _require_distinct_router_and_final_capture(
+    layer30_router_input: torch.Tensor,
+    layer30_final_output: torch.Tensor,
+) -> None:
+    if layer30_router_input.shape != layer30_final_output.shape:
+        raise ValueError("teacher layer-30 router/final capture shapes differ")
+    if torch.equal(layer30_router_input, layer30_final_output):
+        raise RuntimeError(
+            "teacher layer-30 router input and final output have the same tensor values; "
+            "the llama.cpp tape-out points are not distinct"
+        )
+
+
 @torch.no_grad()
 def collect_teacher_targets(
     teacher: Any,
@@ -777,19 +807,22 @@ def collect_teacher_targets(
     )
 
     token_count = batch.teacher_ids.numel()
-    hidden_values = {
+    router_values = {
         layer: torch.zeros(
             (token_count, 2_816),
             dtype=FP8_DTYPE,
             device=device,
         )
-        for layer in TEACHER_LAYERS
+        for layer in ROUTER_TEACHER_LAYERS
     }
-    hidden_scales = {
+    router_scales = {
         layer: torch.ones((token_count, 1), dtype=torch.bfloat16, device=device)
-        for layer in TEACHER_LAYERS
+        for layer in ROUTER_TEACHER_LAYERS
     }
+    final_values = torch.zeros((token_count, 2_816), dtype=FP8_DTYPE, device=device)
+    final_scales = torch.ones((token_count, 1), dtype=torch.bfloat16, device=device)
     expected_start = 0
+    distinct_capture_verified = False
     for physical_sequence, (sequence_tokens, sequence_positions, local_sequence_ids) in enumerate(
         teacher_sequences
     ):
@@ -801,7 +834,8 @@ def collect_teacher_targets(
             sequence_tokens,
             sequence_positions,
             local_sequence_ids,
-            hidden_layer_numbers=TEACHER_LAYERS,
+            hidden_layer_numbers=(FINAL_OUTPUT_TEACHER_LAYER,),
+            router_input_layer_numbers=ROUTER_TEACHER_LAYERS,
             chunk_size=chunk_size,
         ):
             global_start = sequence_global_start + start
@@ -811,20 +845,40 @@ def collect_teacher_targets(
                     "teacher chunk order is discontinuous: "
                     f"expected {expected_start}, got {global_start}:{global_end}"
                 )
-            if set(buffers.hidden_states) != set(TEACHER_LAYERS):
-                raise RuntimeError("teacher hidden chunk returned the wrong layer set")
-            for layer in TEACHER_LAYERS:
-                hidden = buffers.hidden_states[layer]
+            if set(buffers.hidden_states) != {FINAL_OUTPUT_TEACHER_LAYER}:
+                raise RuntimeError("teacher final-output chunk returned the wrong layer set")
+            if set(buffers.router_inputs) != set(ROUTER_TEACHER_LAYERS):
+                raise RuntimeError("teacher router-input chunk returned the wrong layer set")
+            for layer in ROUTER_TEACHER_LAYERS:
+                hidden = buffers.router_inputs[layer]
                 if hidden.shape != (1, end - start, 2_816):
                     raise RuntimeError(
-                        f"teacher layer {layer} chunk has unexpected shape {tuple(hidden.shape)}"
+                        f"teacher router layer {layer} chunk has unexpected shape {tuple(hidden.shape)}"
                     )
                 if hidden.dtype != torch.float32 or hidden.device != device:
-                    raise TypeError("teacher hidden chunks must remain FP32 CUDA tensors")
+                    raise TypeError("teacher router chunks must remain FP32 CUDA tensors")
                 encoded = quantize_teacher_target_fp8(hidden.squeeze(0))
-                hidden_values[layer][global_start:global_end].copy_(encoded.values)
-                hidden_scales[layer][global_start:global_end].copy_(encoded.scales)
+                router_values[layer][global_start:global_end].copy_(encoded.values)
+                router_scales[layer][global_start:global_end].copy_(encoded.scales)
                 del encoded
+            final_hidden = buffers.hidden_states[FINAL_OUTPUT_TEACHER_LAYER]
+            if final_hidden.shape != (1, end - start, 2_816):
+                raise RuntimeError(
+                    "teacher final-output chunk has unexpected shape "
+                    f"{tuple(final_hidden.shape)}"
+                )
+            if final_hidden.dtype != torch.float32 or final_hidden.device != device:
+                raise TypeError("teacher final-output chunks must remain FP32 CUDA tensors")
+            if not distinct_capture_verified:
+                _require_distinct_router_and_final_capture(
+                    buffers.router_inputs[FINAL_OUTPUT_TEACHER_LAYER],
+                    final_hidden,
+                )
+                distinct_capture_verified = True
+            final_encoded = quantize_teacher_target_fp8(final_hidden.squeeze(0))
+            final_values[global_start:global_end].copy_(final_encoded.values)
+            final_scales[global_start:global_end].copy_(final_encoded.scales)
+            del final_encoded
             expected_start = global_end
         if expected_start != sequence_global_start + sequence_tokens.numel():
             raise RuntimeError(
@@ -834,14 +888,19 @@ def collect_teacher_targets(
         raise RuntimeError(
             f"teacher returned {expected_start} positions for {batch.teacher_ids.numel()} inputs"
         )
-    hidden = {
+    if not distinct_capture_verified:
+        raise RuntimeError("teacher collection never verified distinct router/final tape-out points")
+    router_inputs = {
         layer: ScaledFP8Tensor(
-            values=hidden_values[layer],
-            scales=hidden_scales[layer],
+            values=router_values[layer],
+            scales=router_scales[layer],
         )
-        for layer in TEACHER_LAYERS
+        for layer in ROUTER_TEACHER_LAYERS
     }
-    return TeacherTargets(hidden=hidden)
+    return TeacherTargets(
+        router_inputs=router_inputs,
+        final_output=ScaledFP8Tensor(values=final_values, scales=final_scales),
+    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -1086,6 +1145,12 @@ def _write_optimizer_metric(
         "hidden_mse": float(loss.mse.detach().item()),
         "hidden_cosine_loss": float(loss.cosine_loss.detach().item()),
         "hidden_cosine_similarity": float(1.0 - loss.cosine_loss.detach().item()),
+        "router_mse": float(loss.router_mse.detach().item()),
+        "router_cosine_loss": float(loss.router_cosine_loss.detach().item()),
+        "router_cosine_similarity": float(1.0 - loss.router_cosine_loss.detach().item()),
+        "final_output_mse": float(loss.final_mse.detach().item()),
+        "final_output_cosine_loss": float(loss.final_cosine_loss.detach().item()),
+        "final_output_cosine_similarity": float(1.0 - loss.final_cosine_loss.detach().item()),
         "learning_rate": step.learning_rate,
         "gradient_norm": step.gradient_norm,
         "tokens_per_second": global_eligible_tokens / max(elapsed, 1e-9),
@@ -1095,16 +1160,19 @@ def _write_optimizer_metric(
     }
     metrics.update(
         {
-            f"hidden_layer_{layer}_mse": float(layer_loss.detach().item())
-            for layer, layer_loss in enumerate(loss.per_layer_mse, start=1)
+            f"router_teacher_layer_{layer}_mse": float(layer_loss.detach().item())
+            for layer, layer_loss in zip(ROUTER_TEACHER_LAYERS, loss.per_router_mse)
         }
     )
     metrics.update(
         {
-            f"hidden_layer_{layer}_cosine_similarity": float(
+            f"router_teacher_layer_{layer}_cosine_similarity": float(
                 1.0 - layer_loss.detach().item()
             )
-            for layer, layer_loss in enumerate(loss.per_layer_cosine_loss, start=1)
+            for layer, layer_loss in zip(
+                ROUTER_TEACHER_LAYERS,
+                loss.per_router_cosine_loss,
+            )
         }
     )
     jsonl_writer.write(metrics)
@@ -1127,9 +1195,11 @@ def _train_short_batch(
     output = compiled(cuda_batch)
     if output.logits is not None:
         raise RuntimeError("compiled student unexpectedly materialized full logits")
-    loss = chunked_project01_hidden_alignment(
-        targets.hidden,
-        output.layer_hidden,
+    loss = chunked_project01_alignment(
+        targets.router_inputs,
+        output.router_inputs,
+        targets.final_output,
+        output.final_output,
         cuda_batch.valid_loss_mask,
         chunk_size=2_048,
         checkpoint_chunks=True,
@@ -1750,7 +1820,8 @@ def run_materialize_long_stage(
                     token_ids=cuda_batch.student_ids.to(torch.int32),
                     valid_loss_mask=cuda_batch.valid_loss_mask,
                     eligible_mask=cuda_batch.eligible_mask,
-                    hidden=targets.hidden,
+                    router_inputs=targets.router_inputs,
+                    final_output=targets.final_output,
                 )
                 cpu_record = offload_teacher_target_record_to_cpu(cuda_record)
                 del cuda_record, targets, cuda_batch, batch
@@ -1913,12 +1984,15 @@ def run_long_distill_stage(
             output = compiled(cuda_batch)
             if output.logits is not None:
                 raise RuntimeError("compiled long student unexpectedly materialized full logits")
-            student_hidden = {
-                layer: hidden[:real_tokens] for layer, hidden in output.layer_hidden.items()
+            student_router_inputs = {
+                block: hidden[:real_tokens]
+                for block, hidden in output.router_inputs.items()
             }
-            last_loss = chunked_project01_hidden_alignment(
-                dict(record.hidden),
-                student_hidden,
+            last_loss = chunked_project01_alignment(
+                dict(record.router_inputs),
+                student_router_inputs,
+                record.final_output,
+                output.final_output[:real_tokens],
                 record.valid_loss_mask,
                 chunk_size=2_048,
                 checkpoint_chunks=True,
@@ -1946,7 +2020,7 @@ def run_long_distill_stage(
                     phase_eligible_tokens=phase_eligible_tokens,
                     started=started,
                 )
-            del output, cuda_batch, batch, sequence, student_hidden, record
+            del output, cuda_batch, batch, sequence, student_router_inputs, record
             torch.cuda.empty_cache()
         partial = accumulator.force_partial_step()
         if partial is not None:

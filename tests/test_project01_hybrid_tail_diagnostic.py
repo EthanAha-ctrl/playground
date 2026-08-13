@@ -54,6 +54,7 @@ def completed_prefix_state(source: Project01Student) -> dict[str, torch.Tensor]:
     state = {
         f"blocks.{name}": tensor.detach().clone()
         for name, tensor in source.blocks.state_dict().items()
+        if int(name.split(".", 1)[0]) < 14
     }
     state["blocks.14.layer_output_scale"] = torch.ones((), dtype=torch.bfloat16)
     state["final_norm.weight"] = torch.ones(8, dtype=torch.bfloat16)
@@ -61,7 +62,7 @@ def completed_prefix_state(source: Project01Student) -> dict[str, torch.Tensor]:
 
 
 class PrefixCheckpointTests(unittest.TestCase):
-    def test_loads_every_prefix_tensor_and_ignores_only_old_tail(self) -> None:
+    def test_loads_every_prefix_tensor_and_ignores_standard_block15(self) -> None:
         load_prefix = load_prefix_function()
         source = tiny_student()
         target = tiny_student()
@@ -70,7 +71,8 @@ class PrefixCheckpointTests(unittest.TestCase):
         load_prefix(target, state)
 
         for name, expected in source.blocks.state_dict().items():
-            torch.testing.assert_close(target.blocks.state_dict()[name], expected)
+            if int(name.split(".", 1)[0]) < 14:
+                torch.testing.assert_close(target.blocks.state_dict()[name], expected)
 
     def test_missing_unexpected_dtype_and_shape_mismatches_are_fatal(self) -> None:
         load_prefix = load_prefix_function()

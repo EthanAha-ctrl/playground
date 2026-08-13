@@ -4,14 +4,14 @@
 
 **Goal:** Export the full-width Project01 student to an unquantized Gemma 4 GGUF and prove its raw logits match the PyTorch model.
 
-**Architecture:** A Python exporter translates the strict Project01 checkpoint and frozen teacher vocabulary into llama.cpp Gemma 4 metadata/tensors. The two teacher-faithful tail blocks use a one-expert, zero-output routed branch to reuse the existing llama.cpp MoE graph. A minimal C++ probe exposes complete logits for an end-to-end Python parity report.
+**Architecture:** A Python exporter translates the strict Project01 checkpoint and frozen teacher vocabulary into llama.cpp Gemma 4 metadata/tensors. All 15 blocks use llama.cpp's dense path. A minimal C++ probe exposes complete logits for an end-to-end Python parity report.
 
 **Tech Stack:** Python 3.10, PyTorch, NumPy, llama.cpp `gguf-py`, llama.cpp C API, CMake, unittest.
 
 ## Global Constraints
 
 - Preserve the existing uncommitted generation changes.
-- Use 16 physical GGUF blocks: 14 dense prefix blocks and 2 teacher-faithful tail blocks.
+- Use 15 uniform dense GGUF blocks with `[sliding, sliding, full] x 5` attention.
 - Copy the complete Gemma 4 tokenizer metadata and frozen embedding/final norm.
 - Perform graph validation before any lossy quantization.
 - Fail loudly on every missing field, shape mismatch, unsupported runtime behavior, or parity threshold failure.
@@ -29,7 +29,7 @@
 - Consumes: `StudentArchitecture`, a strict checkpoint `model_state`, frozen embedding, frozen final norm.
 - Produces: `build_project01_gguf_tensor_map(...)` with complete strict validation.
 
-- [x] Write failing tests for 14 dense mappings, 2 tail mappings, required shapes, full/sliding per-layer arrays, and exactly-zero dummy routed tensors.
+- [x] Write failing tests for 15 dense mappings, required shapes, full/sliding per-layer arrays, and absence of routed tensors.
 - [x] Run `python -m unittest tests.test_project01_student_gguf -v` and confirm failures are caused by the absent implementation.
 - [x] Implement the minimal strict mapping and validation functions.
 - [x] Re-run the focused tests and require a clean pass.

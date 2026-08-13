@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from project01_distillation_contract import HIDDEN_OBJECTIVE, ROUTER_TEACHER_LAYERS
 from evaluate_project01_student import (
     build_evaluation_report,
     render_summary_png,
@@ -19,8 +20,11 @@ def fake_records() -> list[dict[str, object]]:
     return [
         {
             "prompt_id": index,
-            "objective": "full_gemma_hidden_mse_cosine_v1",
-            "layer_hidden_mse": {str(layer): 1.0 + layer / 100 for layer in range(1, 16)},
+            "objective": HIDDEN_OBJECTIVE,
+            "router_layer_mse": {
+                str(layer): 1.0 + layer / 100 for layer in ROUTER_TEACHER_LAYERS
+            },
+            "final_output_mse": 1.5,
             "teacher_entropy": 2.0 + index / 10,
             "student_entropy": 3.0 + index / 10,
             "teacher_top1_id": 100 + index,
@@ -65,7 +69,8 @@ class EvaluationReportTests(unittest.TestCase):
         self.assertTrue(
             {
                 "objective",
-                "layer_hidden_mse",
+                "router_layer_mse",
+                "mean_final_output_mse",
                 "termination_rate",
                 "generation_records",
             }.issubset(report)
@@ -98,7 +103,7 @@ class EvaluationReportTests(unittest.TestCase):
                 row = {
                     "step": step,
                     "phase": phase,
-                    "objective": "full_gemma_hidden_mse_cosine_v1",
+                    "objective": HIDDEN_OBJECTIVE,
                     "global_eligible_tokens": step * 10,
                     "total_loss": 2.0,
                     "hidden_mse": 2.1,
@@ -109,7 +114,12 @@ class EvaluationReportTests(unittest.TestCase):
                     "tokens_per_second": 100.0,
                     "gpu_memory_reserved_mib": 1000.0,
                 }
-                row.update({f"hidden_layer_{layer}_mse": 2.0 for layer in range(1, 16)})
+                row.update(
+                    {
+                        f"router_teacher_layer_{layer}_mse": 2.0
+                        for layer in ROUTER_TEACHER_LAYERS
+                    }
+                )
                 rows.append(row)
             metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
             output = root / "summary.png"
@@ -133,16 +143,22 @@ class EvaluationReportTests(unittest.TestCase):
             rows = [
                 {
                     **common,
-                    "objective": "full_gemma_hidden_mse_cosine_v1",
+                    "objective": HIDDEN_OBJECTIVE,
                     "hidden_mse": 2.1,
-                    **{f"hidden_layer_{layer}_mse": 2.0 for layer in range(1, 16)},
+                    **{
+                        f"router_teacher_layer_{layer}_mse": 2.0
+                        for layer in ROUTER_TEACHER_LAYERS
+                    },
                 },
                 {
                     **common,
                     "step": 2,
                     "objective": "retired_objective",
                     "hidden_mse": 2.1,
-                    **{f"hidden_layer_{layer}_mse": 2.0 for layer in range(1, 16)},
+                    **{
+                        f"router_teacher_layer_{layer}_mse": 2.0
+                        for layer in ROUTER_TEACHER_LAYERS
+                    },
                 },
             ]
             metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))

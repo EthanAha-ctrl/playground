@@ -20,6 +20,7 @@ namespace {
 
 thread_local std::string g_last_error;
 std::once_flag g_backend_init_once;
+constexpr int32_t router_input_capture_id_base = 1000;
 
 void quiet_log(ggml_log_level, const char *, void *) {
 }
@@ -101,11 +102,16 @@ int32_t hidden_layer_number_for_tensor(
     if (std::strcmp(name, "h_nextn") == 0) {
         return teacher->n_layers + 1;
     }
-    constexpr const char * prefix = "l_out-";
-    constexpr size_t prefix_length = 6;
-    if (std::strncmp(name, prefix, prefix_length) != 0) {
+    constexpr const char * output_prefix = "l_out-";
+    constexpr size_t output_prefix_length = 6;
+    constexpr const char * router_prefix = "attn_out-";
+    constexpr size_t router_prefix_length = 9;
+    const bool is_output = std::strncmp(name, output_prefix, output_prefix_length) == 0;
+    const bool is_router_input = std::strncmp(name, router_prefix, router_prefix_length) == 0;
+    if (!is_output && !is_router_input) {
         return 0;
     }
+    const size_t prefix_length = is_output ? output_prefix_length : router_prefix_length;
     char * end = nullptr;
     const long zero_based_layer = std::strtol(name + prefix_length, &end, 10);
     if (end == name + prefix_length || *end != '\0') {
@@ -115,7 +121,9 @@ int32_t hidden_layer_number_for_tensor(
     if (layer_number < 1 || layer_number > teacher->n_layers) {
         return 0;
     }
-    return (int32_t) layer_number;
+    return is_router_input
+        ? router_input_capture_id_base + (int32_t) layer_number
+        : (int32_t) layer_number;
 }
 
 bool hidden_capture_fail(project01_llama_teacher * teacher, const std::string & message) {
@@ -363,10 +371,14 @@ int32_t execute_hidden_batch(
     capture.targets.reserve((size_t) n_layer_numbers);
     for (int32_t index = 0; index < n_layer_numbers; ++index) {
         const int32_t layer_number = layer_numbers[index];
-        if (layer_number < 1 || layer_number > teacher->n_layers + 1) {
+        const bool public_capture = layer_number >= 1 && layer_number <= teacher->n_layers + 1;
+        const bool router_capture =
+            layer_number >= router_input_capture_id_base + 1
+            && layer_number <= router_input_capture_id_base + teacher->n_layers;
+        if (!public_capture && !router_capture) {
             return fail(
-                "hidden layer number must be in [1, "
-                    + std::to_string(teacher->n_layers + 1) + "]");
+                "hidden capture ID is outside the public-layer and router-input ranges: "
+                    + std::to_string(layer_number));
         }
         if (cuda_outputs[index] == nullptr) {
             return fail("CUDA output pointer is null for layer " + std::to_string(layer_number));
@@ -1047,6 +1059,49 @@ int32_t project01_llama_teacher_generation_gate(
         return fail(ex.what());
     } catch (...) {
         return fail("unknown exception during llama.cpp generation gate");
+    }
+}
+
+int32_t project01_llama_teacher_prefill_argmax_all(
+        project01_llama_teacher * teacher,
+        const int32_t * tokens,
+        int32_t n_tokens,
+        int32_t * token_ids_out) {
+    try {
+        g_last_error.clear();
+        validate_teacher(teacher);
+        if (tokens == nullptr || n_tokens <= 0 || token_ids_out == nullptr) {
+            return fail("tokens and all-position argmax output must be non-null and non-empty");
+        }
+        if (n_tokens > teacher->n_ctx || n_tokens > teacher->n_batch) {
+            return fail("all-position prefill token count exceeds llama.cpp context or batch capacity");
+        }
+
+        teacher->hidden_stream_active = false;
+        teacher->hidden_batch_stream_active = false;
+        teacher->hybrid_stream_active = false;
+        llama_memory_clear(llama_get_memory(teacher->ctx), true);
+
+        llama_batch batch = make_prefill_batch(tokens, n_tokens, teacher->vocab_size);
+        const int32_t decode_rc = llama_decode(teacher->ctx, batch);
+        llama_synchronize(teacher->ctx);
+        llama_batch_free(batch);
+        if (decode_rc != 0) {
+            return fail("all-position prefill llama_decode failed with code " + std::to_string(decode_rc));
+        }
+        for (int32_t index = 0; index < n_tokens; ++index) {
+            const float * logits = llama_get_logits_ith(teacher->ctx, index);
+            if (logits == nullptr) {
+                return fail(
+                    "llama.cpp returned null all-position logits row " + std::to_string(index));
+            }
+            token_ids_out[index] = greedy_argmax(logits, teacher->vocab_size);
+        }
+        return 0;
+    } catch (const std::exception & ex) {
+        return fail(ex.what());
+    } catch (...) {
+        return fail("unknown exception during all-position prefill argmax");
     }
 }
 

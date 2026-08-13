@@ -1,16 +1,15 @@
 # Project01 Full-Width Student Distillation Design
 
-Date: 2026-08-11
-Status: the legacy 50M experiment is complete; the unified Phase 1 trajectory has not started
+Date: 2026-08-12
+Status: router-boundary objective implemented; no training run has started under this objective
 
 ## Goal
 
-Distill Gemma 4 26B A4B into a dense backbone with 15 externally visible semantic hidden stages
-while preserving the teacher's complete tokenizer, hidden width, attention semantics, and
-vocabulary geometry. The model has 16 physical blocks: semantic stages 1–14 each use one block,
-and semantic stage 15 uses a two-block teacher-faithful tail corresponding to teacher layers 29
-and 30. The student removes every routed MoE path and keeps only the shared dense FFN paths.
-Future memory experts and their router remain deferred.
+Distill Gemma 4 26B A4B into a dense backbone with 15 uniform physical blocks while preserving the
+teacher's complete tokenizer, hidden width, attention semantics, and vocabulary geometry. Student
+block `i` is the strict 2:1 pull-down counterpart of teacher layer `2i`. The student removes every
+routed MoE path and keeps trainable shared dense FFN paths. Future memory experts reuse every second
+teacher router; the student currently instantiates no router.
 
 The previous 8K-tokenizer, 768-hidden, PCA, learnable-projector, and output-KD experiments are
 historical results. Their checkpoints cannot resume under this design.
@@ -43,18 +42,15 @@ same verified GGUF. Training never constructs vocabulary logits.
 
 ## Student architecture
 
-Student semantic stages `1..14` inherit teacher layers `2,4,...,28`. The final semantic stage
-expands into two physical blocks matching teacher layers `29 → 30`:
+Student blocks `1..15` inherit teacher layers `2,4,...,30` at a strict 2:1 ratio:
 
 ```text
-semantic hidden stages: 15
-physical blocks:        16
+physical blocks:        15
 hidden size:            2816
 attention Q heads:      16
 local attention:        8 KV heads, head dim 256
 full attention:         2 KV heads, head dim 512
-prefix pattern:         [local, local, full] x 4 + [local, local]
-tail pattern:           [local, full]
+attention pattern:      [local, local, full] x 5
 sliding window:         1024
 FFN:                    gated GELU-tanh, 2816 -> 2112 -> 2816
 routed experts/router:  absent
@@ -69,7 +65,7 @@ attention scale, pre/post RMSNorm order, residual order, layer-output scale, and
 follow the teacher runtime exactly. The model-wide final RMSNorm scale is copied from the teacher
 GGUF and frozen.
 
-The eleven local-attention blocks call FA2 explicitly with packed `cu_seqlens`, causal masking, and a
+The ten local-attention blocks call FA2 explicitly with packed `cu_seqlens`, causal masking, and a
 left window of 1023. The five full-attention layers call xFormers
 `memory_efficient_attention` with an efficient block-diagonal causal bias and explicitly select
 `(cutlass.FwOp, cutlass.BwOp)`. The full-attention path keeps 16 Q heads, 2 KV heads, and head dim
@@ -77,11 +73,9 @@ left window of 1023. The five full-attention layers call xFormers
 16 heads at the CUTLASS boundary; this does not change the attention result. The packed bias makes
 the kernel compute `sum(sequence_length**2)` and never materializes a dense 8192-by-8192 mask.
 
-Each tail block preserves the teacher shared path's FFN pre-RMSNorm, shared-output post-RMSNorm,
-and combined-output post-RMSNorm. The routed branch is absent, so the combined-output norm receives
-the normalized shared output directly. The first tail block is sliding attention and the second is
-full attention. Their completed output is semantic hidden stage 15. The separate frozen final
-RMSNorm transforms it only for vocabulary logits and inference metrics.
+Every block uses the same attention-residual plus gated shared-FFN-residual structure. Block 15 is
+a standard full-attention block. Its completed residual output is kept before the separate frozen
+final RMSNorm; the final RMSNorm is used only for vocabulary logits and inference metrics.
 
 No Triton attention kernel, dense block mask, automatic xFormers dispatch, or attention fallback
 is allowed. Import failure, a missing CUTLASS forward/backward operator, unsupported BF16/head-512
@@ -91,8 +85,10 @@ The expected scalar counts are:
 
 ```text
 frozen tied vocabulary table:  738,197,504
-student body parameters:        925,829,904
-complete model:               1,664,027,408 parameters
+student body parameters:        873,367,311
+frozen final RMSNorm:                 2,816
+trainable student parameters:   873,364,495
+complete model:               1,611,564,815 parameters
 ```
 
 All trainable parameters use BF16. Gradients and AdamW moments also use BF16. Loss arithmetic uses
@@ -101,13 +97,29 @@ output scale one.
 
 ## Hidden objective
 
-For `i = 1..15`, compare student layer `i` directly with teacher layer `2i`:
+The reuse boundary for a future copied teacher router is the raw residual stream after attention's
+post-RMSNorm and residual add, immediately before FFN pre-RMSNorm. The 15 student blocks align to
+teacher router inputs as follows:
+
+```text
+student blocks 1..15 -> teacher layers 2,4,...,30 router inputs
+```
+
+One additional target preserves the transformation through the final shared FFN path:
+
+```text
+student block 15 completed output -> teacher layer 30 l_out-29
+```
+
+For each of these 16 alignments:
 
 ```python
-layer_mse_i = masked_mean(raw_mse_per_position, valid_loss_mask)
-layer_cosine_i = masked_mean(1 - cosine_similarity_per_position, valid_loss_mask)
-layer_loss_i = 0.5 * layer_mse_i + 0.5 * layer_cosine_i
-total_loss = mean(layer_loss_i for i in range(1, 16))
+alignment = 0.5 * masked_mean(raw_mse_per_position, valid_loss_mask) \
+          + 0.5 * masked_mean(1 - cosine_similarity_per_position, valid_loss_mask)
+
+router_alignments = [alignment(student_router[i], teacher_router[2 * i]) for i in 1..15]
+final_loss = alignment(student_block_15_output, teacher_layer_30_output)
+total_loss = (sum(router_alignments) + final_loss) / 16
 ```
 
 Teacher hidden targets are stored as scaled FP8 E4M3FN with BF16 row scales whenever they must
@@ -115,23 +127,22 @@ leave the teacher process. Every real token position participates, including spe
 dummy padding and an exact final-budget suffix are masked.
 
 There is no PCA, hidden projector, centering, whitening, hidden softmax, output KD,
-next-token CE, hard-label CE, KL, or training-time vocabulary-logit construction. Student layer 15
-is recorded before final RMSNorm and matches teacher `l_out-29`, the layer-30 block output before
-teacher output normalization. The frozen teacher final RMSNorm and shared `E_teacher.T` then map
-the matched representation to the vocabulary during inference.
+next-token CE, hard-label CE, KL, or training-time vocabulary-logit construction. The separate
+final-output alignment is recorded before final RMSNorm. The frozen teacher final RMSNorm and
+shared `E_teacher.T` map that representation to the vocabulary during inference.
 
 The objective identifier is:
 
 ```text
-full_gemma_hidden_mse_cosine_v1
+router_input_2to1_aux_output_mse_cosine_v1
 ```
 
-### Replacement full-model run
+### Retired replacement runs
 
 The completed base run showed low training MSE through layer 14, yet the verified hybrid diagnostic
 showed poor prefix geometry at the teacher-tail injection boundary. The replacement run did not
-reuse that checkpoint. It randomly initialized the complete current student, retained the
-teacher-faithful two-block tail, and trained all 16 physical blocks plus final RMSNorm together. It
+reuse that checkpoint. It randomly initialized the former tail-expanded student and trained its
+16 physical blocks plus final RMSNorm together. It
 was deliberately stopped at 29,430,203 eligible tokens on 2026-08-10. Because that trainer only
 saved a completion checkpoint, the stopped run has no recoverable model state and will not be
 resumed. The later resumable run began from random initialization with empty AdamW moments and the
@@ -143,9 +154,9 @@ preserved the teacher's first token exactly (`818 → 818`). Student hidden14 pr
 `<channel|>` tokens. This failure is the reason cosine alignment was added to every layer and every
 valid token position.
 
-The earlier resumable replacement run was stopped at 2,223,817 eligible tokens. Its model, BF16
-AdamW moments, scheduler position, physical-row cursor, and elapsed time are preserved in
-`artifacts/project01/student_full_random_mse_cosine_50m_resumable/checkpoints/short-rolling.pt`.
+The earlier resumable replacement run was stopped at 2,223,817 eligible tokens. Its obsolete
+checkpoint and every other Project01 student checkpoint/TensorBoard directory were deleted when
+the strict 2:1 router objective was adopted. No old run can resume.
 
 ## Phase 1: unified structured non-thinking trajectory
 
@@ -188,8 +199,10 @@ Phase 2: materialize 50M complete-thinking teacher targets, up to 131072 tokens 
 Phase 3: train the Phase-1 student on those 50M complete-thinking targets without teacher residency
 ```
 
-Phase 2 stores all 15 direct 2816-dimensional hidden targets in scaled FP8 plus token IDs, masks,
-row identity, hashes, and provenance. It stores no PCA projection or logits. Phase 3 reloads the
+Phase 2 stores 15 router-input targets plus one layer-30 final block-output target, all direct
+2816-dimensional scaled FP8 tensors, together with token IDs, masks, row identity, hashes, and
+provenance. Its Parquet schema is v4 and rejects every retired target schema. It stores no PCA
+projection or logits. Phase 3 reloads the
 frozen vocabulary table and continues the same optimizer, scheduler, and global token count. It
 uses non-reentrant activation checkpointing and fixed packed-token buckets
 `8192,16384,32768,65536,131072`.
@@ -213,8 +226,8 @@ The CUDA gate command follows the same boundary: `--gate-only` runs the 8192-tok
 the 131072-token Phase-2/3 gates require `--include-deferred-h100-gates`.
 
 `short-distill` accepts only the `unified_phase1` profile. The old `local_100m`, `server_350m`, and
-`full_10b` configs remain for Phase 2/3 continuation from checkpoints with their exact legacy
-provenance. They cannot start or resume the canonical Phase 1 trajectory.
+`full_10b` config files remain as named deferred-stage profiles. They cannot start or resume the
+canonical Phase 1 trajectory, and the old checkpoints they once described have been deleted.
 
 ## Optimizer and runtime
 
@@ -248,8 +261,9 @@ batch reduction, compile suppression, or automatic resume.
 
 ## Metrics, checkpoints, and failure policy
 
-Every optimizer step writes JSONL and TensorBoard scalars for total alignment loss, raw MSE, cosine
-loss, mean cosine similarity, all 15 per-layer MSE/cosine values, LR, gradient norm, throughput,
+Every optimizer step writes JSONL and TensorBoard scalars for total alignment loss, equal-point
+MSE/cosine, router-group MSE/cosine, final-output MSE/cosine, all 15 router-input MSE/cosine values,
+LR, gradient norm, throughput,
 allocated/reserved VRAM, optimizer step, and eligible-token progress.
 Per-optimizer-step output entropy, top-1 agreement, and output-KD metrics are absent because the
 training objective constructs no logits. Fixed periodic evaluation constructs logits only for ten
@@ -277,8 +291,8 @@ Every rolling checkpoint is followed by resident, prefill-only evaluation of fix
 `1..10`; a final evaluation at the exact completion count precedes `short-complete.pt`. Prompts use the GGUF structured
 non-thinking template. Results append to `periodic_eval_metrics.jsonl` and the active training
 TensorBoard stream under `eval/*` at the actual checkpoint token step. They include teacher/student
-full-vocabulary entropy, top-1 agreement, aggregate hidden MSE/cosine, and all 15 per-layer
-MSE/cosine values. Resume trims evaluation rows newer than its selected checkpoint and runs a
+full-vocabulary entropy, top-1 agreement, equal-point MSE/cosine, router-group and final-output
+metrics, and all 15 router-input MSE/cosine values. Resume trims evaluation rows newer than its selected checkpoint and runs a
 missing checkpoint-boundary evaluation before the next training batch. Any evaluation error is
 fatal; a non-final checkpoint has already been published at that point. When repairing a missing
 evaluation, resume purges TensorBoard from the checkpoint step, replays that step's durable training

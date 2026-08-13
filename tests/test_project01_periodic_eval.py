@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from project01_distillation_contract import HIDDEN_OBJECTIVE, ROUTER_TEACHER_LAYERS
 from project01_periodic_eval import (
     PeriodicEvalJsonlWriter,
     build_periodic_eval_report,
@@ -19,7 +20,7 @@ from project01_periodic_eval import (
 def fixture_periodic_metrics(global_tokens: int) -> dict[str, object]:
     metrics: dict[str, object] = {
         "schema_version": 1,
-        "objective": "full_gemma_hidden_mse_cosine_v1",
+        "objective": HIDDEN_OBJECTIVE,
         "global_eligible_tokens": global_tokens,
         "prompt_count": 10,
         "teacher_entropy": 2.0,
@@ -27,14 +28,21 @@ def fixture_periodic_metrics(global_tokens: int) -> dict[str, object]:
         "top1_agreement": 0.4,
         "hidden_mse": 1.25,
         "hidden_cosine_similarity": 0.75,
+        "router_mse": 1.0,
+        "router_cosine_similarity": 0.8,
+        "final_output_mse": 1.5,
+        "final_output_cosine_similarity": 0.7,
     }
     metrics.update(
-        {f"hidden_layer_{layer}_mse": layer / 10 for layer in range(1, 16)}
+        {
+            f"router_teacher_layer_{layer}_mse": layer / 10
+            for layer in ROUTER_TEACHER_LAYERS
+        }
     )
     metrics.update(
         {
-            f"hidden_layer_{layer}_cosine_similarity": 1.0 - layer / 100
-            for layer in range(1, 16)
+            f"router_teacher_layer_{layer}_cosine_similarity": 1.0 - layer / 100
+            for layer in ROUTER_TEACHER_LAYERS
         }
     )
     return metrics
@@ -61,7 +69,7 @@ class PeriodicHistoryTests(unittest.TestCase):
             path = Path(temporary) / "periodic_eval_metrics.jsonl"
             metrics = fixture_periodic_metrics(10)
             metrics["hidden_cosine_similarity"] = -0.01
-            metrics["hidden_layer_3_cosine_similarity"] = -0.02
+            metrics["router_teacher_layer_4_cosine_similarity"] = -0.02
             with PeriodicEvalJsonlWriter(path, resume=False) as writer:
                 writer.write(metrics)
 
@@ -128,7 +136,7 @@ class PeriodicHistoryTests(unittest.TestCase):
 def fixture_prompt_record(prompt_id: int, offset: float) -> dict[str, object]:
     return {
         "prompt_id": prompt_id,
-        "objective": "full_gemma_hidden_mse_cosine_v1",
+        "objective": HIDDEN_OBJECTIVE,
         "teacher_entropy": 2.0 + offset,
         "student_entropy": 3.0 + offset,
         "teacher_top1_id": 10 + prompt_id,
@@ -136,11 +144,16 @@ def fixture_prompt_record(prompt_id: int, offset: float) -> dict[str, object]:
         "top1_agreement": bool(prompt_id % 2),
         "hidden_mse": 1.0 + offset,
         "hidden_cosine_similarity": 0.8 - offset,
-        "layer_hidden_mse": {
-            str(layer): layer / 10 + offset for layer in range(1, 16)
+        "router_mse": 1.2 + offset,
+        "router_cosine_similarity": 0.7 - offset,
+        "final_output_mse": 0.8 + offset,
+        "final_output_cosine_similarity": 0.9 - offset,
+        "router_layer_mse": {
+            str(layer): layer / 10 + offset for layer in ROUTER_TEACHER_LAYERS
         },
-        "layer_hidden_cosine_similarity": {
-            str(layer): 0.9 - layer / 100 - offset for layer in range(1, 16)
+        "router_layer_cosine_similarity": {
+            str(layer): 0.9 - layer / 100 - offset
+            for layer in ROUTER_TEACHER_LAYERS
         },
     }
 
@@ -154,15 +167,17 @@ class PeriodicReportTests(unittest.TestCase):
         report = build_periodic_eval_report(records, 10_000_000)
         self.assertEqual(report["global_eligible_tokens"], 10_000_000)
         self.assertEqual(report["prompt_count"], 10)
-        self.assertEqual(report["objective"], "full_gemma_hidden_mse_cosine_v1")
+        self.assertEqual(report["objective"], HIDDEN_OBJECTIVE)
         self.assertAlmostEqual(report["teacher_entropy"], 2.0055)
         self.assertAlmostEqual(report["student_entropy"], 3.0055)
         self.assertAlmostEqual(report["top1_agreement"], 0.5)
         self.assertAlmostEqual(report["hidden_mse"], 1.0055)
         self.assertAlmostEqual(report["hidden_cosine_similarity"], 0.7945)
-        self.assertAlmostEqual(report["hidden_layer_15_mse"], 1.5055)
+        self.assertAlmostEqual(report["router_mse"], 1.2055)
+        self.assertAlmostEqual(report["final_output_mse"], 0.8055)
+        self.assertAlmostEqual(report["router_teacher_layer_30_mse"], 3.0055)
         self.assertAlmostEqual(
-            report["hidden_layer_15_cosine_similarity"], 0.7445
+            report["router_teacher_layer_30_cosine_similarity"], 0.5945
         )
 
     def test_report_accepts_an_explicit_gate_prompt_subset(self) -> None:
@@ -178,15 +193,15 @@ class PeriodicReportTests(unittest.TestCase):
             fixture_prompt_record(prompt_id, 0.0) for prompt_id in range(1, 11)
         ]
         for mutation, pattern in (
-            (lambda rows: rows[0].pop("layer_hidden_mse"), "misses"),
+            (lambda rows: rows[0].pop("router_layer_mse"), "misses"),
             (lambda rows: rows[1].update(prompt_id=1), "prompt IDs"),
             (lambda rows: rows[0].update(top1_agreement=False), "agreement"),
             (lambda rows: rows[0].update(teacher_entropy=float("inf")), "non-finite"),
         ):
             altered = [dict(row) for row in records]
-            altered[0]["layer_hidden_mse"] = dict(records[0]["layer_hidden_mse"])
-            altered[0]["layer_hidden_cosine_similarity"] = dict(
-                records[0]["layer_hidden_cosine_similarity"]
+            altered[0]["router_layer_mse"] = dict(records[0]["router_layer_mse"])
+            altered[0]["router_layer_cosine_similarity"] = dict(
+                records[0]["router_layer_cosine_similarity"]
             )
             with self.assertRaisesRegex((ValueError, FloatingPointError), pattern):
                 mutation(altered)

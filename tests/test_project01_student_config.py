@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 import project01_student_config
+from project01_distillation_contract import HIDDEN_OBJECTIVE
 from project01_student_config import load_student_config, validate_runtime_inputs
 
 
@@ -111,7 +112,7 @@ class StudentConfigTests(unittest.TestCase):
                 self.assertEqual(config.architecture.sliding_window, 1_024)
                 self.assertEqual(
                     config.hidden_objective,
-                    "full_gemma_hidden_mse_cosine_v1",
+                    HIDDEN_OBJECTIVE,
                 )
                 self.assertEqual(
                     set(config.paths.__dict__),
@@ -186,7 +187,7 @@ class StudentConfigTests(unittest.TestCase):
                         "hidden_objective": "hidden_channel_ce_v1",
                     },
                 },
-                "loss.hidden_objective must be 'full_gemma_hidden_mse_cosine_v1'",
+                f"loss.hidden_objective must be {HIDDEN_OBJECTIVE!r}",
             ),
         )
         for label, invalid, message in cases:

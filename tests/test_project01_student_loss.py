@@ -7,104 +7,127 @@ import unittest
 import torch
 
 from project01_student_loss import (
-    chunked_project01_hidden_alignment,
-    direct_hidden_alignment,
+    chunked_project01_alignment,
+    direct_project01_alignment,
+)
+from project01_distillation_contract import (
+    ROUTER_STUDENT_BLOCKS,
+    ROUTER_TEACHER_LAYERS,
 )
 from project01_teacher_target_fp8 import quantize_teacher_target_fp8
 
 
-TEACHER_LAYERS = tuple(range(2, 31, 2))
-STUDENT_LAYERS = tuple(range(1, 16))
-
-
 class StudentLossTests(unittest.TestCase):
-    def test_direct_hidden_alignment_is_exact_half_mse_half_cosine(self) -> None:
-        mask = torch.tensor([True, False, True])
-        teacher_layer = torch.tensor(
-            [[1.0, 2.0], [100.0, 100.0], [-1.0, 3.0]],
-            dtype=torch.float32,
+    def test_direct_alignment_weights_all_sixteen_supervision_points_equally(self) -> None:
+        mask = torch.tensor([True])
+        teacher_router_value = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+        student_router_value = torch.tensor(
+            [[2.0, 0.0]], dtype=torch.float32, requires_grad=True
         )
-        student_layer = torch.tensor(
-            [[2.0, 4.0], [-100.0, -100.0], [1.0, 2.0]],
-            dtype=torch.float32,
-            requires_grad=True,
+        teacher_router = {
+            layer: teacher_router_value.clone() for layer in ROUTER_TEACHER_LAYERS
+        }
+        student_router = {
+            block: student_router_value.clone() for block in ROUTER_STUDENT_BLOCKS
+        }
+        teacher_final = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+        student_final = torch.tensor(
+            [[0.0, 1.0]], dtype=torch.float32, requires_grad=True
         )
-        teacher = {layer: teacher_layer.clone() for layer in TEACHER_LAYERS}
-        student = {layer: student_layer.clone() for layer in STUDENT_LAYERS}
 
-        result = direct_hidden_alignment(teacher, student, mask)
-
-        expected_mse = torch.tensor(2.5)
-        valid_teacher = teacher_layer[mask]
-        valid_student = student_layer[mask]
-        expected_cosine_loss = 1.0 - torch.nn.functional.cosine_similarity(
-            valid_student,
-            valid_teacher,
-            dim=-1,
-        ).mean()
-        expected_total = 0.5 * expected_mse + 0.5 * expected_cosine_loss
-        torch.testing.assert_close(result.mse, expected_mse)
-        torch.testing.assert_close(result.cosine_loss, expected_cosine_loss)
-        torch.testing.assert_close(result.total, expected_total)
-        torch.testing.assert_close(result.mse, torch.stack(result.per_layer_mse).mean())
-        torch.testing.assert_close(
-            result.cosine_loss,
-            torch.stack(result.per_layer_cosine_loss).mean(),
+        result = direct_project01_alignment(
+            teacher_router,
+            student_router,
+            teacher_final,
+            student_final,
+            mask,
         )
-        self.assertEqual(len(result.per_layer_mse), 15)
-        self.assertEqual(len(result.per_layer_cosine_loss), 15)
+
+        torch.testing.assert_close(result.router_mse, torch.tensor(0.5))
+        torch.testing.assert_close(result.router_cosine_loss, torch.tensor(0.0))
+        torch.testing.assert_close(result.final_mse, torch.tensor(1.0))
+        torch.testing.assert_close(result.final_cosine_loss, torch.tensor(1.0))
+        torch.testing.assert_close(result.router_total, torch.tensor(0.25))
+        torch.testing.assert_close(result.final_total, torch.tensor(1.0))
+        torch.testing.assert_close(result.mse, torch.tensor(0.53125))
+        torch.testing.assert_close(result.cosine_loss, torch.tensor(0.0625))
+        torch.testing.assert_close(result.total, torch.tensor(0.296875))
+        self.assertEqual(len(result.per_router_mse), 15)
+        self.assertEqual(len(result.per_router_cosine_loss), 15)
 
     def test_all_valid_positions_including_special_tokens_receive_gradients(self) -> None:
         # Position 0 represents a special token. The loss API has no special-token exclusion.
         mask = torch.tensor([True, True, False])
-        teacher = {
+        teacher_router = {
             layer: torch.zeros(3, 4, dtype=torch.float32)
-            for layer in TEACHER_LAYERS
+            for layer in ROUTER_TEACHER_LAYERS
         }
-        student = {
+        student_router = {
             layer: torch.ones(3, 4, dtype=torch.float32, requires_grad=True)
-            for layer in STUDENT_LAYERS
+            for layer in ROUTER_STUDENT_BLOCKS
         }
+        teacher_final = torch.zeros(3, 4, dtype=torch.float32)
+        student_final = torch.ones(3, 4, dtype=torch.float32, requires_grad=True)
 
-        result = direct_hidden_alignment(teacher, student, mask)
+        result = direct_project01_alignment(
+            teacher_router,
+            student_router,
+            teacher_final,
+            student_final,
+            mask,
+        )
         result.total.backward()
 
-        for layer in STUDENT_LAYERS:
-            self.assertGreater(student[layer].grad[0].abs().sum().item(), 0.0)
-            self.assertGreater(student[layer].grad[1].abs().sum().item(), 0.0)
-            self.assertEqual(student[layer].grad[2].abs().sum().item(), 0.0)
+        for block in ROUTER_STUDENT_BLOCKS:
+            self.assertGreater(student_router[block].grad[0].abs().sum().item(), 0.0)
+            self.assertGreater(student_router[block].grad[1].abs().sum().item(), 0.0)
+            self.assertEqual(student_router[block].grad[2].abs().sum().item(), 0.0)
+        self.assertGreater(student_final.grad[0].abs().sum().item(), 0.0)
+        self.assertGreater(student_final.grad[1].abs().sum().item(), 0.0)
+        self.assertEqual(student_final.grad[2].abs().sum().item(), 0.0)
 
     def test_chunked_fp8_loss_matches_direct_loss_and_gradient(self) -> None:
         torch.manual_seed(7)
         token_count = 5
         width = 11
         mask = torch.tensor([True, True, False, True, False])
-        teacher_fp32 = {
+        teacher_router_fp32 = {
             layer: torch.randn(token_count, width, dtype=torch.float32)
-            for layer in TEACHER_LAYERS
+            for layer in ROUTER_TEACHER_LAYERS
         }
-        teacher_fp8 = {
+        teacher_router_fp8 = {
             layer: quantize_teacher_target_fp8(value)
-            for layer, value in teacher_fp32.items()
+            for layer, value in teacher_router_fp32.items()
         }
-        baseline_student = {
+        teacher_final_fp32 = torch.randn(token_count, width, dtype=torch.float32)
+        teacher_final_fp8 = quantize_teacher_target_fp8(teacher_final_fp32)
+        baseline_student_router = {
             layer: torch.randn(token_count, width, requires_grad=True)
-            for layer in STUDENT_LAYERS
+            for layer in ROUTER_STUDENT_BLOCKS
         }
-        chunked_student = {
+        chunked_student_router = {
             layer: value.detach().clone().requires_grad_(True)
-            for layer, value in baseline_student.items()
+            for layer, value in baseline_student_router.items()
         }
+        baseline_student_final = torch.randn(token_count, width, requires_grad=True)
+        chunked_student_final = baseline_student_final.detach().clone().requires_grad_(True)
 
-        baseline = direct_hidden_alignment(
-            {layer: teacher_fp8[layer].to_fp32() for layer in TEACHER_LAYERS},
-            baseline_student,
+        baseline = direct_project01_alignment(
+            {
+                layer: teacher_router_fp8[layer].to_fp32()
+                for layer in ROUTER_TEACHER_LAYERS
+            },
+            baseline_student_router,
+            teacher_final_fp8.to_fp32(),
+            baseline_student_final,
             mask,
         )
         baseline.total.backward()
-        chunked = chunked_project01_hidden_alignment(
-            teacher_fp8,
-            chunked_student,
+        chunked = chunked_project01_alignment(
+            teacher_router_fp8,
+            chunked_student_router,
+            teacher_final_fp8,
+            chunked_student_final,
             mask,
             chunk_size=2,
             checkpoint_chunks=True,
@@ -114,37 +137,57 @@ class StudentLossTests(unittest.TestCase):
         torch.testing.assert_close(chunked.total, baseline.total)
         torch.testing.assert_close(chunked.mse, baseline.mse)
         torch.testing.assert_close(chunked.cosine_loss, baseline.cosine_loss)
-        for layer in STUDENT_LAYERS:
+        for layer in ROUTER_STUDENT_BLOCKS:
             torch.testing.assert_close(
-                chunked_student[layer].grad,
-                baseline_student[layer].grad,
+                chunked_student_router[layer].grad,
+                baseline_student_router[layer].grad,
             )
+        torch.testing.assert_close(chunked_student_final.grad, baseline_student_final.grad)
 
     def test_wrong_layer_keys_shapes_masks_and_nonfinite_values_fail_loudly(self) -> None:
-        teacher = {
+        teacher_router = {
             layer: torch.zeros(2, 3, dtype=torch.float32)
-            for layer in TEACHER_LAYERS
+            for layer in ROUTER_TEACHER_LAYERS
         }
-        student = {
+        student_router = {
             layer: torch.zeros(2, 3, dtype=torch.float32)
-            for layer in STUDENT_LAYERS
+            for layer in ROUTER_STUDENT_BLOCKS
         }
+        teacher_final = torch.zeros(2, 3, dtype=torch.float32)
+        student_final = torch.zeros(2, 3, dtype=torch.float32)
         mask = torch.ones(2, dtype=torch.bool)
 
-        with self.assertRaisesRegex(ValueError, "teacher hidden keys"):
-            direct_hidden_alignment({2: teacher[2]}, student, mask)
-        with self.assertRaisesRegex(ValueError, "hidden shape mismatch"):
-            direct_hidden_alignment(
-                teacher,
-                {**student, 15: torch.zeros(2, 4)},
+        with self.assertRaisesRegex(ValueError, "teacher router keys"):
+            direct_project01_alignment(
+                {2: teacher_router[2]}, student_router, teacher_final, student_final, mask
+            )
+        with self.assertRaisesRegex(ValueError, "router shape mismatch"):
+            direct_project01_alignment(
+                teacher_router,
+                {**student_router, 15: torch.zeros(2, 4)},
+                teacher_final,
+                student_final,
                 mask,
             )
         with self.assertRaisesRegex(ValueError, "at least one valid position"):
-            direct_hidden_alignment(teacher, student, torch.zeros(2, dtype=torch.bool))
-        with self.assertRaisesRegex(FloatingPointError, "teacher_hidden\[2\]"):
-            direct_hidden_alignment(
-                {**teacher, 2: torch.tensor([[float("nan"), 0.0, 0.0], [0.0, 0.0, 0.0]])},
-                student,
+            direct_project01_alignment(
+                teacher_router,
+                student_router,
+                teacher_final,
+                student_final,
+                torch.zeros(2, dtype=torch.bool),
+            )
+        with self.assertRaisesRegex(FloatingPointError, "teacher_router_input\[2\]"):
+            direct_project01_alignment(
+                {
+                    **teacher_router,
+                    2: torch.tensor(
+                        [[float("nan"), 0.0, 0.0], [0.0, 0.0, 0.0]]
+                    ),
+                },
+                student_router,
+                teacher_final,
+                student_final,
                 mask,
             )
 

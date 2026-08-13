@@ -9,9 +9,13 @@ import unittest
 import torch
 
 from llama_cpp_gemma4_teacher import LlamaCppDistillationBuffers
+from project01_distillation_contract import (
+    FINAL_OUTPUT_TEACHER_LAYER,
+    ROUTER_TEACHER_LAYERS,
+)
 from project01_student_data import LogicalSequence, pack_student_batch
 from project01_teacher_target_fp8 import FP8_DTYPE, ScaledFP8Tensor
-from train_project01_student import TEACHER_LAYERS, collect_teacher_targets
+from train_project01_student import collect_teacher_targets
 
 
 TOKEN_COUNT = 512
@@ -27,11 +31,14 @@ class TinyCudaTeacher:
         sequence_ids: torch.Tensor,
         *,
         hidden_layer_numbers: tuple[int, ...],
+        router_input_layer_numbers: tuple[int, ...],
         chunk_size: int,
     ):
         del positions, sequence_ids
-        if tuple(hidden_layer_numbers) != TEACHER_LAYERS:
-            raise AssertionError("unexpected teacher layer request")
+        if tuple(hidden_layer_numbers) != (FINAL_OUTPUT_TEACHER_LAYER,):
+            raise AssertionError("unexpected teacher final-output layer request")
+        if tuple(router_input_layer_numbers) != ROUTER_TEACHER_LAYERS:
+            raise AssertionError("unexpected teacher router-input layer request")
         if chunk_size != CHUNK_SIZE:
             raise AssertionError("unexpected teacher chunk size")
         for start in range(0, tokens.numel(), chunk_size):
@@ -44,7 +51,8 @@ class TinyCudaTeacher:
                 device="cuda:0",
             ).reshape(1, end - start, TEACHER_HIDDEN)
             yield start, end, LlamaCppDistillationBuffers(
-                hidden_states={layer: hidden for layer in TEACHER_LAYERS}
+                hidden_states={FINAL_OUTPUT_TEACHER_LAYER: hidden + 0.25},
+                router_inputs={layer: hidden for layer in ROUTER_TEACHER_LAYERS},
             )
 
 
@@ -54,6 +62,7 @@ class TeacherTargetFP8CudaIntegration(unittest.TestCase):
             raise RuntimeError("CUDA is required for the FP8 teacher-target integration gate")
         sequence = LogicalSequence.from_identity_ids(
             [index % 262_144 for index in range(TOKEN_COUNT)],
+            physical_row=0,
         )
         batch = pack_student_batch(
             [sequence],
@@ -73,7 +82,7 @@ class TeacherTargetFP8CudaIntegration(unittest.TestCase):
         gc.collect()
         torch.cuda.synchronize()
 
-        encoded = list(targets.hidden.values())
+        encoded = [*targets.router_inputs.values(), targets.final_output]
         for target in encoded:
             self.assertIsInstance(target, ScaledFP8Tensor)
             self.assertEqual(target.values.dtype, FP8_DTYPE)

@@ -40,12 +40,15 @@ class HiddenLayerContractTests(unittest.TestCase):
 
     def test_distillation_layer_30_and_post_norm_final_hidden_are_distinct(self) -> None:
         pre_norm = torch.randn(1, 3, 8)
+        router_input = torch.randn(1, 3, 8)
         post_norm = torch.randn(1, 3, 8)
         buffers = LlamaCppDistillationBuffers(
             hidden_states={NUM_LAYERS: pre_norm},
+            router_inputs={NUM_LAYERS: router_input},
             post_norm_final_hidden=post_norm,
         )
         self.assertIs(buffers.hidden_states[NUM_LAYERS], pre_norm)
+        self.assertIs(buffers.router_inputs[NUM_LAYERS], router_input)
         self.assertIs(buffers.final_hidden, post_norm)
 
     def test_missing_post_norm_final_hidden_fails_loudly(self) -> None:
@@ -57,11 +60,34 @@ class HiddenLayerContractTests(unittest.TestCase):
         capture_builder = getattr(teacher_module, "_hidden_capture_ids", None)
         self.assertTrue(callable(capture_builder), "teacher hidden capture ID builder is missing")
         self.assertEqual(
-            capture_builder((2, NUM_LAYERS), include_post_norm_final_hidden=True),
+            capture_builder(
+                (2, NUM_LAYERS),
+                router_input_layer_numbers=(),
+                include_post_norm_final_hidden=True,
+            ),
             (2, NUM_LAYERS, NUM_LAYERS + 1),
         )
         with self.assertRaises(ValueError):
             _normalize_hidden_layer_numbers([NUM_LAYERS + 1])
+
+    def test_router_input_capture_ids_are_private_and_layer_addressable(self) -> None:
+        capture_builder = teacher_module._hidden_capture_ids
+        router_capture_id = teacher_module._router_input_capture_id
+        self.assertEqual(
+            capture_builder(
+                (NUM_LAYERS,),
+                router_input_layer_numbers=(2, 29, NUM_LAYERS),
+                include_post_norm_final_hidden=False,
+            ),
+            (
+                NUM_LAYERS,
+                router_capture_id(2),
+                router_capture_id(29),
+                router_capture_id(NUM_LAYERS),
+            ),
+        )
+        self.assertGreater(router_capture_id(1), NUM_LAYERS + 1)
+        self.assertEqual(len({router_capture_id(layer) for layer in range(1, 31)}), 30)
 
 
 class BatchSizingTests(unittest.TestCase):
@@ -205,10 +231,15 @@ class MultiSequenceHiddenContractTests(unittest.TestCase):
             [0, 1, 0, 1],
             [0, 0, 1, 1],
             hidden_layer_numbers=[2],
+            router_input_layer_numbers=[2, 29, 30],
             chunk_size=4,
         )
         with self.assertRaisesRegex(RuntimeError, "chunk 0:4.*sequences 0:1"):
             next(chunks)
+        self.assertEqual(
+            teacher._hidden_batch_chunk_cuda.call_args.kwargs["router_input_layer_numbers"],
+            [2, 29, 30],
+        )
 
     def test_llama_equal_sequence_callback_order_is_explicit(self) -> None:
         self.assertEqual(
@@ -327,6 +358,35 @@ class SampledGenerationContractTests(unittest.TestCase):
             with self.subTest(values=values):
                 with self.assertRaises(ValueError):
                     _validate_generation_parameters(vocab_size=262144, **values)
+
+
+class AllPositionArgmaxContractTests(unittest.TestCase):
+    def test_prefill_argmax_returns_one_c_exact_token_per_input_position(self) -> None:
+        class CFunction:
+            def __init__(self) -> None:
+                self.calls: list[tuple[object, ...]] = []
+
+            def __call__(self, *args):
+                self.calls.append(args)
+                token_count = int(args[2].value)
+                output = args[3]
+                for index, token_id in enumerate((17, 23, 42)[:token_count]):
+                    output[index] = token_id
+                return 0
+
+        c_function = CFunction()
+        teacher = object.__new__(LlamaCppGemma4Teacher)
+        teacher._handle = ctypes.c_void_p(1)
+        teacher._lib = types.SimpleNamespace(
+            project01_llama_teacher_prefill_argmax_all=c_function,
+        )
+        teacher.vocab_size = 64
+        teacher.n_batch = 8
+
+        method = getattr(teacher, "prefill_argmax_all_for_tokens", None)
+        self.assertTrue(callable(method), "all-position prefill argmax method is missing")
+        self.assertEqual(method([2, 5, 7]), [17, 23, 42])
+        self.assertEqual(c_function.calls[0][2].value, 3)
 
 
 if __name__ == "__main__":

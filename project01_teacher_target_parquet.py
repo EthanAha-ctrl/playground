@@ -18,12 +18,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from project01_distillation_contract import ROUTER_TEACHER_LAYERS
 from project01_teacher_target_fp8 import FP8_DTYPE, ScaledFP8Tensor
 
 
-TARGET_SHARD_SCHEMA_VERSION = 2
-TARGET_CODEC = "scaled_fp8_e4m3fn_bf16_per_row_direct_hidden_2816_v2"
-TEACHER_LAYERS = tuple(range(2, 31, 2))
+TARGET_SHARD_SCHEMA_VERSION = 4
+TARGET_CODEC = "scaled_fp8_e4m3fn_bf16_per_row_router15_final1_2816_v4"
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
@@ -33,7 +33,8 @@ class LongTeacherTargetRecord:
     token_ids: torch.Tensor
     valid_loss_mask: torch.Tensor
     eligible_mask: torch.Tensor
-    hidden: Mapping[int, ScaledFP8Tensor]
+    router_inputs: Mapping[int, ScaledFP8Tensor]
+    final_output: ScaledFP8Tensor
 
     def __post_init__(self) -> None:
         if self.physical_row_index < 0:
@@ -49,19 +50,29 @@ class LongTeacherTargetRecord:
         ):
             if mask.shape != (token_count,) or mask.dtype != torch.bool:
                 raise TypeError(f"teacher-target {name} must be one-dimensional bool")
-        if set(self.hidden) != set(TEACHER_LAYERS):
-            raise ValueError("teacher-target hidden must contain layers 2,4,...,30")
-        for layer in TEACHER_LAYERS:
-            target = self.hidden[layer]
+        if set(self.router_inputs) != set(ROUTER_TEACHER_LAYERS):
+            raise ValueError(
+                f"teacher-target router inputs must contain layers {ROUTER_TEACHER_LAYERS}"
+            )
+        for layer in ROUTER_TEACHER_LAYERS:
+            target = self.router_inputs[layer]
             if not isinstance(target, ScaledFP8Tensor) or target.shape != (token_count, 2_816):
                 raise ValueError(
-                    f"teacher-target hidden layer {layer} must have shape ({token_count}, 2816)"
+                    f"teacher-target router layer {layer} must have shape ({token_count}, 2816)"
                 )
+        if (
+            not isinstance(self.final_output, ScaledFP8Tensor)
+            or self.final_output.shape != (token_count, 2_816)
+        ):
+            raise ValueError(
+                f"teacher-target final output must have shape ({token_count}, 2816)"
+            )
         devices = {
             self.token_ids.device,
             self.valid_loss_mask.device,
             self.eligible_mask.device,
-            *(self.hidden[layer].device for layer in TEACHER_LAYERS),
+            *(self.router_inputs[layer].device for layer in ROUTER_TEACHER_LAYERS),
+            self.final_output.device,
         }
         if len(devices) != 1:
             raise ValueError("all teacher-target record tensors must share one device")
@@ -149,10 +160,11 @@ def offload_teacher_target_record_to_cpu(
         token_ids=_owned_cpu_copy(record.token_ids),
         valid_loss_mask=_owned_cpu_copy(record.valid_loss_mask),
         eligible_mask=_owned_cpu_copy(record.eligible_mask),
-        hidden={
-            layer: _offload_scaled_fp8_to_cpu(record.hidden[layer])
-            for layer in TEACHER_LAYERS
+        router_inputs={
+            layer: _offload_scaled_fp8_to_cpu(record.router_inputs[layer])
+            for layer in ROUTER_TEACHER_LAYERS
         },
+        final_output=_offload_scaled_fp8_to_cpu(record.final_output),
     )
 
 
@@ -179,13 +191,19 @@ def _schema() -> pa.Schema:
         pa.field("valid_loss_mask", pa.binary()),
         pa.field("eligible_mask", pa.binary()),
     ]
-    for layer in TEACHER_LAYERS:
+    for layer in ROUTER_TEACHER_LAYERS:
         fields.extend(
             [
-                pa.field(f"hidden_l{layer:02d}_values", pa.binary()),
-                pa.field(f"hidden_l{layer:02d}_scales", pa.binary()),
+                pa.field(f"router_l{layer:02d}_values", pa.binary()),
+                pa.field(f"router_l{layer:02d}_scales", pa.binary()),
             ]
         )
+    fields.extend(
+        [
+            pa.field("final_output_values", pa.binary()),
+            pa.field("final_output_scales", pa.binary()),
+        ]
+    )
     return pa.schema(fields)
 
 
@@ -200,10 +218,12 @@ def _record_table(record: LongTeacherTargetRecord) -> pa.Table:
         "valid_loss_mask": [_mask_binary(record.valid_loss_mask)],
         "eligible_mask": [_mask_binary(record.eligible_mask)],
     }
-    for layer in TEACHER_LAYERS:
-        target = record.hidden[layer]
-        payload[f"hidden_l{layer:02d}_values"] = [_binary_tensor(target.values)]
-        payload[f"hidden_l{layer:02d}_scales"] = [_binary_tensor(target.scales)]
+    for layer in ROUTER_TEACHER_LAYERS:
+        target = record.router_inputs[layer]
+        payload[f"router_l{layer:02d}_values"] = [_binary_tensor(target.values)]
+        payload[f"router_l{layer:02d}_scales"] = [_binary_tensor(target.scales)]
+    payload["final_output_values"] = [_binary_tensor(record.final_output.values)]
+    payload["final_output_scales"] = [_binary_tensor(record.final_output.scales)]
     return pa.Table.from_pydict(payload, schema=_schema())
 
 
@@ -523,19 +543,24 @@ def read_teacher_target_shard_strict(
     token_count = scalar["token_count"]
     if not isinstance(token_count, int) or token_count <= 0:
         raise RuntimeError("teacher-target token_count is invalid")
-    hidden = {
+    router_inputs = {
         layer: ScaledFP8Tensor(
-            values=_decode_fp8(scalar[f"hidden_l{layer:02d}_values"], token_count, 2_816),
-            scales=_decode_bf16(scalar[f"hidden_l{layer:02d}_scales"], token_count),
+            values=_decode_fp8(scalar[f"router_l{layer:02d}_values"], token_count, 2_816),
+            scales=_decode_bf16(scalar[f"router_l{layer:02d}_scales"], token_count),
         )
-        for layer in TEACHER_LAYERS
+        for layer in ROUTER_TEACHER_LAYERS
     }
+    final_output = ScaledFP8Tensor(
+        values=_decode_fp8(scalar["final_output_values"], token_count, 2_816),
+        scales=_decode_bf16(scalar["final_output_scales"], token_count),
+    )
     record = LongTeacherTargetRecord(
         physical_row_index=scalar["physical_row_index"],
         token_ids=_decode_int32(scalar["token_ids"], token_count),
         valid_loss_mask=_decode_mask(scalar["valid_loss_mask"], token_count),
         eligible_mask=_decode_mask(scalar["eligible_mask"], token_count),
-        hidden=hidden,
+        router_inputs=router_inputs,
+        final_output=final_output,
     )
     if scalar["eligible_count"] != record.eligible_count:
         raise RuntimeError("teacher-target eligible_count mismatch")

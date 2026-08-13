@@ -9,6 +9,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from project01_distillation_contract import HIDDEN_OBJECTIVE
+
 
 @dataclasses.dataclass(frozen=True)
 class StudentArchitecture:
@@ -234,7 +236,7 @@ def load_student_config(path: Path) -> Project01StudentConfig:
     hidden_objective = str(loss_payload["hidden_objective"])
     _require_exact(
         hidden_objective,
-        "full_gemma_hidden_mse_cosine_v1",
+        HIDDEN_OBJECTIVE,
         "loss.hidden_objective",
     )
     return Project01StudentConfig(

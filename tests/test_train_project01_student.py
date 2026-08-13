@@ -12,6 +12,11 @@ from unittest import mock
 import torch
 
 import train_project01_student
+from project01_distillation_contract import (
+    HIDDEN_OBJECTIVE,
+    ROUTER_STUDENT_BLOCKS,
+    ROUTER_TEACHER_LAYERS,
+)
 from project01_student_checkpoint import (
     CheckpointState,
     TrainingCursor,
@@ -28,6 +33,7 @@ from train_project01_student import (
     TokenWeightedGradientAccumulator,
     ShortStageStopController,
     _prepare_teacher_cpu_inputs,
+    _require_distinct_router_and_final_capture,
     _require_xformers_cutlass,
     _split_teacher_cpu_sequences,
     _write_optimizer_metric,
@@ -274,11 +280,17 @@ class SchedulerAndMetricTests(unittest.TestCase):
             total=torch.tensor(0.875),
             mse=torch.tensor(1.25),
             cosine_loss=torch.tensor(0.5),
-            per_layer_mse=tuple(
-                torch.tensor(float(layer)) for layer in range(1, 16)
+            router_total=torch.tensor(0.75),
+            router_mse=torch.tensor(1.0),
+            router_cosine_loss=torch.tensor(0.5),
+            final_total=torch.tensor(1.0),
+            final_mse=torch.tensor(1.5),
+            final_cosine_loss=torch.tensor(0.5),
+            per_router_mse=tuple(
+                torch.tensor(float(block)) for block in ROUTER_STUDENT_BLOCKS
             ),
-            per_layer_cosine_loss=tuple(
-                torch.tensor(layer / 100.0) for layer in range(1, 16)
+            per_router_cosine_loss=tuple(
+                torch.tensor(block / 100.0) for block in ROUTER_STUDENT_BLOCKS
             ),
         )
         step = GradientStepResult(131_072, 129_000, 3e-4, 1.5)
@@ -290,7 +302,7 @@ class SchedulerAndMetricTests(unittest.TestCase):
             _write_optimizer_metric(
                 left,
                 right,
-                objective="full_gemma_hidden_mse_cosine_v1",
+                objective=HIDDEN_OBJECTIVE,
                 step_number=7,
                 phase="short_structured",
                 step=step,
@@ -305,21 +317,39 @@ class SchedulerAndMetricTests(unittest.TestCase):
         self.assertEqual(row["hidden_mse"], 1.25)
         self.assertEqual(row["hidden_cosine_loss"], 0.5)
         self.assertEqual(row["hidden_cosine_similarity"], 0.5)
-        self.assertEqual(row["hidden_layer_15_mse"], 15.0)
-        self.assertAlmostEqual(row["hidden_layer_15_cosine_similarity"], 0.85)
+        self.assertEqual(row["router_mse"], 1.0)
+        self.assertEqual(row["final_output_mse"], 1.5)
+        self.assertEqual(row["router_teacher_layer_30_mse"], 15.0)
+        self.assertAlmostEqual(row["router_teacher_layer_30_cosine_similarity"], 0.85)
         for retired in ("output_kd", "teacher_entropy", "student_entropy", "top1_agreement"):
             self.assertNotIn(retired, row)
 
 
 class TeacherTargetBoundaryTests(unittest.TestCase):
-    def test_teacher_targets_are_direct_width_2816_scaled_fp8(self) -> None:
+    def test_layer30_router_and_final_capture_must_be_distinct(self) -> None:
+        router_input = torch.ones(2, 3, dtype=torch.float32)
+        with self.assertRaisesRegex(RuntimeError, "same tensor values"):
+            _require_distinct_router_and_final_capture(router_input, router_input.clone())
+        _require_distinct_router_and_final_capture(
+            router_input,
+            router_input + torch.tensor([0.0, 0.0, 1.0]),
+        )
+
+    def test_teacher_targets_are_router15_plus_final_width_2816_scaled_fp8(self) -> None:
         fp32 = torch.ones(2, 2_816, dtype=torch.float32)
         with self.assertRaisesRegex(TypeError, "scaled FP8"):
-            TeacherTargets(hidden={layer: fp32 for layer in range(2, 31, 2)})
+            TeacherTargets(
+                router_inputs={layer: fp32 for layer in ROUTER_TEACHER_LAYERS},
+                final_output=fp32,
+            )
         encoded = quantize_teacher_target_fp8(fp32)
-        targets = TeacherTargets(hidden={layer: encoded for layer in range(2, 31, 2)})
+        targets = TeacherTargets(
+            router_inputs={layer: encoded for layer in ROUTER_TEACHER_LAYERS},
+            final_output=encoded,
+        )
         self.assertEqual(targets.token_count, 2)
-        self.assertEqual(targets.hidden[30].shape, (2, 2_816))
+        self.assertEqual(targets.router_inputs[30].shape, (2, 2_816))
+        self.assertEqual(targets.final_output.shape, (2, 2_816))
 
     def test_teacher_metadata_is_explicit_contiguous_cpu_int32(self) -> None:
         teacher_ids, positions, sequence_ids = _prepare_teacher_cpu_inputs(

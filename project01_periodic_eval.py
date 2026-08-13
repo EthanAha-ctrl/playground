@@ -14,14 +14,19 @@ import sentencepiece as spm
 import torch
 
 from project01_eval_logits import full_vocab_distribution_metrics, select_fixed_prompts
+from project01_distillation_contract import (
+    FINAL_OUTPUT_TEACHER_LAYER,
+    HIDDEN_OBJECTIVE,
+    ROUTER_TEACHER_LAYERS,
+)
 from project01_student_data import LogicalSequence, pack_student_batch
 from project01_student_generation import build_out_of_box_prompt_ids
-from project01_student_loss import TEACHER_LAYERS, direct_hidden_alignment
+from project01_student_loss import direct_project01_alignment
 
 
 PERIODIC_PROMPT_IDS = tuple(range(1, 11))
 FIXED_PROMPTS_PATH = Path("prompts/gemma4_26b_a4b_100.jsonl")
-PERIODIC_EVAL_OBJECTIVE = "full_gemma_hidden_mse_cosine_v1"
+PERIODIC_EVAL_OBJECTIVE = HIDDEN_OBJECTIVE
 _PERIODIC_BASE_FIELDS = frozenset(
     {
         "schema_version",
@@ -33,13 +38,20 @@ _PERIODIC_BASE_FIELDS = frozenset(
         "top1_agreement",
         "hidden_mse",
         "hidden_cosine_similarity",
+        "router_mse",
+        "router_cosine_similarity",
+        "final_output_mse",
+        "final_output_cosine_similarity",
     }
 )
 _PERIODIC_LAYER_FIELDS = frozenset(
-    {f"hidden_layer_{layer}_mse" for layer in range(1, 16)}
+    {
+        f"router_teacher_layer_{layer}_mse"
+        for layer in ROUTER_TEACHER_LAYERS
+    }
     | {
-        f"hidden_layer_{layer}_cosine_similarity"
-        for layer in range(1, 16)
+        f"router_teacher_layer_{layer}_cosine_similarity"
+        for layer in ROUTER_TEACHER_LAYERS
     }
 )
 PERIODIC_EVAL_FIELDS = _PERIODIC_BASE_FIELDS | _PERIODIC_LAYER_FIELDS
@@ -101,8 +113,12 @@ def validate_periodic_eval_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]
         raise ValueError(
             "periodic evaluation hidden_cosine_similarity must be in [-1, 1]"
         )
-    for layer in range(1, 16):
-        field = f"hidden_layer_{layer}_cosine_similarity"
+    for field in (
+        "hidden_cosine_similarity",
+        "router_cosine_similarity",
+        "final_output_cosine_similarity",
+        *(f"router_teacher_layer_{layer}_cosine_similarity" for layer in ROUTER_TEACHER_LAYERS),
+    ):
         if not -1.0 <= float(row[field]) <= 1.0:
             raise ValueError(f"periodic evaluation {field} must be in [-1, 1]")
     return row
@@ -292,20 +308,28 @@ def build_periodic_eval_report(
         "top1_agreement",
         "hidden_mse",
         "hidden_cosine_similarity",
-        "layer_hidden_mse",
-        "layer_hidden_cosine_similarity",
+        "router_mse",
+        "router_cosine_similarity",
+        "final_output_mse",
+        "final_output_cosine_similarity",
+        "router_layer_mse",
+        "router_layer_cosine_similarity",
     }
     scalar_values: dict[str, list[float]] = {
         "teacher_entropy": [],
         "student_entropy": [],
         "hidden_mse": [],
         "hidden_cosine_similarity": [],
+        "router_mse": [],
+        "router_cosine_similarity": [],
+        "final_output_mse": [],
+        "final_output_cosine_similarity": [],
     }
     layer_mse: dict[str, list[float]] = {
-        str(layer): [] for layer in range(1, 16)
+        str(layer): [] for layer in ROUTER_TEACHER_LAYERS
     }
     layer_cosine: dict[str, list[float]] = {
-        str(layer): [] for layer in range(1, 16)
+        str(layer): [] for layer in ROUTER_TEACHER_LAYERS
     }
     agreements: list[bool] = []
     for index, record in enumerate(records):
@@ -346,8 +370,8 @@ def build_periodic_eval_report(
                 )
             scalar_values[field].append(float(value))
         for field, destination in (
-            ("layer_hidden_mse", layer_mse),
-            ("layer_hidden_cosine_similarity", layer_cosine),
+            ("router_layer_mse", layer_mse),
+            ("router_layer_cosine_similarity", layer_cosine),
         ):
             values = record[field]
             if not isinstance(values, Mapping) or set(values) != set(destination):
@@ -380,21 +404,33 @@ def build_periodic_eval_report(
         "hidden_cosine_similarity": _finite_mean(
             scalar_values["hidden_cosine_similarity"], "hidden cosine similarity"
         ),
+        "router_mse": _finite_mean(scalar_values["router_mse"], "router MSE"),
+        "router_cosine_similarity": _finite_mean(
+            scalar_values["router_cosine_similarity"], "router cosine similarity"
+        ),
+        "final_output_mse": _finite_mean(
+            scalar_values["final_output_mse"], "final-output MSE"
+        ),
+        "final_output_cosine_similarity": _finite_mean(
+            scalar_values["final_output_cosine_similarity"],
+            "final-output cosine similarity",
+        ),
     }
     report.update(
         {
-            f"hidden_layer_{layer}_mse": _finite_mean(
-                layer_mse[str(layer)], f"layer {layer} hidden MSE"
+            f"router_teacher_layer_{layer}_mse": _finite_mean(
+                layer_mse[str(layer)], f"teacher layer {layer} router MSE"
             )
-            for layer in range(1, 16)
+            for layer in ROUTER_TEACHER_LAYERS
         }
     )
     report.update(
         {
-            f"hidden_layer_{layer}_cosine_similarity": _finite_mean(
-                layer_cosine[str(layer)], f"layer {layer} hidden cosine similarity"
+            f"router_teacher_layer_{layer}_cosine_similarity": _finite_mean(
+                layer_cosine[str(layer)],
+                f"teacher layer {layer} router cosine similarity",
             )
-            for layer in range(1, 16)
+            for layer in ROUTER_TEACHER_LAYERS
         }
     )
     return validate_periodic_eval_metrics(report)
@@ -457,12 +493,13 @@ def run_periodic_training_evaluation(
             ).to(frozen_embedding.device)
             teacher_buffers = teacher.distillation_buffers_for_tokens(
                 prompt_token_ids,
-                hidden_layer_numbers=TEACHER_LAYERS,
+                hidden_layer_numbers=(FINAL_OUTPUT_TEACHER_LAYER,),
+                router_input_layer_numbers=ROUTER_TEACHER_LAYERS,
                 return_final_hidden_states=True,
             )
-            teacher_hidden = {
-                layer: teacher_buffers.hidden_states[layer].squeeze(0)
-                for layer in TEACHER_LAYERS
+            teacher_router_inputs = {
+                layer: teacher_buffers.router_inputs[layer].squeeze(0)
+                for layer in ROUTER_TEACHER_LAYERS
             }
             output = student(
                 batch.student_ids,
@@ -471,9 +508,11 @@ def run_periodic_training_evaluation(
             )
             if output.logits is not None:
                 raise RuntimeError("periodic evaluation unexpectedly materialized logits")
-            losses = direct_hidden_alignment(
-                teacher_hidden,
-                output.layer_hidden,
+            losses = direct_project01_alignment(
+                teacher_router_inputs,
+                output.router_inputs,
+                teacher_buffers.hidden_states[FINAL_OUTPUT_TEACHER_LAYER].squeeze(0),
+                output.final_output,
                 batch.valid_loss_mask,
             )
             teacher_distribution = full_vocab_distribution_metrics(
@@ -499,14 +538,26 @@ def run_periodic_training_evaluation(
                     "hidden_cosine_similarity": float(
                         1.0 - losses.cosine_loss.detach().item()
                     ),
-                    "layer_hidden_mse": {
+                    "router_mse": float(losses.router_mse.detach().item()),
+                    "router_cosine_similarity": float(
+                        1.0 - losses.router_cosine_loss.detach().item()
+                    ),
+                    "final_output_mse": float(losses.final_mse.detach().item()),
+                    "final_output_cosine_similarity": float(
+                        1.0 - losses.final_cosine_loss.detach().item()
+                    ),
+                    "router_layer_mse": {
                         str(layer): float(value.detach().item())
-                        for layer, value in enumerate(losses.per_layer_mse, start=1)
+                        for layer, value in zip(
+                            ROUTER_TEACHER_LAYERS,
+                            losses.per_router_mse,
+                        )
                     },
-                    "layer_hidden_cosine_similarity": {
+                    "router_layer_cosine_similarity": {
                         str(layer): float(1.0 - value.detach().item())
-                        for layer, value in enumerate(
-                            losses.per_layer_cosine_loss, start=1
+                        for layer, value in zip(
+                            ROUTER_TEACHER_LAYERS,
+                            losses.per_router_cosine_loss,
                         )
                     },
                 }
@@ -516,7 +567,7 @@ def run_periodic_training_evaluation(
                 teacher_distribution,
                 losses,
                 output,
-                teacher_hidden,
+                teacher_router_inputs,
                 teacher_buffers,
                 batch,
                 sequence,

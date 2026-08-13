@@ -22,6 +22,11 @@ from torch.utils.tensorboard import SummaryWriter
 
 from gguf_reader import GGUFReader
 from llama_cpp_gemma4_teacher import LlamaCppGemma4Teacher
+from project01_distillation_contract import (
+    FINAL_OUTPUT_TEACHER_LAYER,
+    HIDDEN_OBJECTIVE,
+    ROUTER_TEACHER_LAYERS,
+)
 from project01_eval_logits import (
     full_vocab_distribution_metrics,
     select_fixed_prompts,
@@ -39,12 +44,12 @@ from project01_student_generation import (
     greedy_student_generation,
     load_special_student_ids,
 )
-from project01_student_loss import TEACHER_LAYERS, direct_hidden_alignment
+from project01_student_loss import direct_project01_alignment
 from project01_student_model import build_student
 
 
 FIXED_PROMPTS = Path("prompts/gemma4_26b_a4b_100.jsonl")
-DIRECT_HIDDEN_OBJECTIVE = "full_gemma_hidden_mse_cosine_v1"
+DIRECT_HIDDEN_OBJECTIVE = HIDDEN_OBJECTIVE
 REQUIRED_METRIC_FIELDS = frozenset(
     {
         "step",
@@ -58,7 +63,10 @@ REQUIRED_METRIC_FIELDS = frozenset(
         "tokens_per_second",
         "gpu_memory_reserved_mib",
     }
-    | {f"hidden_layer_{layer}_mse" for layer in range(1, 16)}
+    | {
+        f"router_teacher_layer_{layer}_mse"
+        for layer in ROUTER_TEACHER_LAYERS
+    }
 )
 
 
@@ -74,7 +82,8 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
     required = {
         "prompt_id",
         "objective",
-        "layer_hidden_mse",
+        "router_layer_mse",
+        "final_output_mse",
         "teacher_entropy",
         "student_entropy",
         "teacher_top1_id",
@@ -89,7 +98,8 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
         "markers",
         "non_finite_count",
     }
-    layer_values = {str(layer): [] for layer in range(1, 16)}
+    layer_values = {str(layer): [] for layer in ROUTER_TEACHER_LAYERS}
+    final_output_mse_values: list[float] = []
     generation_records: list[dict[str, Any]] = []
     teacher_entropies: list[float] = []
     student_entropies: list[float] = []
@@ -104,11 +114,17 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
                 f"evaluation record {record_index} objective must be "
                 f"{DIRECT_HIDDEN_OBJECTIVE!r}"
             )
-        layers = record["layer_hidden_mse"]
+        layers = record["router_layer_mse"]
         if not isinstance(layers, dict) or set(layers) != set(layer_values):
             raise ValueError(f"evaluation record {record_index} has an invalid layer map")
         for layer in layer_values:
             layer_values[layer].append(float(layers[layer]))
+        final_output_mse = float(record["final_output_mse"])
+        if not math.isfinite(final_output_mse):
+            raise FloatingPointError(
+                f"evaluation record {record_index} final-output MSE is non-finite"
+            )
+        final_output_mse_values.append(final_output_mse)
         if record["non_finite_count"] != 0:
             raise FloatingPointError(
                 f"evaluation record {record_index} reports non-finite tensors"
@@ -165,13 +181,17 @@ def build_evaluation_report(records: Sequence[Mapping[str, Any]]) -> dict[str, A
         "schema_version": 3,
         "objective": DIRECT_HIDDEN_OBJECTIVE,
         "prompt_count": len(records),
-        "layer_hidden_mse": {
-            layer: _finite_mean(values, f"layer {layer} hidden MSE")
+        "router_layer_mse": {
+            layer: _finite_mean(values, f"teacher layer {layer} router MSE")
             for layer, values in layer_values.items()
         },
         "mean_hidden_mse": _finite_mean(
             [value for values in layer_values.values() for value in values],
             "mean hidden MSE",
+        ),
+        "mean_final_output_mse": _finite_mean(
+            final_output_mse_values,
+            "mean final-output MSE",
         ),
         "termination_rate": sum(bool(record["terminated"]) for record in records)
         / len(records),
@@ -273,10 +293,18 @@ def render_summary_png(
         axis.set_xlabel("eligible tokens")
         axis.grid(alpha=0.25)
         axis.legend(fontsize=8)
-    layer_report = evaluation_report["layer_hidden_mse"]
-    axes.flat[5].bar(range(1, 16), [layer_report[str(layer)] for layer in range(1, 16)])
-    axes.flat[5].set_title("Prompt hidden MSE by layer")
-    axes.flat[5].set_xlabel("student layer")
+    layer_report = evaluation_report["router_layer_mse"]
+    axes.flat[5].bar(
+        range(len(ROUTER_TEACHER_LAYERS)),
+        [layer_report[str(layer)] for layer in ROUTER_TEACHER_LAYERS],
+    )
+    axes.flat[5].set_xticks(
+        range(len(ROUTER_TEACHER_LAYERS)),
+        [str(layer) for layer in ROUTER_TEACHER_LAYERS],
+        rotation=45,
+    )
+    axes.flat[5].set_title("Prompt router-input MSE")
+    axes.flat[5].set_xlabel("teacher layer")
     axes.flat[6].bar(
         ("teacher", "student"),
         (
@@ -367,17 +395,20 @@ def run_evaluation(
             ).to("cuda:0")
             teacher_buffers = teacher.distillation_buffers_for_tokens(
                 prompt_token_ids,
-                hidden_layer_numbers=TEACHER_LAYERS,
+                hidden_layer_numbers=(FINAL_OUTPUT_TEACHER_LAYER,),
+                router_input_layer_numbers=ROUTER_TEACHER_LAYERS,
                 return_final_hidden_states=True,
             )
-            teacher_hidden = {
-                layer: teacher_buffers.hidden_states[layer].squeeze(0)
-                for layer in TEACHER_LAYERS
+            teacher_router_inputs = {
+                layer: teacher_buffers.router_inputs[layer].squeeze(0)
+                for layer in ROUTER_TEACHER_LAYERS
             }
             output = student(batch.student_ids, batch.attention_metadata, return_logits=False)
-            losses = direct_hidden_alignment(
-                teacher_hidden,
-                output.layer_hidden,
+            losses = direct_project01_alignment(
+                teacher_router_inputs,
+                output.router_inputs,
+                teacher_buffers.hidden_states[FINAL_OUTPUT_TEACHER_LAYER].squeeze(0),
+                output.final_output,
                 batch.valid_loss_mask,
             )
             teacher_distribution = full_vocab_distribution_metrics(
@@ -394,10 +425,14 @@ def run_evaluation(
                 {
                     "prompt_id": prompt["id"],
                     "objective": config.hidden_objective,
-                    "layer_hidden_mse": {
+                    "router_layer_mse": {
                         str(layer): float(value.detach().item())
-                        for layer, value in enumerate(losses.per_layer_mse, start=1)
+                        for layer, value in zip(
+                            ROUTER_TEACHER_LAYERS,
+                            losses.per_router_mse,
+                        )
                     },
+                    "final_output_mse": float(losses.final_mse.detach().item()),
                     "teacher_entropy": teacher_distribution.entropy,
                     "student_entropy": student_distribution.entropy,
                     "teacher_top1_id": teacher_distribution.top1_id,
@@ -431,7 +466,7 @@ def run_evaluation(
                 teacher_distribution,
                 losses,
                 output,
-                teacher_hidden,
+                teacher_router_inputs,
                 teacher_buffers,
                 batch,
                 sequence,

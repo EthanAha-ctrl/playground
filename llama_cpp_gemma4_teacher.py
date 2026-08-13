@@ -35,6 +35,7 @@ DISTILLATION_BACKEND_ERROR = (
     "host tensors, NumPy hidden buffers, and CPU fallback are forbidden."
 )
 _POST_NORM_FINAL_HIDDEN_CAPTURE_ID = NUM_LAYERS + 1
+_ROUTER_INPUT_CAPTURE_ID_BASE = 1_000
 
 
 @dataclasses.dataclass(frozen=True)
@@ -118,9 +119,10 @@ class LlamaCppGenerationResult:
 
 @dataclasses.dataclass(frozen=True)
 class LlamaCppDistillationBuffers:
-    """CUDA-resident pre-final-norm layer taps and optional post-norm final hidden."""
+    """CUDA-resident block outputs, router inputs, and optional post-norm hidden."""
 
     hidden_states: dict[int, torch.Tensor]
+    router_inputs: dict[int, torch.Tensor] = dataclasses.field(default_factory=dict)
     post_norm_final_hidden: torch.Tensor | None = None
 
     @property
@@ -154,12 +156,24 @@ def _normalize_hidden_layer_numbers(
 def _hidden_capture_ids(
     hidden_layer_numbers: tuple[int, ...] | list[int],
     *,
+    router_input_layer_numbers: tuple[int, ...] | list[int] = (),
     include_post_norm_final_hidden: bool,
 ) -> tuple[int, ...]:
     layers = _normalize_hidden_layer_numbers(hidden_layer_numbers)
+    router_layers = (
+        _normalize_hidden_layer_numbers(router_input_layer_numbers)
+        if router_input_layer_numbers
+        else ()
+    )
+    capture_ids = (*layers, *(_router_input_capture_id(layer) for layer in router_layers))
     if include_post_norm_final_hidden:
-        return (*layers, _POST_NORM_FINAL_HIDDEN_CAPTURE_ID)
-    return layers
+        return (*capture_ids, _POST_NORM_FINAL_HIDDEN_CAPTURE_ID)
+    return capture_ids
+
+
+def _router_input_capture_id(layer_number: int) -> int:
+    normalized = _normalize_hidden_layer_numbers((layer_number,))
+    return _ROUTER_INPUT_CAPTURE_ID_BASE + normalized[0]
 
 
 def _as_path(value: str | PathLike[str] | Path) -> Path:
@@ -333,6 +347,13 @@ def _load_cdll(config: LlamaCppBuildConfig | None = None) -> ctypes.CDLL:
         ctypes.POINTER(_TeacherGateMetrics),
     ]
     lib.project01_llama_teacher_generation_gate.restype = ctypes.c_int32
+    lib.project01_llama_teacher_prefill_argmax_all.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.project01_llama_teacher_prefill_argmax_all.restype = ctypes.c_int32
     lib.project01_llama_teacher_generate.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(ctypes.c_int32),
@@ -708,6 +729,7 @@ class LlamaCppGemma4Teacher:
         position_start: int,
         clear_kv: bool,
         hidden_layer_numbers: tuple[int, ...] | list[int],
+        router_input_layer_numbers: tuple[int, ...] | list[int] = (),
         include_post_norm_final_hidden: bool = False,
     ) -> LlamaCppDistillationBuffers:
         if not torch.cuda.is_available():
@@ -721,8 +743,14 @@ class LlamaCppGemma4Teacher:
             n_batch=self.n_batch,
         )
         layers = _normalize_hidden_layer_numbers(hidden_layer_numbers)
+        router_layers = (
+            _normalize_hidden_layer_numbers(router_input_layer_numbers)
+            if router_input_layer_numbers
+            else ()
+        )
         capture_ids = _hidden_capture_ids(
             layers,
+            router_input_layer_numbers=router_layers,
             include_post_norm_final_hidden=include_post_norm_final_hidden,
         )
         cuda_device = torch.device("cuda", 0)
@@ -753,6 +781,10 @@ class LlamaCppGemma4Teacher:
             raise RuntimeError(_last_error(self._lib))
         return LlamaCppDistillationBuffers(
             hidden_states={layer_number: captured[layer_number] for layer_number in layers},
+            router_inputs={
+                layer_number: captured[_router_input_capture_id(layer_number)]
+                for layer_number in router_layers
+            },
             post_norm_final_hidden=(
                 captured[_POST_NORM_FINAL_HIDDEN_CAPTURE_ID]
                 if include_post_norm_final_hidden
@@ -768,6 +800,7 @@ class LlamaCppGemma4Teacher:
         *,
         clear_kv: bool,
         hidden_layer_numbers: tuple[int, ...] | list[int],
+        router_input_layer_numbers: tuple[int, ...] | list[int] = (),
     ) -> LlamaCppDistillationBuffers:
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA is required for Project01 teacher hidden extraction")
@@ -783,19 +816,29 @@ class LlamaCppGemma4Teacher:
                 f"packed hidden chunk length {token_ids.shape[0]} exceeds n_ubatch {self.n_ubatch}"
             )
         layers = _normalize_hidden_layer_numbers(hidden_layer_numbers)
+        router_layers = (
+            _normalize_hidden_layer_numbers(router_input_layer_numbers)
+            if router_input_layer_numbers
+            else ()
+        )
+        capture_ids = _hidden_capture_ids(
+            layers,
+            router_input_layer_numbers=router_layers,
+            include_post_norm_final_hidden=False,
+        )
         cuda_device = torch.device("cuda", 0)
-        hidden_states = {
-            layer_number: torch.empty(
+        captured = {
+            capture_id: torch.empty(
                 (1, token_ids.shape[0], self.hidden_size),
                 dtype=torch.float32,
                 device=cuda_device,
             )
-            for layer_number in layers
+            for capture_id in capture_ids
         }
-        layer_array = np.ascontiguousarray(layers, dtype=np.int32)
-        pointer_array_type = ctypes.c_void_p * len(layers)
+        layer_array = np.ascontiguousarray(capture_ids, dtype=np.int32)
+        pointer_array_type = ctypes.c_void_p * len(capture_ids)
         output_pointers = pointer_array_type(
-            *(ctypes.c_void_p(hidden_states[layer_number].data_ptr()) for layer_number in layers)
+            *(ctypes.c_void_p(captured[capture_id].data_ptr()) for capture_id in capture_ids)
         )
         rc = self._lib.project01_llama_teacher_hidden_cuda_batch_chunk(
             self._handle,
@@ -806,7 +849,7 @@ class LlamaCppGemma4Teacher:
             ctypes.c_bool(clear_kv),
             layer_array.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             output_pointers,
-            ctypes.c_int32(len(layers)),
+            ctypes.c_int32(len(capture_ids)),
         )
         if rc != 0:
             raise RuntimeError(_last_error(self._lib))
@@ -820,11 +863,17 @@ class LlamaCppGemma4Teacher:
                 dtype=torch.long,
                 device=cuda_device,
             )
-            hidden_states = {
-                layer_number: hidden.index_select(1, inverse_order).contiguous()
-                for layer_number, hidden in hidden_states.items()
+            captured = {
+                capture_id: hidden.index_select(1, inverse_order).contiguous()
+                for capture_id, hidden in captured.items()
             }
-        return LlamaCppDistillationBuffers(hidden_states=hidden_states)
+        return LlamaCppDistillationBuffers(
+            hidden_states={layer_number: captured[layer_number] for layer_number in layers},
+            router_inputs={
+                layer_number: captured[_router_input_capture_id(layer_number)]
+                for layer_number in router_layers
+            },
+        )
 
     def distillation_chunks_for_packed_batch(
         self,
@@ -833,6 +882,7 @@ class LlamaCppGemma4Teacher:
         sequence_ids: torch.Tensor | np.ndarray | list[int],
         *,
         hidden_layer_numbers: tuple[int, ...] | list[int],
+        router_input_layer_numbers: tuple[int, ...] | list[int] = (),
         chunk_size: int = DEFAULT_N_UBATCH_LIMIT,
     ):
         """Yield CUDA hidden chunks while retaining isolated per-sequence KV state."""
@@ -861,6 +911,7 @@ class LlamaCppGemma4Teacher:
                     chunk_sequences,
                     clear_kv=start == 0,
                     hidden_layer_numbers=hidden_layer_numbers,
+                    router_input_layer_numbers=router_input_layer_numbers,
                 )
             except RuntimeError as exc:
                 raise RuntimeError(
@@ -876,6 +927,7 @@ class LlamaCppGemma4Teacher:
         loss_mask: torch.Tensor | np.ndarray | list[int] | list[bool] | None = None,
         *,
         hidden_layer_numbers: tuple[int, ...] | list[int],
+        router_input_layer_numbers: tuple[int, ...] | list[int] = (),
         logit_token_ids: torch.Tensor | np.ndarray | list[int] | tuple[int, ...] | None = None,
         return_last_only: bool = False,
         return_final_hidden_states: bool = False,
@@ -894,6 +946,7 @@ class LlamaCppGemma4Teacher:
             position_start=0,
             clear_kv=True,
             hidden_layer_numbers=hidden_layer_numbers,
+            router_input_layer_numbers=router_input_layer_numbers,
             include_post_norm_final_hidden=return_final_hidden_states,
         )
 
@@ -1065,3 +1118,26 @@ class LlamaCppGemma4Teacher:
             prompt_tokens_per_second=float(metrics.prompt_tokens_per_second),
             decode_tokens_per_second=float(metrics.decode_tokens_per_second),
         )
+
+    @torch.inference_mode()
+    def prefill_argmax_all_for_tokens(
+        self,
+        tokens: torch.Tensor | np.ndarray | list[int] | list[list[int]],
+    ) -> list[int]:
+        """Return llama.cpp's exact quantized-head argmax for every prefill position."""
+        token_ids = _normalize_tokens(tokens)
+        if token_ids.shape[0] > self.n_batch:
+            raise ValueError(
+                f"all-position prefill token count {token_ids.shape[0]} exceeds "
+                f"n_batch {self.n_batch}"
+            )
+        predictions = np.empty(token_ids.shape[0], dtype=np.int32)
+        rc = self._lib.project01_llama_teacher_prefill_argmax_all(
+            self._handle,
+            token_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.c_int32(token_ids.shape[0]),
+            predictions.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        if rc != 0:
+            raise RuntimeError(_last_error(self._lib))
+        return [int(token_id) for token_id in predictions.tolist()]

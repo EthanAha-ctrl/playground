@@ -49,7 +49,7 @@ def _student_fixture() -> tuple[StudentArchitecture, dict[str, torch.Tensor], to
 
 
 class Project01StudentGGUFTests(unittest.TestCase):
-    def test_physical_attention_pattern_includes_both_teacher_faithful_tail_blocks(self) -> None:
+    def test_physical_attention_pattern_is_fifteen_uniform_pull_down_blocks(self) -> None:
         architecture = _tiny_architecture()
 
         self.assertEqual(
@@ -69,12 +69,11 @@ class Project01StudentGGUFTests(unittest.TestCase):
                 "full",
                 "sliding",
                 "sliding",
-                "sliding",
                 "full",
             ),
         )
 
-    def test_tensor_map_preserves_dense_and_tail_weights_and_ties_output(self) -> None:
+    def test_tensor_map_preserves_standard_blocks_and_ties_output(self) -> None:
         architecture, state, embedding = _student_fixture()
 
         tensors = build_project01_gguf_tensor_map(
@@ -92,12 +91,8 @@ class Project01StudentGGUFTests(unittest.TestCase):
             state["blocks.0.attention.o_proj.weight"].float().numpy(),
         )
         np.testing.assert_array_equal(
-            tensors["blk.14.post_ffw_norm_1.weight"],
-            state["tail_blocks.0.shared_post_ffn_norm.weight"].float().numpy(),
-        )
-        np.testing.assert_array_equal(
             tensors["blk.14.post_ffw_norm.weight"],
-            state["tail_blocks.0.combined_post_ffn_norm.weight"].float().numpy(),
+            state["blocks.14.post_ffn_norm.weight"].float().numpy(),
         )
         self.assertIn("blk.0.post_attention_norm.weight", tensors)
         self.assertIn("blk.0.post_ffw_norm.weight", tensors)
@@ -110,7 +105,7 @@ class Project01StudentGGUFTests(unittest.TestCase):
         self.assertNotIn("output.weight", tensors)
         self.assertNotIn("blk.13.ffn_gate_inp.weight", tensors)
 
-    def test_tail_routed_branch_is_present_and_exactly_zero(self) -> None:
+    def test_export_contains_no_router_or_expert_tensors(self) -> None:
         architecture, state, embedding = _student_fixture()
 
         tensors = build_project01_gguf_tensor_map(
@@ -119,18 +114,8 @@ class Project01StudentGGUFTests(unittest.TestCase):
             frozen_embedding=embedding,
         )
 
-        for layer in (14, 15):
-            self.assertEqual(tensors[f"blk.{layer}.ffn_gate_inp.weight"].shape, (1, 4))
-            self.assertEqual(tensors[f"blk.{layer}.ffn_gate_exps.weight"].shape, (1, 1, 4))
-            self.assertEqual(tensors[f"blk.{layer}.ffn_up_exps.weight"].shape, (1, 1, 4))
-            self.assertEqual(tensors[f"blk.{layer}.ffn_down_exps.weight"].shape, (1, 4, 1))
-            for suffix in (
-                "ffn_gate_inp.weight",
-                "ffn_gate_exps.weight",
-                "ffn_up_exps.weight",
-                "ffn_down_exps.weight",
-            ):
-                self.assertTrue(np.count_nonzero(tensors[f"blk.{layer}.{suffix}"]) == 0)
+        self.assertFalse(any("exps" in name for name in tensors))
+        self.assertFalse(any("ffn_gate_inp" in name for name in tensors))
 
     def test_full_attention_rope_frequency_mask_matches_gemma4_proportional_rope(self) -> None:
         architecture, state, embedding = _student_fixture()
@@ -204,10 +189,10 @@ class Project01StudentGGUFTests(unittest.TestCase):
             self.assertFalse(output_path.with_suffix(".gguf.tmp").exists())
             reader = gguf.GGUFReader(output_path)
             self.assertEqual(reader.fields["general.architecture"].contents(), "gemma4")
-            self.assertEqual(reader.fields["gemma4.block_count"].contents(), 16)
+            self.assertEqual(reader.fields["gemma4.block_count"].contents(), 15)
             self.assertEqual(
                 reader.fields["gemma4.attention.sliding_window_pattern"].contents(),
-                [True, True, False, True, True, False, True, True, False, True, True, False, True, True, True, False],
+                [True, True, False, True, True, False, True, True, False, True, True, False, True, True, False],
             )
             self.assertEqual(reader.fields["tokenizer.ggml.tokens"].contents()[3], "a")
             self.assertEqual(reader.fields["tokenizer.ggml.merges"].contents(), ["a b"])
