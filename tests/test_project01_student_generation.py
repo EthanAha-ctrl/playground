@@ -32,6 +32,7 @@ class FakeLingTokenizer:
     user_token_id = 6
     assistant_token_id = 7
     turn_start_token_id = 8
+    ling_template_only_token_id = 42
 
     _PIECE_TO_ID = {
         "<bos>": bos_token_id,
@@ -65,12 +66,14 @@ class FakeLingTokenizer:
         if add_generation_prompt:
             rendered += "<|assistant|><|turn>model\n"
         if tokenize:
-            return self.encode(
-                rendered,
-                out_type=int,
-                add_bos=False,
-                add_eos=False,
-            )
+            return [
+                self.bos_token_id,
+                self.system_token_id,
+                self.user_token_id,
+                self.eog_token_id,
+                self.assistant_token_id,
+                self.ling_template_only_token_id,
+            ]
         return rendered
 
     def encode(
@@ -125,8 +128,10 @@ class StudentGenerationTests(unittest.TestCase):
     def test_ling_prompt_matches_structured_training_template_tokens(self) -> None:
         tokenizer = FakeLingTokenizer()
         prompt = "What is the capital of France?"
+        messages = [{"role": "user", "content": prompt}]
+        expected_call = ((("user", prompt),), True, True)
         expected_ids = tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}],
+            messages,
             tokenize=True,
             add_generation_prompt=True,
         )
@@ -148,11 +153,15 @@ class StudentGenerationTests(unittest.TestCase):
         except (AttributeError, RuntimeError, TypeError) as error:
             self.fail(f"Ling OOB chat-template contract is missing: {error}")
 
-        self.assertEqual(prompt_ids, expected_ids)
         self.assertEqual(
-            len(tokenizer.apply_chat_template_calls),
-            2,
-            "OOB prompt construction must call the same Ling apply_chat_template method as training",
+            tokenizer.apply_chat_template_calls,
+            [expected_call, expected_call],
+            "training and OOB must call Ling apply_chat_template with identical arguments",
+        )
+        self.assertEqual(
+            prompt_ids,
+            expected_ids,
+            "OOB must use the token IDs returned by Ling apply_chat_template",
         )
 
     def test_generation_stops_on_eog(self) -> None:
