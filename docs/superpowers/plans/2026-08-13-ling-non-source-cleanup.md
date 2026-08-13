@@ -387,6 +387,7 @@ git commit -m "test: migrate teacher targets to Ling twelve-router schema"
 在 `tests/test_train_project01_student.py` 中：
 
 - 删除 `reasoning_physical_row`、long phase、deferred manifest、phase2/phase3 source inspection。
+- 删除 `_require_xformers_cutlass` import 和 `test_xformers_cutlass_dependency_is_exact_and_available`；它只验证退役 Gemma student 的 xFormers 0.0.35 runtime，不为 Ling 创建替代测试。
 - 保留 exact resume、metrics trim、10M monotonic threshold、stop deferral、second signal abort、global scheduler、EOF completion、token-weighted accumulation、frozen optimizer exclusion、static buckets 与 CLI default。
 - 将 layer30 router/final distinct test 改为 teacher layer 24 router-input 与 layer 24 pre-final-normalization output distinct。
 - target fixture 改成 12 router + final、width 1536、scaled FP8。
