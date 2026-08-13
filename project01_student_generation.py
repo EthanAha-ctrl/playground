@@ -60,15 +60,28 @@ def build_out_of_box_prompt_ids(
     bos_id = int(tokenizer.bos_id())
     bos_piece = tokenizer.id_to_piece(bos_id)
     rendered = Template(chat_template_source).render(
-        messages=[{"role": "user", "content": prompt}],
+        messages=[
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": ""},
+        ],
         tools=None,
         bos_token=bos_piece,
         enable_thinking=False,
-        add_generation_prompt=True,
+        add_generation_prompt=False,
     )
     if not rendered.startswith(bos_piece):
         raise RuntimeError("non-thinking prompt rendered without initial BOS")
-    return [bos_id] + [
+    empty_model_turn_suffix = "<turn|>\n"
+    if not rendered.endswith(empty_model_turn_suffix):
+        raise RuntimeError(
+            "non-thinking empty model turn lacks the expected final terminator"
+        )
+    rendered = rendered[: -len(empty_model_turn_suffix)]
+    if not rendered.endswith("<|turn>model\n"):
+        raise RuntimeError("non-thinking prompt does not end at the model answer prefix")
+    if "<|channel>" in rendered or "<channel|>" in rendered:
+        raise RuntimeError("non-thinking prompt unexpectedly contains channel markers")
+    token_ids = [bos_id] + [
         int(token_id)
         for token_id in tokenizer.encode(
             rendered[len(bos_piece) :],
@@ -77,6 +90,14 @@ def build_out_of_box_prompt_ids(
             add_eos=False,
         )
     ]
+    if token_ids.count(bos_id) != 1:
+        raise RuntimeError("non-thinking prompt must contain exactly one BOS")
+    turn_end_id = int(tokenizer.piece_to_id("<turn|>"))
+    if tokenizer.id_to_piece(turn_end_id) != "<turn|>":
+        raise RuntimeError("Gemma tokenizer does not preserve <turn|> as one token")
+    if token_ids.count(turn_end_id) != 1:
+        raise RuntimeError("non-thinking prompt must contain one completed user turn")
+    return token_ids
 
 
 def decode_visible_tokens(

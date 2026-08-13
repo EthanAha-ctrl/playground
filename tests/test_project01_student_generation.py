@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 import sentencepiece as spm
+from jinja2 import Template
 
 from gguf_reader import GGUFReader
 
@@ -39,18 +40,43 @@ class StudentGenerationTests(unittest.TestCase):
 
     def test_non_thinking_prompt_matches_structured_training_format(self) -> None:
         prompt = "What is the capital of France?"
+        answer = "Paris is the capital of France."
         token_ids = build_out_of_box_prompt_ids(
             self.tokenizer,
             prompt,
             chat_template_source=self.chat_template,
         )
 
-        self.assertEqual(token_ids[0], self.tokenizer.bos_id())
-        decoded = self.tokenizer.decode(token_ids[1:])
-        self.assertIn("<|turn>user", decoded)
-        self.assertIn(prompt, decoded)
-        self.assertIn("<|turn>model", decoded)
-        self.assertNotIn("<|think|>", decoded)
+        bos_id = int(self.tokenizer.bos_id())
+        bos_piece = self.tokenizer.id_to_piece(bos_id)
+        completed_training_example = Template(self.chat_template).render(
+            messages=[
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": answer},
+            ],
+            tools=None,
+            bos_token=bos_piece,
+            enable_thinking=False,
+            add_generation_prompt=False,
+        )
+        self.assertEqual(completed_training_example.count(answer), 1)
+        expected_rendered = completed_training_example[: completed_training_example.index(answer)]
+        expected_ids = [bos_id] + [
+            int(token_id)
+            for token_id in self.tokenizer.encode(
+                expected_rendered[len(bos_piece) :],
+                out_type=int,
+                add_bos=False,
+                add_eos=False,
+            )
+        ]
+
+        self.assertEqual(token_ids, expected_ids)
+        pieces = [self.tokenizer.id_to_piece(token_id) for token_id in token_ids]
+        self.assertTrue(expected_rendered.endswith("<|turn>model\n"))
+        self.assertTrue(
+            {"<|channel>", "<channel|>", "thought", "final"}.isdisjoint(pieces)
+        )
 
     def test_generation_stops_on_eog(self) -> None:
         calls: list[tuple[int, ...]] = []

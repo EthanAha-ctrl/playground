@@ -28,7 +28,7 @@
 - Consumes: `build_out_of_box_prompt_ids(tokenizer, prompt, *, chat_template_source) -> list[int]`.
 - Produces: The same public function returning the exact token prefix before a Phase 1 assistant answer.
 
-- [ ] **Step 1: Write the failing regression test**
+- [x] **Step 1: Write the failing regression test**
 
   Render a completed `user`/`assistant` example through the real GGUF template
   with `enable_thinking=False` and `add_generation_prompt=False`. Tokenize it,
@@ -37,7 +37,7 @@
   answer. Assert that `<|channel>`, `<channel|>`, `thought`, and `final` are
   absent from its token pieces.
 
-- [ ] **Step 2: Verify the regression test fails for the current builder**
+- [x] **Step 2: Verify the regression test fails for the current builder**
 
   Run:
 
@@ -48,7 +48,7 @@
   Expected result: assertion failure showing the current prompt contains the
   GGUF generation-time `thought` channel and differs from the training prefix.
 
-- [ ] **Step 3: Implement the minimal shared fix**
+- [x] **Step 3: Implement the minimal shared fix**
 
   In `build_out_of_box_prompt_ids`, render messages containing the user prompt
   followed by an empty assistant message with
@@ -57,7 +57,7 @@
   suffix exactly once, reject channel markers, verify exactly one BOS, and
   tokenize without implicit BOS/EOS insertion.
 
-- [ ] **Step 4: Verify focused and related tests**
+- [x] **Step 4: Verify focused and related tests**
 
   Run:
 
@@ -67,7 +67,7 @@
 
   Expected result: all tests pass with zero failures and zero errors.
 
-- [ ] **Step 5: Run one real OOB example**
+- [x] **Step 5: Run one real OOB example**
 
   Use the current complete checkpoint and the regular OOB runner for only the
   first fixed English prompt, retaining the 16-token streaming cap. Report the
