@@ -16,9 +16,9 @@ from project01_distillation_contract import HIDDEN_OBJECTIVE
 class StudentArchitecture:
     layers: int = 15
     hidden_size: int = 2_816
-    q_heads: int = 16
-    local_kv_heads: int = 8
-    full_kv_heads: int = 2
+    q_heads: int = 8
+    local_kv_heads: int = 4
+    full_kv_heads: int = 1
     local_head_dim: int = 256
     full_head_dim: int = 512
     intermediate_size: int = 2_112

@@ -48,9 +48,9 @@ llama.cpp CUDA teacher, unittest, GGUF.
 - Produces: a model body containing exactly `570_590_991` scalars before freezing final RMSNorm.
 - Preserves: router inputs and final output with width 2816.
 
-- [ ] Change all fixed-config assertions to require `8/4/1` heads and leave every other field
+- [x] Change all fixed-config assertions to require `8/4/1` heads and leave every other field
       unchanged.
-- [ ] Change the production model-count test to require `570_590_991` body scalars and add exact
+- [x] Change the production model-count test to require `570_590_991` body scalars and add exact
       production projection checks:
 
 ```python
@@ -66,11 +66,11 @@ self.assertEqual(full.v_proj.out_features, 512)
 self.assertEqual(full.o_proj.in_features, 4_096)
 ```
 
-- [ ] Run `.venv/bin/python -m unittest tests.test_project01_student_config tests.test_project01_student_model`
+- [x] Run `.venv/bin/python -m unittest tests.test_project01_student_config tests.test_project01_student_model`
       and require failures showing the old `16/8/2` values and `873_367_311` count.
-- [ ] Change the three `StudentArchitecture` head defaults and all four checked-in JSON profiles to
+- [x] Change the three `StudentArchitecture` head defaults and all four checked-in JSON profiles to
       `8/4/1`; change no head dimensions, hidden width, layer count, FFN width, or training fields.
-- [ ] Re-run the focused tests and require a clean pass.
+- [x] Re-run the focused tests and require a clean pass.
 
 ### Task 2: Checkpoint and GGUF generation boundary
 
@@ -84,8 +84,8 @@ self.assertEqual(full.o_proj.in_features, 4_096)
 - Proves: GGUF metadata records Q head count 8 and per-layer KV pattern `[4,4,1] x 5`.
 - Preserves: 15 dense blocks, frozen tied vocabulary, frozen final RMSNorm, and no expert tensors.
 
-- [ ] Change the checkpoint schema regression test from 5 to 6.
-- [ ] Change the GGUF tiny architecture to `q_heads=8`, `local_kv_heads=4`, and
+- [x] Change the checkpoint schema regression test from 5 to 6.
+- [x] Change the GGUF tiny architecture to `q_heads=8`, `local_kv_heads=4`, and
       `full_kv_heads=1`; add writer assertions:
 
 ```python
@@ -96,11 +96,11 @@ self.assertEqual(
 )
 ```
 
-- [ ] Run `.venv/bin/python -m unittest tests.test_project01_student_checkpoint tests.test_project01_student_gguf`
+- [x] Run `.venv/bin/python -m unittest tests.test_project01_student_checkpoint tests.test_project01_student_gguf`
       and require failures against schema 5 and the old tiny GGUF metadata.
-- [ ] Set `CHECKPOINT_SCHEMA_VERSION = 6`. Keep GGUF mapping logic generic; make no dummy-expert or
+- [x] Set `CHECKPOINT_SCHEMA_VERSION = 6`. Keep GGUF mapping logic generic; make no dummy-expert or
       tail compatibility changes.
-- [ ] Re-run the focused tests and require a clean pass.
+- [x] Re-run the focused tests and require a clean pass.
 
 ### Task 3: Active documentation consistency
 
@@ -114,9 +114,9 @@ self.assertEqual(
   scalar counts.
 - Preserves: historical experiment descriptions explicitly marked retired.
 
-- [ ] Replace active `16/8/2` student head values with `8/4/1`; retain the verified teacher values
+- [x] Replace active `16/8/2` student head values with `8/4/1`; retain the verified teacher values
       only where the text explicitly describes the teacher.
-- [ ] Replace active scalar counts with:
+- [x] Replace active scalar counts with:
 
 ```text
 student body:             570,590,991
@@ -126,9 +126,9 @@ frozen vocabulary:        738,197,504
 complete scalar count:  1,308,788,495
 ```
 
-- [ ] State that head dimensions, GQA ratios, residual width, router mapping, and loss are unchanged;
+- [x] State that head dimensions, GQA ratios, residual width, router mapping, and loss are unchanged;
       state that attention head count is deliberately half the teacher.
-- [ ] Run `rg` over active docs/config/code for stale active student declarations of Q=16, local
+- [x] Run `rg` over active docs/config/code for stale active student declarations of Q=16, local
       KV=8, full KV=2, body=873M, or complete=1.611B and resolve every non-historical match.
 
 ### Task 4: Complete CPU and CUDA verification
@@ -142,11 +142,11 @@ complete scalar count:  1,308,788,495
   the strict 15-plus-1 distillation contract.
 - Does not produce: a training checkpoint or Phase-1 optimizer trajectory.
 
-- [ ] Run `.venv/bin/python -m unittest discover -s tests` and require zero failures.
-- [ ] Run Python syntax compilation for all changed runtime modules.
-- [ ] Run `git diff --check` and inspect the complete diff.
-- [ ] Confirm no Project01 training process owns the GPU.
-- [ ] Run:
+- [x] Run `.venv/bin/python -m unittest discover -s tests` and require zero failures.
+- [x] Run Python syntax compilation for all changed runtime modules.
+- [x] Run `git diff --check` and inspect the complete diff.
+- [x] Confirm no Project01 training process owns the GPU.
+- [x] Run:
 
 ```bash
 .venv/bin/python train_project01_student.py \
@@ -155,11 +155,11 @@ complete scalar count:  1,308,788,495
   --gate-report reports/project01_student_pretraining_gate.json
 ```
 
-- [ ] Require gate status `passed`, objective
+- [x] Require gate status `passed`, objective
       `router_input_2to1_aux_output_mse_cosine_v1`, exactly 15 router metrics, finite auxiliary loss,
       finite gradient norm, and report the measured peak allocated/reserved VRAM and elapsed time.
-- [ ] Run `.venv/bin/python tests/integration_project01_teacher_target_fp8_cuda.py` and require a
+- [x] Run `.venv/bin/python tests/integration_project01_teacher_target_fp8_cuda.py` and require a
       clean pass, proving the teacher-target contract remained unchanged.
-- [ ] Re-run the focused architecture/GGUF tests after CUDA verification and require a clean pass.
-- [ ] Commit the implementation, tests, configs, active docs, and plan together. Do not stage the
+- [x] Re-run the focused architecture/GGUF tests after CUDA verification and require a clean pass.
+- [x] Commit the implementation, tests, configs, active docs, and plan together. Do not stage the
       ignored CUDA report or any `artifacts/project01/student_*/` output.

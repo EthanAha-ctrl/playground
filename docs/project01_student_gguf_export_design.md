@@ -1,10 +1,10 @@
 # Project01 Student GGUF Export Design
 
-Date: 2026-08-11
+Date: 2026-08-12
 
 ## Goal
 
-Export a Project01 full-width student checkpoint as an unquantized GGUF that the checked-in
+Export a Project01 full-width half-head student checkpoint as an unquantized GGUF that the checked-in
 `reference/llama.cpp` Gemma 4 runtime can execute, then validate the graph with full-vocabulary
 raw-logit parity against the PyTorch student. Generated text quality is outside this test because the
 available checkpoint is under-trained.
@@ -15,6 +15,11 @@ The exported model uses GGUF architecture `gemma4` and contains 15 physical tran
 All blocks map directly to llama.cpp's dense Gemma 4 path with attention pattern
 `[sliding, sliding, full] x 5`. The exported graph contains no router, routed expert, dummy expert,
 or special tail block.
+
+GGUF metadata records 8 Q heads in every block and KV-head pattern `[4,4,1] x 5`. Local/full head
+dimensions remain 256/512, preserving GQA ratios 2:1 and 8:1. The residual width remains 2816. These
+head counts are deliberately half the teacher's `16/8/2`; tokenizer geometry, router-input mapping,
+and the 15-plus-1 training loss contract are unchanged.
 
 The frozen teacher token embedding and frozen final RMSNorm are included in GGUF. The output tensor
 is omitted so llama.cpp ties the LM head to the token embedding. Tokenizer arrays, special-token IDs,

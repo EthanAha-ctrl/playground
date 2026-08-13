@@ -1,12 +1,13 @@
 # Project01 Foundation Model
 
 Date: 2026-08-12
-Status: router-boundary objective implemented; no training run has started under this objective
+Status: half-head router-boundary student implemented; no training run has started under this architecture
 
 The active detailed contract is `docs/project01_student_distillation_design.md`. The active code
-plan is `docs/project01_router_boundary_distillation_implementation_plan.md`. Older 8K-tokenizer, PCA,
-768-hidden, learnable-projector, and output-KD documents and artifacts record completed experiments
-and do not define the next run.
+plan is `docs/project01_half_head_student_implementation_plan.md`, with architecture rationale in
+`docs/project01_half_head_student_design.md`. Older 8K-tokenizer, PCA, 768-hidden,
+learnable-projector, and output-KD documents and artifacts record completed experiments and do not
+define the next run.
 
 ## 1. Goal
 
@@ -53,9 +54,9 @@ projection. The table is not trainable and is not duplicated inside checkpoints.
 ```text
 physical blocks:        15
 hidden size:            2816
-Q heads:                16
-local attention:        8 KV heads, head dim 256
-full attention:         2 KV heads, head dim 512
+Q heads:                8
+local attention:        4 KV heads, head dim 256
+full attention:         1 KV head, head dim 512
 attention pattern:      [local, local, full] x 5
 sliding window:         1024
 FFN:                    2816 -> 2112 -> 2816 gated GELU-tanh
@@ -70,6 +71,10 @@ normalization, attention scale, RMSNorm/residual order, layer-output scale, embe
 logit softcap follow the teacher.
 The final RMSNorm scale is copied exactly from `output_norm.weight` in the GGUF and frozen.
 
+The student deliberately uses half the teacher's Q and KV head counts. Head dimensions remain
+256/512, so local and full GQA ratios remain 2:1 and 8:1. Residual width, tokenizer geometry,
+router-input mapping, and the 15-plus-1 loss contract are unchanged.
+
 Local layers use explicit FA2 causal varlen attention. Full layers retain the teacher's 512-wide
 heads and use xFormers block-diagonal causal varlen attention with explicit CUTLASS forward and
 backward operators. No Triton attention kernel, dense block mask, automatic backend selection, or
@@ -77,14 +82,14 @@ attention fallback is permitted. The five full-attention calls are deliberate
 `torch.compiler.disable` boundaries because PyTorch 2.10 cannot AOT-trace the CUTLASS backward
 operator; the remaining static student graph stays under `torch.compile` with recompilation fatal.
 
-Approximate size:
+Exact size:
 
 ```text
 frozen vocabulary:       738,197,504 parameters
-student body:            873,367,311 parameters
+student body:            570,590,991 parameters
 frozen final RMSNorm:          2,816 parameters
-trainable student:       873,364,495 parameters
-complete scalar count: 1,611,564,815
+trainable student:       570,588,175 parameters
+complete scalar count: 1,308,788,495
 ```
 
 ## 5. Distillation loss

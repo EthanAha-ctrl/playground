@@ -283,7 +283,7 @@ class StudentModelTests(unittest.TestCase):
                 **fake_attention_kwargs(),
             )
 
-        self.assertEqual(sum(parameter.numel() for parameter in model.parameters()), 873_367_311)
+        self.assertEqual(sum(parameter.numel() for parameter in model.parameters()), 570_590_991)
         self.assertTrue(
             all(parameter.dtype == torch.bfloat16 for parameter in model.parameters())
         )
@@ -293,6 +293,16 @@ class StudentModelTests(unittest.TestCase):
             [block.attention_kind for block in model.blocks],
             ["sliding", "sliding", "full"] * 5,
         )
+        local = model.blocks[0].attention
+        full = model.blocks[2].attention
+        self.assertEqual(local.q_proj.out_features, 2_048)
+        self.assertEqual(local.k_proj.out_features, 1_024)
+        self.assertEqual(local.v_proj.out_features, 1_024)
+        self.assertEqual(local.o_proj.in_features, 2_048)
+        self.assertEqual(full.q_proj.out_features, 4_096)
+        self.assertEqual(full.k_proj.out_features, 512)
+        self.assertEqual(full.v_proj.out_features, 512)
+        self.assertEqual(full.o_proj.in_features, 4_096)
 
     def test_attention_uses_kind_specific_kv_heads_and_head_dimensions(self) -> None:
         architecture = tiny_architecture()

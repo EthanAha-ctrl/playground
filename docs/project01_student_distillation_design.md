@@ -1,12 +1,13 @@
-# Project01 Full-Width Student Distillation Design
+# Project01 Full-Width Half-Head Student Distillation Design
 
 Date: 2026-08-12
-Status: router-boundary objective implemented; no training run has started under this objective
+Status: half-head router-boundary student implemented; no training run has started under this architecture
 
 ## Goal
 
 Distill Gemma 4 26B A4B into a dense backbone with 15 uniform physical blocks while preserving the
-teacher's complete tokenizer, hidden width, attention semantics, and vocabulary geometry. Student
+teacher's complete tokenizer, hidden width, attention pattern, head dimensions, GQA ratios, and
+vocabulary geometry. Student
 block `i` is the strict 2:1 pull-down counterpart of teacher layer `2i`. The student removes every
 routed MoE path and keeps trainable shared dense FFN paths. Future memory experts reuse every second
 teacher router; the student currently instantiates no router.
@@ -47,9 +48,9 @@ Student blocks `1..15` inherit teacher layers `2,4,...,30` at a strict 2:1 ratio
 ```text
 physical blocks:        15
 hidden size:            2816
-attention Q heads:      16
-local attention:        8 KV heads, head dim 256
-full attention:         2 KV heads, head dim 512
+attention Q heads:      8
+local attention:        4 KV heads, head dim 256
+full attention:         1 KV head, head dim 512
 attention pattern:      [local, local, full] x 5
 sliding window:         1024
 FFN:                    gated GELU-tanh, 2816 -> 2112 -> 2816
@@ -65,12 +66,16 @@ attention scale, pre/post RMSNorm order, residual order, layer-output scale, and
 follow the teacher runtime exactly. The model-wide final RMSNorm scale is copied from the teacher
 GGUF and frozen.
 
+Attention head counts are deliberately half the teacher's `16/8/2` Q/local-KV/full-KV values.
+Keeping head dimensions at 256/512 preserves the teacher's local 2:1 and full 8:1 GQA ratios.
+Residual width, router-input mapping, and the 15-plus-1 loss contract remain unchanged.
+
 The ten local-attention blocks call FA2 explicitly with packed `cu_seqlens`, causal masking, and a
 left window of 1023. The five full-attention layers call xFormers
 `memory_efficient_attention` with an efficient block-diagonal causal bias and explicitly select
-`(cutlass.FwOp, cutlass.BwOp)`. The full-attention path keeps 16 Q heads, 2 KV heads, and head dim
+`(cutlass.FwOp, cutlass.BwOp)`. The full-attention path uses 8 Q heads, 1 KV head, and head dim
 512. Because xFormers' 5-D GQA path has no training backward, K and V are explicitly expanded to
-16 heads at the CUTLASS boundary; this does not change the attention result. The packed bias makes
+8 heads at the CUTLASS boundary; this does not change the attention result. The packed bias makes
 the kernel compute `sum(sequence_length**2)` and never materializes a dense 8192-by-8192 mask.
 
 Every block uses the same attention-residual plus gated shared-FFN-residual structure. Block 15 is
@@ -85,10 +90,10 @@ The expected scalar counts are:
 
 ```text
 frozen tied vocabulary table:  738,197,504
-student body parameters:        873,367,311
+student body parameters:        570,590,991
 frozen final RMSNorm:                 2,816
-trainable student parameters:   873,364,495
-complete model:               1,611,564,815 parameters
+trainable student parameters:   570,588,175
+complete model:               1,308,788,495 parameters
 ```
 
 All trainable parameters use BF16. Gradients and AdamW moments also use BF16. Loss arithmetic uses

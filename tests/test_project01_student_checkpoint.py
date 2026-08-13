@@ -83,7 +83,7 @@ def fixture_state() -> CheckpointState:
 
 class CheckpointTests(unittest.TestCase):
     def test_checkpoint_schema_is_strict_2to1_generation(self) -> None:
-        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 5)
+        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 6)
 
     def test_unified_phase1_checkpoint_profile_is_valid(self) -> None:
         state = fixture_state()

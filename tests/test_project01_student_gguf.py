@@ -21,8 +21,8 @@ def _tiny_architecture() -> StudentArchitecture:
     return StudentArchitecture(
         layers=15,
         hidden_size=4,
-        q_heads=2,
-        local_kv_heads=1,
+        q_heads=8,
+        local_kv_heads=4,
         full_kv_heads=1,
         local_head_dim=2,
         full_head_dim=4,
@@ -190,6 +190,11 @@ class Project01StudentGGUFTests(unittest.TestCase):
             reader = gguf.GGUFReader(output_path)
             self.assertEqual(reader.fields["general.architecture"].contents(), "gemma4")
             self.assertEqual(reader.fields["gemma4.block_count"].contents(), 15)
+            self.assertEqual(reader.fields["gemma4.attention.head_count"].contents(), 8)
+            self.assertEqual(
+                reader.fields["gemma4.attention.head_count_kv"].contents(),
+                [4, 4, 1] * 5,
+            )
             self.assertEqual(
                 reader.fields["gemma4.attention.sliding_window_pattern"].contents(),
                 [True, True, False, True, True, False, True, True, False, True, True, False, True, True, False],

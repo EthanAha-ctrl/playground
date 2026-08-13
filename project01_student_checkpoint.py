@@ -25,7 +25,7 @@ from project01_distillation_contract import (
 from project01_student_config import UNIFIED_PHASE1_PROFILE_NAME
 
 
-CHECKPOINT_SCHEMA_VERSION = 5
+CHECKPOINT_SCHEMA_VERSION = 6
 ROUTER_STATUS = "deferred"
 FIXED_PROFILES = frozenset(
     {UNIFIED_PHASE1_PROFILE_NAME, "local_100m", "server_350m", "full_10b"}
