@@ -46,12 +46,74 @@ def tiny_architecture(*, layers: int = 12) -> StudentArchitecture:
     return StudentArchitecture(**kwargs)
 
 
-def frozen_embedding(architecture: StudentArchitecture) -> torch.Tensor:
-    return torch.randn(
-        architecture.vocab_size,
-        architecture.hidden_size,
-        dtype=torch.bfloat16,
-    )
+def frozen_vocabulary_tables(
+    architecture: StudentArchitecture,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    shape = (architecture.vocab_size, architecture.hidden_size)
+    values = torch.arange(
+        architecture.vocab_size * architecture.hidden_size,
+        dtype=torch.float32,
+    ).reshape(shape)
+    input_embedding = values.to(torch.bfloat16)
+    lm_head = (-values - 1.0).to(torch.bfloat16)
+    if torch.equal(input_embedding, lm_head):
+        raise AssertionError("Ling vocabulary fixtures must contain different values")
+    if (
+        input_embedding.untyped_storage().data_ptr()
+        == lm_head.untyped_storage().data_ptr()
+    ):
+        raise AssertionError("Ling vocabulary fixtures must use independent storage")
+    return input_embedding, lm_head
+
+
+def project01_student(
+    architecture: StudentArchitecture,
+    *,
+    frozen_embedding: torch.Tensor | None = None,
+    frozen_lm_head: torch.Tensor | None = None,
+    **kwargs: object,
+) -> Project01Student:
+    if frozen_embedding is None or frozen_lm_head is None:
+        if frozen_embedding is not None or frozen_lm_head is not None:
+            raise AssertionError("Ling student tests must provide both vocabulary tables")
+        frozen_embedding, frozen_lm_head = frozen_vocabulary_tables(architecture)
+    try:
+        return Project01Student(
+            architecture,
+            frozen_embedding=frozen_embedding,
+            frozen_lm_head=frozen_lm_head,
+            **kwargs,
+        )
+    except TypeError as exc:
+        if "frozen_lm_head" in str(exc):
+            raise AssertionError(
+                f"Ling student frozen LM-head interface is missing: {exc}"
+            ) from exc
+        raise
+
+
+def build_ling_student(
+    architecture: StudentArchitecture,
+    *,
+    frozen_embedding: torch.Tensor,
+    frozen_lm_head: torch.Tensor,
+    frozen_final_norm_weight: torch.Tensor,
+    device: torch.device | str,
+) -> Project01Student:
+    try:
+        return build_student(
+            architecture,
+            frozen_embedding=frozen_embedding,
+            frozen_lm_head=frozen_lm_head,
+            frozen_final_norm_weight=frozen_final_norm_weight,
+            device=device,
+        )
+    except TypeError as exc:
+        if "frozen_lm_head" in str(exc):
+            raise AssertionError(
+                f"Ling build_student frozen LM-head interface is missing: {exc}"
+            ) from exc
+        raise
 
 
 def fake_attention_kwargs() -> dict[str, object]:
@@ -70,9 +132,11 @@ class StudentModelTests(unittest.TestCase):
             architecture.hidden_size,
             dtype=torch.bfloat16,
         )
-        model = build_student(
+        input_embedding, lm_head = frozen_vocabulary_tables(architecture)
+        model = build_ling_student(
             architecture,
-            frozen_embedding=frozen_embedding(architecture),
+            frozen_embedding=input_embedding,
+            frozen_lm_head=lm_head,
             frozen_final_norm_weight=final_norm_weight,
             device="cpu",
         )
@@ -98,9 +162,8 @@ class StudentModelTests(unittest.TestCase):
             3,
             "Ling student architecture must declare exactly three attention groups",
         )
-        model = Project01Student(
+        model = project01_student(
             architecture,
-            frozen_embedding=frozen_embedding(architecture),
             **fake_attention_kwargs(),
         )
 
@@ -113,9 +176,8 @@ class StudentModelTests(unittest.TestCase):
 
     def test_block_router_input_is_after_attention_residual_before_ffn_norm(self) -> None:
         architecture = tiny_architecture()
-        model = Project01Student(
+        model = project01_student(
             architecture,
-            frozen_embedding=frozen_embedding(architecture),
             **fake_attention_kwargs(),
         )
 
@@ -184,9 +246,8 @@ class StudentModelTests(unittest.TestCase):
             calls.append("MLA")
             return v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
 
-        model = Project01Student(
+        model = project01_student(
             architecture,
-            frozen_embedding=frozen_embedding(architecture),
             sliding_attention_impl=kda_attention,
             full_attention_impl=mla_attention,
         )
@@ -220,15 +281,12 @@ class StudentModelTests(unittest.TestCase):
         with torch.device("meta"):
             input_embedding = torch.empty(expected_shape, dtype=torch.bfloat16)
             lm_head = torch.empty(expected_shape, dtype=torch.bfloat16)
-            try:
-                model = Project01Student(
-                    architecture,
-                    frozen_embedding=input_embedding,
-                    frozen_lm_head=lm_head,
-                    **fake_attention_kwargs(),
-                )
-            except TypeError as exc:
-                self.fail(f"Ling student frozen LM-head interface is missing: {exc}")
+            model = project01_student(
+                architecture,
+                frozen_embedding=input_embedding,
+                frozen_lm_head=lm_head,
+                **fake_attention_kwargs(),
+            )
 
         self.assertFalse(
             any(
@@ -259,15 +317,12 @@ class StudentModelTests(unittest.TestCase):
             .reshape(architecture.vocab_size, architecture.hidden_size)
             .to(torch.bfloat16)
         )
-        try:
-            model = Project01Student(
-                architecture,
-                frozen_embedding=input_embedding,
-                frozen_lm_head=lm_head,
-                **fake_attention_kwargs(),
-            )
-        except TypeError as exc:
-            self.fail(f"Ling student frozen LM-head interface is missing: {exc}")
+        model = project01_student(
+            architecture,
+            frozen_embedding=input_embedding,
+            frozen_lm_head=lm_head,
+            **fake_attention_kwargs(),
+        )
 
         expected_shape = (architecture.vocab_size, architecture.hidden_size)
         vocabulary_buffers = [
@@ -330,9 +385,8 @@ class StudentModelTests(unittest.TestCase):
 
     def test_attention_uses_kind_specific_kv_heads_and_head_dimensions(self) -> None:
         architecture = tiny_architecture()
-        model = Project01Student(
+        model = project01_student(
             architecture,
-            frozen_embedding=frozen_embedding(architecture),
             **fake_attention_kwargs(),
         )
         kda = model.blocks[0].attention
@@ -346,10 +400,11 @@ class StudentModelTests(unittest.TestCase):
 
     def test_forward_returns_all_physical_router_taps_and_final_output(self) -> None:
         architecture = tiny_architecture()
-        vocabulary = frozen_embedding(architecture)
-        model = Project01Student(
+        vocabulary, lm_head = frozen_vocabulary_tables(architecture)
+        model = project01_student(
             architecture,
             frozen_embedding=vocabulary,
+            frozen_lm_head=lm_head,
             **fake_attention_kwargs(),
         )
         with torch.no_grad():
@@ -388,31 +443,34 @@ class StudentModelTests(unittest.TestCase):
 
     def test_frozen_embedding_contract_fails_loudly(self) -> None:
         architecture = tiny_architecture()
+        _embedding, lm_head = frozen_vocabulary_tables(architecture)
         with self.assertRaisesRegex(ValueError, "shape"):
-            Project01Student(
+            project01_student(
                 architecture,
                 frozen_embedding=torch.empty(31, 8, dtype=torch.bfloat16),
+                frozen_lm_head=lm_head,
                 **fake_attention_kwargs(),
             )
         with self.assertRaisesRegex(TypeError, "BF16"):
-            Project01Student(
+            project01_student(
                 architecture,
                 frozen_embedding=torch.empty(32, 8, dtype=torch.float32),
+                frozen_lm_head=lm_head,
                 **fake_attention_kwargs(),
             )
         trainable = torch.empty(32, 8, dtype=torch.bfloat16, requires_grad=True)
         with self.assertRaisesRegex(ValueError, "requires_grad"):
-            Project01Student(
+            project01_student(
                 architecture,
                 frozen_embedding=trainable,
+                frozen_lm_head=lm_head,
                 **fake_attention_kwargs(),
             )
 
     def test_ffn_down_is_zero_and_other_matrices_are_nonzero(self) -> None:
         architecture = tiny_architecture()
-        model = Project01Student(
+        model = project01_student(
             architecture,
-            frozen_embedding=frozen_embedding(architecture),
             **fake_attention_kwargs(),
         )
         for block in model.blocks:
@@ -427,9 +485,8 @@ class StudentModelTests(unittest.TestCase):
 
     def test_attention_preparation_is_reused_by_forward(self) -> None:
         architecture = tiny_architecture()
-        model = Project01Student(
+        model = project01_student(
             architecture,
-            frozen_embedding=frozen_embedding(architecture),
             **fake_attention_kwargs(),
         )
         attention = model.blocks[0].attention
@@ -446,10 +503,11 @@ class StudentModelTests(unittest.TestCase):
 
     def test_nonreentrant_block_checkpointing_preserves_outputs_and_gradients(self) -> None:
         architecture = tiny_architecture()
-        vocabulary = frozen_embedding(architecture)
-        model = Project01Student(
+        vocabulary, lm_head = frozen_vocabulary_tables(architecture)
+        model = project01_student(
             architecture,
             frozen_embedding=vocabulary,
+            frozen_lm_head=lm_head,
             **fake_attention_kwargs(),
         )
         input_ids = torch.tensor([2, 4, 5, 7], dtype=torch.long)
