@@ -30,7 +30,7 @@ from ling_contract import (
 
 REPO_ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = REPO_ROOT / "configs/ling_router_distillation.json"
-_REQUIRED_TOOLS = ("rpm", "rpmkeys", "rpm2cpio")
+_REQUIRED_TOOLS = ("rpmkeys", "rpm2cpio")
 _NVIDIA_HOST = "developer.download.nvidia.com"
 _NVIDIA_REPOSITORY_PATH = "/compute/cuda/repos/fedora44/x86_64/"
 _NVCC_FLAG_ENVIRONMENT_VARIABLES = (
@@ -239,13 +239,18 @@ def _verify_rpm_signatures(
     key: Path,
     rpms: Sequence[Path],
     *,
-    rpm_tool: Path,
     rpmkeys_tool: Path,
     rpmdb: Path,
     expected_fingerprint: str,
     expected_key_id: str,
 ) -> None:
-    _run_capture((rpm_tool, "--dbpath", rpmdb, "--initdb"), cwd=rpmdb)
+    if expected_key_id != expected_fingerprint[-16:]:
+        raise RuntimeError(
+            "CUDA signing key ID does not match the pinned full fingerprint"
+        )
+    # rpmkeys auto-initializes an empty isolated rpmdb on import.  Calling the
+    # rpm frontend first is both redundant and invalid under SELinux policies
+    # that transition rpm_exec_t away from a user's rootless toolchain files.
     _run_capture((rpmkeys_tool, "--dbpath", rpmdb, "--import", key), cwd=rpmdb)
     fingerprint_result = _run_capture(
         (rpmkeys_tool, "--dbpath", rpmdb, "--list"),
@@ -273,30 +278,6 @@ def _verify_rpm_signatures(
         if output.lower().count(expected_signature) != 1:
             raise RuntimeError(
                 f"CUDA RPM signature fingerprint drift for {rpm.name}: {output!r}"
-            )
-        header = _run_capture(
-            (
-                rpm_tool,
-                "--dbpath",
-                rpmdb,
-                "-qp",
-                "--qf",
-                "%{RSAHEADER:pgpsig}\\n",
-                rpm,
-            ),
-            cwd=rpmdb,
-        ).stdout.decode("utf-8", errors="strict")
-        key_ids = tuple(
-            match.lower()
-            for match in re.findall(
-                r"key\s+id\s+(?:0x)?([0-9a-f]{16})\b",
-                header,
-                re.I,
-            )
-        )
-        if key_ids != (expected_key_id,):
-            raise RuntimeError(
-                f"CUDA RPM signature key ID drift for {rpm.name}: {header!r}"
             )
         if output.count("Header SHA256 digest: OK") != 1 or output.count(
             "Payload SHA256 digest: OK"
@@ -808,7 +789,6 @@ def bootstrap_cuda_toolkit(config: LingConfig) -> CudaToolkitSnapshot:
         _verify_rpm_signatures(
             downloaded[key_record["filename"]],
             rpm_paths,
-            rpm_tool=tools["rpm"],
             rpmkeys_tool=tools["rpmkeys"],
             rpmdb=rpmdb,
             expected_fingerprint=key_record["fingerprint"],

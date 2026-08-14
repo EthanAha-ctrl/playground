@@ -18,6 +18,8 @@ from ling_contract import build_cuda_toolchain_inventory, load_config
 
 
 CONFIG_PATH = Path("configs/ling_router_distillation.json")
+FEDORA_44_TEST_KEY = Path(__file__).resolve().parent / "fixtures/fedora-44-primary.pub"
+FEDORA_44_TEST_KEY_FINGERPRINT = "36f612dcf27f7d1a48a835e4dbfcf71c6d9f90a6"
 
 
 def _newc_archive(
@@ -525,24 +527,20 @@ def test_signature_verification_uses_isolated_rpmdb_and_exact_imported_key(
 ) -> None:
     log = tmp_path / "rpm.log"
     real_tool = tmp_path / "rpm-tool-real"
-    rpm_alias = tmp_path / "rpm"
     rpmkeys_alias = tmp_path / "rpmkeys"
     real_tool.write_text(
         "#!/bin/sh\n"
         "set -eu\n"
         f"printf '%s\\n' \"$0 $*\" >> {str(log)!r}\n"
         "case \"$*\" in\n"
-        "  *' --initdb') exit 0 ;;\n"
         "  *' --import '*) exit 0 ;;\n"
         "  *' --list') printf '%s\\n' '129994480EC63D2789BC98E490DFED2F73CD9B30 NVIDIA public key'; exit 0 ;;\n"
         "  *' -Kv '*) printf '%s\\n' 'Header OpenPGP V4 RSA/SHA512 signature, key fingerprint: 129994480ec63d2789bc98e490dfed2f73cd9b30: OK' 'Header SHA256 digest: OK' 'Payload SHA256 digest: OK'; exit 0 ;;\n"
-        "  *' -qp --qf '*) printf '%s\\n' 'RSA/SHA512, fixture, Key ID 90dfed2f73cd9b30'; exit 0 ;;\n"
         "esac\n"
         "exit 71\n",
         encoding="utf-8",
     )
     real_tool.chmod(0o755)
-    rpm_alias.symlink_to(real_tool.name)
     rpmkeys_alias.symlink_to(real_tool.name)
     key = tmp_path / "73CD9B30.pub"
     key.write_bytes(b"fixture key\n")
@@ -554,7 +552,6 @@ def test_signature_verification_uses_isolated_rpmdb_and_exact_imported_key(
     cuda_installer._verify_rpm_signatures(
         key,
         (rpm,),
-        rpm_tool=rpm_alias,
         rpmkeys_tool=rpmkeys_alias,
         rpmdb=rpmdb,
         expected_fingerprint="129994480ec63d2789bc98e490dfed2f73cd9b30",
@@ -562,26 +559,59 @@ def test_signature_verification_uses_isolated_rpmdb_and_exact_imported_key(
     )
 
     records = log.read_text(encoding="utf-8").splitlines()
-    assert len(records) == 5
+    assert len(records) == 3
     assert all(str(rpmdb) in record for record in records)
-    assert all(
-        record.startswith((str(rpm_alias), str(rpmkeys_alias)))
-        for record in records
+    assert all(record.startswith(str(rpmkeys_alias)) for record in records)
+
+
+def test_signature_verification_rejects_key_id_fingerprint_drift_before_tool_use(
+    tmp_path: Path,
+) -> None:
+    log = tmp_path / "rpmkeys-was-called"
+    rpmkeys = tmp_path / "rpmkeys"
+    rpmkeys.write_text(
+        "#!/bin/sh\n"
+        f"touch {str(log)!r}\n"
+        "exit 0\n",
+        encoding="utf-8",
     )
+    rpmkeys.chmod(0o755)
+
+    with pytest.raises(RuntimeError, match="key ID.*full fingerprint"):
+        cuda_installer._verify_rpm_signatures(
+            tmp_path / "key.pub",
+            (tmp_path / "component.rpm",),
+            rpmkeys_tool=rpmkeys,
+            rpmdb=tmp_path / "rpmdb",
+            expected_fingerprint="129994480ec63d2789bc98e490dfed2f73cd9b30",
+            expected_key_id="0000000000000000",
+        )
+
+    assert not log.exists()
 
 
-def test_system_temp_rpmdb_supports_real_rpm_initdb() -> None:
-    rpm_name = shutil.which("rpm")
-    if rpm_name is None:
-        pytest.fail("real rpm is required for the isolated rpmdb regression")
+def test_system_temp_rpmdb_supports_real_rpmkeys_auto_initialization() -> None:
+    rpmkeys_name = shutil.which("rpmkeys")
+    if rpmkeys_name is None:
+        pytest.fail("real rpmkeys is required for the isolated rpmdb regression")
+    if not FEDORA_44_TEST_KEY.is_file():
+        pytest.fail("repository-owned Fedora 44 public key fixture is missing")
 
     with tempfile.TemporaryDirectory(prefix="ling-cuda-rpmdb-") as name:
         rpmdb = Path(name)
         cuda_installer._run_capture(
-            (Path(rpm_name), "--dbpath", rpmdb, "--initdb"),
+            (Path(rpmkeys_name), "--dbpath", rpmdb, "--import", FEDORA_44_TEST_KEY),
             cwd=rpmdb,
         )
-        assert tuple(rpmdb.iterdir())
+        result = cuda_installer._run_capture(
+            (Path(rpmkeys_name), "--dbpath", rpmdb, "--list"),
+            cwd=rpmdb,
+        )
+        fingerprints = tuple(
+            line.split(maxsplit=1)[0].lower()
+            for line in result.stdout.decode("utf-8", errors="strict").splitlines()
+        )
+        assert fingerprints == (FEDORA_44_TEST_KEY_FINGERPRINT,)
 
     assert not rpmdb.exists()
 
@@ -697,10 +727,8 @@ def test_bootstrap_downloads_verifies_smokes_and_atomically_reuses(
         cuda_installer,
         "_resolve_required_tools",
         lambda: {
-            "rpm": Path("/fixture/rpm"),
             "rpmkeys": Path("/fixture/rpmkeys"),
             "rpm2cpio": Path("/fixture/rpm2cpio"),
-            "cpio": Path("/fixture/cpio"),
         },
     )
 
@@ -787,10 +815,8 @@ def test_bootstrap_failure_never_publishes_a_partial_target(
         cuda_installer,
         "_resolve_required_tools",
         lambda: {
-            "rpm": Path("/fixture/rpm"),
             "rpmkeys": Path("/fixture/rpmkeys"),
             "rpm2cpio": Path("/fixture/rpm2cpio"),
-            "cpio": Path("/fixture/cpio"),
         },
     )
 
