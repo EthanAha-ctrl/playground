@@ -258,6 +258,37 @@ def test_rootless_bootstrap_fails_before_network_when_tools_are_missing(
     assert not cfg.runtime.host_toolchain_root.exists()
 
 
+def test_required_tools_validate_a_safe_symlink_but_preserve_its_argv0_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    compiler_installer = importlib.import_module("install_ling_host_compiler")
+    binary_directory = tmp_path / "bin"
+    binary_directory.mkdir()
+    resolved_paths: dict[str, Path] = {}
+    advertised_paths: dict[str, Path] = {}
+    for name in ("rpmkeys", "rpm2cpio", "cpio"):
+        executable = binary_directory / f"{name}-real"
+        executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        executable.chmod(0o755)
+        resolved_paths[name] = executable
+        advertised_paths[name] = executable
+    symlink = binary_directory / "rpm2cpio"
+    symlink.symlink_to(resolved_paths["rpm2cpio"].name)
+    advertised_paths["rpm2cpio"] = symlink
+    monkeypatch.setattr(
+        compiler_installer.shutil,
+        "which",
+        lambda name: str(advertised_paths[name]),
+    )
+
+    tools = compiler_installer._resolve_required_tools()
+
+    assert tools == advertised_paths
+    assert tools["rpm2cpio"].is_symlink()
+    assert tools["rpm2cpio"].resolve(strict=True) == resolved_paths["rpm2cpio"]
+
+
 def test_rootless_bootstrap_never_publishes_failed_signature_or_existing_drift(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

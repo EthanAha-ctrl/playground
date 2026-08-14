@@ -49,12 +49,29 @@ def _resolve_required_tools() -> Mapping[str, Path]:
         resolved = shutil.which(name)
         if resolved is None:
             raise RuntimeError(f"required bootstrap tool is missing: {name}")
-        path = Path(resolved)
-        if not path.is_absolute() or path.is_symlink() or not path.is_file() or not os.access(
-            path, os.X_OK
+        advertised = Path(resolved)
+        if not advertised.is_absolute():
+            raise RuntimeError(
+                f"required bootstrap tool alias is not absolute: {name} -> {advertised}"
+            )
+        try:
+            target = advertised.resolve(strict=True)
+        except (OSError, RuntimeError) as error:
+            raise RuntimeError(
+                f"required bootstrap tool is missing or unsafe: {name} -> {advertised}"
+            ) from error
+        if (
+            not target.is_absolute()
+            or target.is_symlink()
+            or not target.is_file()
+            or not os.access(target, os.X_OK)
         ):
-            raise RuntimeError(f"required bootstrap tool is unsafe: {name} -> {path}")
-        tools[name] = path
+            raise RuntimeError(
+                f"required bootstrap tool target is unsafe: {name} -> {target}"
+            )
+        # Fedora's rpm2cpio alias points at rpm2archive, which dispatches on
+        # argv[0]. Validate the final target, then execute through the alias.
+        tools[name] = advertised
     return tools
 
 
