@@ -230,6 +230,17 @@ def _runtime_snapshot() -> dict[str, object]:
             "tensorboard": "2.20.0",
             "pytest": "8.4.2",
             "flashinfer-python": "0.6.16.post4",
+            "apache-tvm-ffi": "0.1.11",
+            "tilelang": "0.1.12",
+            "nvidia-cutlass-dsl": "4.6.0",
+            "nvidia-cutlass-dsl-libs-base": "4.6.0",
+            "nvidia-cutlass-dsl-libs-core": "4.6.0",
+            "nvidia-cutlass-dsl-libs-cu12": "4.6.0",
+            "nvidia-cutlass-dsl-libs-cu13": "4.6.0",
+            "protobuf": "6.33.6",
+            "packaging": "25.0",
+            "pillow": "11.3.0",
+            "fsspec": "2025.3.0",
         },
     }
 
@@ -348,6 +359,17 @@ def test_runtime_pins_are_exact() -> None:
         "fla-core": "0.5.1",
         "xformers": "0.0.35",
         "safetensors": "0.8.0",
+        "apache-tvm-ffi": "0.1.11",
+        "tilelang": "0.1.12",
+        "nvidia-cutlass-dsl": "4.6.0",
+        "nvidia-cutlass-dsl-libs-base": "4.6.0",
+        "nvidia-cutlass-dsl-libs-core": "4.6.0",
+        "nvidia-cutlass-dsl-libs-cu12": "4.6.0",
+        "nvidia-cutlass-dsl-libs-cu13": "4.6.0",
+        "protobuf": "6.33.6",
+        "packaging": "25.0",
+        "pillow": "11.3.0",
+        "fsspec": "2025.3.0",
     }
     assert XFORMERS_VERSION == "0.0.35"
     assert XFORMERS_COMMIT == "03b91d7d9ff295ae68a320e2e733dd6c2ef8f342"
@@ -365,10 +387,26 @@ def test_project_metadata_uses_pins_without_bypassing_custom_installers() -> Non
         "pyarrow==24.0.0",
         "tensorboard==2.20.0",
         "pytest==8.4.2",
+        "apache-tvm-ffi==0.1.11",
+        "protobuf==6.33.6",
+        "packaging==25.0",
+        "pillow==11.3.0",
+        "fsspec==2025.3.0",
     } <= dependencies
     assert not any(
         dependency.split("=", 1)[0].lower()
-        in {"torch", "vllm", "xformers", "fla-core"}
+        in {
+            "torch",
+            "vllm",
+            "xformers",
+            "fla-core",
+            "tilelang",
+            "nvidia-cutlass-dsl",
+            "nvidia-cutlass-dsl-libs-base",
+            "nvidia-cutlass-dsl-libs-core",
+            "nvidia-cutlass-dsl-libs-cu12",
+            "nvidia-cutlass-dsl-libs-cu13",
+        }
         for dependency in dependencies
     )
 
@@ -393,7 +431,18 @@ def test_uv_lock_semantically_matches_metadata_and_has_no_custom_runtime_path() 
 
     assert locked_direct == set(declared)
     assert locked_metadata == declared
-    assert not locked_direct & {"torch", "vllm", "xformers", "fla-core"}
+    assert not locked_direct & {
+        "torch",
+        "vllm",
+        "xformers",
+        "fla-core",
+        "tilelang",
+        "nvidia-cutlass-dsl",
+        "nvidia-cutlass-dsl-libs-base",
+        "nvidia-cutlass-dsl-libs-core",
+        "nvidia-cutlass-dsl-libs-cu12",
+        "nvidia-cutlass-dsl-libs-cu13",
+    }
 
     package_versions: dict[str, set[str]] = {}
     for package in lock["package"]:
@@ -405,8 +454,25 @@ def test_uv_lock_semantically_matches_metadata_and_has_no_custom_runtime_path() 
     assert package_versions["pyarrow"] == {"24.0.0"}
     assert package_versions["tensorboard"] == {"2.20.0"}
     assert package_versions["pytest"] == {"8.4.2"}
+    assert package_versions["apache-tvm-ffi"] == {"0.1.11"}
+    assert package_versions["protobuf"] == {"6.33.6"}
+    assert package_versions["packaging"] == {"25.0"}
+    assert package_versions["pillow"] == {"11.3.0"}
+    assert package_versions["fsspec"] == {"2025.3.0"}
     assert not (
-        {"torch", "vllm", "xformers", "fla-core"} & package_versions.keys()
+        {
+            "torch",
+            "vllm",
+            "xformers",
+            "fla-core",
+            "tilelang",
+            "nvidia-cutlass-dsl",
+            "nvidia-cutlass-dsl-libs-base",
+            "nvidia-cutlass-dsl-libs-core",
+            "nvidia-cutlass-dsl-libs-cu12",
+            "nvidia-cutlass-dsl-libs-cu13",
+        }
+        & package_versions.keys()
     )
 
 
@@ -581,6 +647,35 @@ def test_nonzero_subprocess_is_never_silenced(tmp_path: Path) -> None:
             [sys.executable, "-c", "raise SystemExit(23)"],
             cwd=tmp_path,
         )
+
+
+def test_runtime_import_preflight_covers_tvm_fla_and_cutlass_and_is_fatal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_probe(
+        command: object,
+        *,
+        cwd: Path,
+        capture: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del cwd, capture, env
+        rendered = tuple(str(part) for part in command)  # type: ignore[union-attr]
+        source = rendered[-1]
+        assert "import tvm_ffi" in source
+        assert "import tilelang" in source
+        assert "from fla.ops.kda import chunk_kda" in source
+        assert "import cutlass" in source
+        assert "import cuda.tile" in source
+        raise subprocess.CalledProcessError(134, rendered)
+
+    monkeypatch.setattr(installer, "run", fail_probe)
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        installer._xformers_snapshot(tmp_path / "python")
+
+    assert error.value.returncode == 134
 
 
 def test_run_propagates_an_explicit_private_environment_without_global_mutation(
@@ -1591,8 +1686,53 @@ def test_valid_reused_xformers_is_preflighted_once_and_never_rebuilt(
     assert events.count("reuse_receipt") == 1
     assert all("uninstall" not in command for command in commands)
     assert all("xformers" not in command for command in commands)
+    runtime_install = next(
+        command
+        for command in commands
+        if command[:3] == ("uv", "pip", "install") and "--no-deps" not in command
+    )
+    assert f"apache-tvm-ffi=={cfg.runtime.apache_tvm_ffi}" in runtime_install
+    tilelang_install = next(
+        command
+        for command in commands
+        if command[:3] == ("uv", "pip", "install")
+        and f"tilelang=={cfg.runtime.tilelang}" in command
+    )
+    assert "--no-deps" in tilelang_install
+    assert (
+        f"nvidia-cutlass-dsl[cu13]=={cfg.runtime.nvidia_cutlass_dsl}"
+        in runtime_install
+    )
+    assert f"protobuf=={cfg.runtime.protobuf}" in runtime_install
+    assert f"packaging=={cfg.runtime.packaging}" in runtime_install
+    assert f"pillow=={cfg.runtime.pillow}" in runtime_install
+    assert f"fsspec=={cfg.runtime.fsspec}" in runtime_install
+    assert ("uv", "pip", "check", "--python", str(venv / "bin" / "python")) in commands
     updated_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert updated_receipt["payload"]["xformers_abi"]["build_cuda"] == 1303
+
+
+def test_runtime_import_preflight_failure_publishes_no_receipt_or_patch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, repository, _, venv, source_apply_calls = _idempotent_install_fixture(
+        tmp_path,
+        monkeypatch,
+    )
+
+    def fail_imports(_: Path) -> dict[str, object]:
+        raise subprocess.CalledProcessError(134, ("python", "-c", "import tilelang"))
+
+    monkeypatch.setattr(installer, "_xformers_snapshot", fail_imports)
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        install_runtime(venv, repository, rebuild_xformers=True)
+
+    assert error.value.returncode == 134
+    assert (repository / "target.txt").read_text(encoding="utf-8") == "before\n"
+    assert not (venv / cfg.runtime.runtime_receipt).exists()
+    assert source_apply_calls == []
 
 
 def test_install_runtime_real_second_invocation_does_not_reapply_patch(

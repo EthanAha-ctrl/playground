@@ -3,11 +3,16 @@ name = "scratch-up-llm-playground"
 version = "0.1.0"
 requires-python = "==3.10.16"
 dependencies = [
+    "apache-tvm-ffi==0.1.11",
     "einops==0.8.1",
+    "fsspec==2025.3.0",
     "jinja2==3.1.2",
     "jsonlines==4.0.0",
     "numpy==1.26.4",
+    "packaging==25.0",
+    "pillow==11.3.0",
     "psutil==5.9.8",
+    "protobuf==6.33.6",
     "pyarrow==24.0.0",
     "pytest==8.4.2",
     "safetensors==0.8.0",

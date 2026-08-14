@@ -135,6 +135,17 @@ class RuntimeContract:
     vllm_source: Path
     vllm_commit: str
     flashinfer: str
+    apache_tvm_ffi: str
+    tilelang: str
+    nvidia_cutlass_dsl: str
+    nvidia_cutlass_dsl_libs_base: str
+    nvidia_cutlass_dsl_libs_core: str
+    nvidia_cutlass_dsl_libs_cu12: str
+    nvidia_cutlass_dsl_libs_cu13: str
+    protobuf: str
+    packaging: str
+    pillow: str
+    fsspec: str
     safetensors: str
     pyarrow: str
     tensorboard: str
@@ -500,6 +511,17 @@ _CANONICAL_PAYLOAD: dict[str, object] = {
         "vllm_source": "/mnt/s8t/scratch-up-llm/playground/cache/vllm-ling-v3",
         "vllm_commit": "ba1cdcfcf05f581d1f58cc911644fed62317c8c6",
         "flashinfer": "0.6.16.post4",
+        "apache_tvm_ffi": "0.1.11",
+        "tilelang": "0.1.12",
+        "nvidia_cutlass_dsl": "4.6.0",
+        "nvidia_cutlass_dsl_libs_base": "4.6.0",
+        "nvidia_cutlass_dsl_libs_core": "4.6.0",
+        "nvidia_cutlass_dsl_libs_cu12": "4.6.0",
+        "nvidia_cutlass_dsl_libs_cu13": "4.6.0",
+        "protobuf": "6.33.6",
+        "packaging": "25.0",
+        "pillow": "11.3.0",
+        "fsspec": "2025.3.0",
         "safetensors": "0.8.0",
         "pyarrow": "24.0.0",
         "tensorboard": "2.20.0",
@@ -1379,6 +1401,25 @@ def _expected_runtime_snapshot(config: LingConfig) -> dict[str, object]:
             "tensorboard": config.runtime.tensorboard,
             "pytest": config.runtime.pytest,
             "flashinfer-python": config.runtime.flashinfer,
+            "apache-tvm-ffi": config.runtime.apache_tvm_ffi,
+            "tilelang": config.runtime.tilelang,
+            "nvidia-cutlass-dsl": config.runtime.nvidia_cutlass_dsl,
+            "nvidia-cutlass-dsl-libs-base": (
+                config.runtime.nvidia_cutlass_dsl_libs_base
+            ),
+            "nvidia-cutlass-dsl-libs-core": (
+                config.runtime.nvidia_cutlass_dsl_libs_core
+            ),
+            "nvidia-cutlass-dsl-libs-cu12": (
+                config.runtime.nvidia_cutlass_dsl_libs_cu12
+            ),
+            "nvidia-cutlass-dsl-libs-cu13": (
+                config.runtime.nvidia_cutlass_dsl_libs_cu13
+            ),
+            "protobuf": config.runtime.protobuf,
+            "packaging": config.runtime.packaging,
+            "pillow": config.runtime.pillow,
+            "fsspec": config.runtime.fsspec,
         },
     }
 
@@ -1843,6 +1884,17 @@ def validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport
         "tensorboard": config.runtime.tensorboard,
         "pytest": config.runtime.pytest,
         "flashinfer-python": config.runtime.flashinfer,
+        "apache-tvm-ffi": config.runtime.apache_tvm_ffi,
+        "tilelang": config.runtime.tilelang,
+        "nvidia-cutlass-dsl": config.runtime.nvidia_cutlass_dsl,
+        "nvidia-cutlass-dsl-libs-base": config.runtime.nvidia_cutlass_dsl_libs_base,
+        "nvidia-cutlass-dsl-libs-core": config.runtime.nvidia_cutlass_dsl_libs_core,
+        "nvidia-cutlass-dsl-libs-cu12": config.runtime.nvidia_cutlass_dsl_libs_cu12,
+        "nvidia-cutlass-dsl-libs-cu13": config.runtime.nvidia_cutlass_dsl_libs_cu13,
+        "protobuf": config.runtime.protobuf,
+        "packaging": config.runtime.packaging,
+        "pillow": config.runtime.pillow,
+        "fsspec": config.runtime.fsspec,
     }
     actual_versions: dict[str, str] = {}
     for distribution, expected in expected_versions.items():

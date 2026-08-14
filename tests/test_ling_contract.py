@@ -370,6 +370,17 @@ def test_loader_returns_the_exact_canonical_contract() -> None:
     assert cfg.runtime.vllm_commit == "ba1cdcfcf05f581d1f58cc911644fed62317c8c6"
     assert cfg.runtime.runtime_receipt == Path("ling-runtime.json")
     assert cfg.runtime.flashinfer == "0.6.16.post4"
+    assert cfg.runtime.apache_tvm_ffi == "0.1.11"
+    assert cfg.runtime.tilelang == "0.1.12"
+    assert cfg.runtime.nvidia_cutlass_dsl == "4.6.0"
+    assert cfg.runtime.nvidia_cutlass_dsl_libs_base == "4.6.0"
+    assert cfg.runtime.nvidia_cutlass_dsl_libs_core == "4.6.0"
+    assert cfg.runtime.nvidia_cutlass_dsl_libs_cu12 == "4.6.0"
+    assert cfg.runtime.nvidia_cutlass_dsl_libs_cu13 == "4.6.0"
+    assert cfg.runtime.protobuf == "6.33.6"
+    assert cfg.runtime.packaging == "25.0"
+    assert cfg.runtime.pillow == "11.3.0"
+    assert cfg.runtime.fsspec == "2025.3.0"
     assert cfg.runtime.safetensors == "0.8.0"
     assert cfg.runtime.pyarrow == "24.0.0"
     assert cfg.runtime.tensorboard == "2.20.0"
@@ -576,6 +587,17 @@ def test_runtime_accepts_exact_versions_without_requiring_a_gpu(
         "tensorboard": "2.20.0",
         "pytest": "8.4.2",
         "flashinfer-python": "0.6.16.post4",
+        "apache-tvm-ffi": "0.1.11",
+        "tilelang": "0.1.12",
+        "nvidia-cutlass-dsl": "4.6.0",
+        "nvidia-cutlass-dsl-libs-base": "4.6.0",
+        "nvidia-cutlass-dsl-libs-core": "4.6.0",
+        "nvidia-cutlass-dsl-libs-cu12": "4.6.0",
+        "nvidia-cutlass-dsl-libs-cu13": "4.6.0",
+        "protobuf": "6.33.6",
+        "packaging": "25.0",
+        "pillow": "11.3.0",
+        "fsspec": "2025.3.0",
     }
     monkeypatch.setattr(
         "ling_contract.metadata.version",
@@ -633,6 +655,17 @@ def test_production_runtime_requires_the_atomic_installer_receipt(
         "tensorboard": "2.20.0",
         "pytest": "8.4.2",
         "flashinfer-python": "0.6.16.post4",
+        "apache-tvm-ffi": "0.1.11",
+        "tilelang": "0.1.12",
+        "nvidia-cutlass-dsl": "4.6.0",
+        "nvidia-cutlass-dsl-libs-base": "4.6.0",
+        "nvidia-cutlass-dsl-libs-core": "4.6.0",
+        "nvidia-cutlass-dsl-libs-cu12": "4.6.0",
+        "nvidia-cutlass-dsl-libs-cu13": "4.6.0",
+        "protobuf": "6.33.6",
+        "packaging": "25.0",
+        "pillow": "11.3.0",
+        "fsspec": "2025.3.0",
     }
     monkeypatch.setattr("ling_contract.metadata.version", lambda name: versions[name])
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)

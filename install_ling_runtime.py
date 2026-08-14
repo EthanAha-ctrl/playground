@@ -42,6 +42,17 @@ REQUIRED = {
     "fla-core": "0.5.1",
     "xformers": "0.0.35",
     "safetensors": "0.8.0",
+    "apache-tvm-ffi": "0.1.11",
+    "tilelang": "0.1.12",
+    "nvidia-cutlass-dsl": "4.6.0",
+    "nvidia-cutlass-dsl-libs-base": "4.6.0",
+    "nvidia-cutlass-dsl-libs-core": "4.6.0",
+    "nvidia-cutlass-dsl-libs-cu12": "4.6.0",
+    "nvidia-cutlass-dsl-libs-cu13": "4.6.0",
+    "protobuf": "6.33.6",
+    "packaging": "25.0",
+    "pillow": "11.3.0",
+    "fsspec": "2025.3.0",
 }
 XFORMERS_VERSION = "0.0.35"
 XFORMERS_COMMIT = "03b91d7d9ff295ae68a320e2e733dd6c2ef8f342"
@@ -537,6 +548,11 @@ def _xformers_snapshot(python: Path) -> dict[str, object]:
 import importlib.metadata as metadata
 import json
 import platform
+import tvm_ffi
+import tilelang
+from fla.ops.kda import chunk_kda
+import cutlass
+import cuda.tile
 import torch
 import xformers
 from xformers import _cpp_lib
@@ -567,6 +583,17 @@ import torch
 names = (
     "transformers", "triton", "fla-core", "xformers", "safetensors",
     "pyarrow", "tensorboard", "pytest", "flashinfer-python",
+    "apache-tvm-ffi",
+    "tilelang",
+    "nvidia-cutlass-dsl",
+    "nvidia-cutlass-dsl-libs-base",
+    "nvidia-cutlass-dsl-libs-core",
+    "nvidia-cutlass-dsl-libs-cu12",
+    "nvidia-cutlass-dsl-libs-cu13",
+    "protobuf",
+    "packaging",
+    "pillow",
+    "fsspec",
 )
 payload = {
     "python": platform.python_version(),
@@ -656,6 +683,17 @@ def _validate_runtime_snapshot(snapshot: Mapping[str, object], config: LingConfi
         "tensorboard": config.runtime.tensorboard,
         "pytest": config.runtime.pytest,
         "flashinfer-python": config.runtime.flashinfer,
+        "apache-tvm-ffi": config.runtime.apache_tvm_ffi,
+        "tilelang": config.runtime.tilelang,
+        "nvidia-cutlass-dsl": config.runtime.nvidia_cutlass_dsl,
+        "nvidia-cutlass-dsl-libs-base": config.runtime.nvidia_cutlass_dsl_libs_base,
+        "nvidia-cutlass-dsl-libs-core": config.runtime.nvidia_cutlass_dsl_libs_core,
+        "nvidia-cutlass-dsl-libs-cu12": config.runtime.nvidia_cutlass_dsl_libs_cu12,
+        "nvidia-cutlass-dsl-libs-cu13": config.runtime.nvidia_cutlass_dsl_libs_cu13,
+        "protobuf": config.runtime.protobuf,
+        "packaging": config.runtime.packaging,
+        "pillow": config.runtime.pillow,
+        "fsspec": config.runtime.fsspec,
     }
     if packages != expected_packages:
         raise RuntimeError(
@@ -919,9 +957,32 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
             f"tensorboard=={config.runtime.tensorboard}",
             f"pytest=={config.runtime.pytest}",
             f"flashinfer-python=={config.runtime.flashinfer}",
+            f"apache-tvm-ffi=={config.runtime.apache_tvm_ffi}",
+            f"nvidia-cutlass-dsl[cu13]=={config.runtime.nvidia_cutlass_dsl}",
+            f"nvidia-cutlass-dsl-libs-base=={config.runtime.nvidia_cutlass_dsl_libs_base}",
+            f"nvidia-cutlass-dsl-libs-core=={config.runtime.nvidia_cutlass_dsl_libs_core}",
+            f"nvidia-cutlass-dsl-libs-cu12=={config.runtime.nvidia_cutlass_dsl_libs_cu12}",
+            f"nvidia-cutlass-dsl-libs-cu13=={config.runtime.nvidia_cutlass_dsl_libs_cu13}",
+            f"protobuf=={config.runtime.protobuf}",
+            f"packaging=={config.runtime.packaging}",
+            f"pillow=={config.runtime.pillow}",
+            f"fsspec=={config.runtime.fsspec}",
         ]
         run(
             ["uv", "pip", "install", "--python", str(python), "--reinstall", *requirements],
+            cwd=REPO_ROOT,
+        )
+        run(
+            [
+                "uv",
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                "--reinstall",
+                "--no-deps",
+                f"tilelang=={config.runtime.tilelang}",
+            ],
             cwd=REPO_ROOT,
         )
         run(
@@ -949,6 +1010,10 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
     if xformers_receipt is None:
         raise RuntimeError("xFormers provenance is missing after runtime installation")
 
+    run(
+        ["uv", "pip", "check", "--python", str(python)],
+        cwd=REPO_ROOT,
+    )
     xformers_snapshot = _xformers_snapshot(python)
     validate_xformers_snapshot(xformers_snapshot, config)
     installed_inventories = {
