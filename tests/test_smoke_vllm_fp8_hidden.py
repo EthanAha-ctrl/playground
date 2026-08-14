@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import builtins
 import inspect
+from pathlib import Path
+import runpy
 import unittest
+from unittest import mock
 from typing import Callable, cast, get_type_hints
 
 import torch
 
 try:
     import smoke_vllm_fp8_hidden as smoke
-except ModuleNotFoundError:
+except ModuleNotFoundError as error:
+    if error.name != "smoke_vllm_fp8_hidden":
+        raise
     smoke = None
 
 
@@ -18,6 +24,34 @@ ROUTER_LAYER_IDS = tuple(range(2, 25, 2))
 FINAL_LAYER_ID = 24
 HIDDEN_SIZE = 1_536
 TARGET_COUNT = 13
+
+
+class SmokeModuleImportGuardTests(unittest.TestCase):
+    def test_internal_missing_dependency_is_not_silenced(self) -> None:
+        original_import = builtins.__import__
+
+        def import_with_missing_dependency(
+            name: str,
+            *args: object,
+            **kwargs: object,
+        ):
+            if name == "smoke_vllm_fp8_hidden":
+                raise ModuleNotFoundError(
+                    "No module named 'smoke_internal_dependency'",
+                    name="smoke_internal_dependency",
+                )
+            return original_import(name, *args, **kwargs)
+
+        with mock.patch(
+            "builtins.__import__",
+            side_effect=import_with_missing_dependency,
+        ):
+            with self.assertRaises(ModuleNotFoundError) as raised:
+                runpy.run_path(
+                    str(Path(__file__)),
+                    run_name="_smoke_import_guard_probe",
+                )
+        self.assertEqual(raised.exception.name, "smoke_internal_dependency")
 
 
 def require_helper(name: str) -> Callable[..., object]:

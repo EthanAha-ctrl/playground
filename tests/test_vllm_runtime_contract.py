@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import builtins
 import inspect
+import runpy
 import unittest
 from pathlib import Path
+from unittest import mock
 from typing import Callable, Mapping, cast, get_type_hints
 
 try:
     import install_vllm_binary as installer
-except ModuleNotFoundError:
+except ModuleNotFoundError as error:
+    if error.name != "install_vllm_binary":
+        raise
     installer = None
 
 
@@ -17,6 +22,34 @@ MODEL_CLASS = "BailingMoeV3ForCausalLM"
 RUNTIME_REPOSITORY = "https://github.com/inclusionAI/vllm-ling-v3.git"
 RUNTIME_COMMIT = "92c1041123ddd8b40ae6faf7eafabac71a4c0b34"
 RUNTIME_REQUIREMENT = f"git+{RUNTIME_REPOSITORY}@{RUNTIME_COMMIT}"
+
+
+class InstallerModuleImportGuardTests(unittest.TestCase):
+    def test_internal_missing_dependency_is_not_silenced(self) -> None:
+        original_import = builtins.__import__
+
+        def import_with_missing_dependency(
+            name: str,
+            *args: object,
+            **kwargs: object,
+        ):
+            if name == "install_vllm_binary":
+                raise ModuleNotFoundError(
+                    "No module named 'installer_internal_dependency'",
+                    name="installer_internal_dependency",
+                )
+            return original_import(name, *args, **kwargs)
+
+        with mock.patch(
+            "builtins.__import__",
+            side_effect=import_with_missing_dependency,
+        ):
+            with self.assertRaises(ModuleNotFoundError) as raised:
+                runpy.run_path(
+                    str(Path(__file__)),
+                    run_name="_installer_import_guard_probe",
+                )
+        self.assertEqual(raised.exception.name, "installer_internal_dependency")
 
 
 def require_helper(name: str) -> Callable[..., object]:
@@ -119,9 +152,15 @@ class VllmRuntimeValidationContractTests(unittest.TestCase):
                 {
                     **valid,
                     "vllm_direct_url": None,
-                    "vllm_file": "/usr/lib/python3.12/site-packages/vllm/__init__.py",
                 },
                 "InclusionAI",
+            ),
+            (
+                {
+                    **valid,
+                    "vllm_file": "/usr/lib/python3.12/site-packages/vllm/__init__.py",
+                },
+                r"\.venv",
             ),
             (
                 {
@@ -138,6 +177,8 @@ class VllmRuntimeValidationContractTests(unittest.TestCase):
                 "commit",
             ),
             ({**valid, "cuda_available": False}, "CUDA"),
+            # This field is the weight format. Engine compute remains BF16.
+            ({**valid, "quantization": "bfloat16"}, "BF16"),
             ({**valid, "quantization": "int4"}, "FP8"),
             ({**valid, "quantization": "gguf"}, "GGUF"),
             ({**valid, "silent_fallback": True}, "fallback"),
