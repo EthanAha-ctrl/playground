@@ -623,7 +623,7 @@ def _inventory_payload(inventory: object) -> object:
 
     if not is_dataclass(inventory) or isinstance(inventory, type):
         raise RuntimeError("installed distribution inventory is malformed")
-    return asdict(inventory)
+    return json.loads(json.dumps(asdict(inventory)))
 
 
 def _load_existing_xformers_receipt(
@@ -750,6 +750,10 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
                 f"expected {expected!r}, got {actual!r}"
             )
 
+    xformers_receipt: dict[str, object] | None = None
+    if not rebuild_xformers:
+        xformers_receipt = _load_existing_xformers_receipt(venv, python, config)
+
     with tempfile.TemporaryDirectory(prefix="ling-runtime-") as temporary_name:
         temporary_root = Path(temporary_name)
         fla_receipt = download_verified(
@@ -790,8 +794,9 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
                 config,
                 toolchain,
             )
-        else:
-            xformers_receipt = _load_existing_xformers_receipt(venv, python, config)
+
+    if xformers_receipt is None:
+        raise RuntimeError("xFormers provenance is missing after runtime installation")
 
     xformers_snapshot = _xformers_snapshot(python)
     validate_xformers_snapshot(xformers_snapshot, config)

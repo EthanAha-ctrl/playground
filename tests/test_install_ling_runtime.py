@@ -521,6 +521,77 @@ def _config_with_cuda_toolkit(
     )
 
 
+def _reuse_install_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    (
+        cfg,
+        provenance,
+        xformers_snapshot,
+        receipt_path,
+        repository,
+        _,
+        installed_roots,
+    ) = _runtime_receipt_fixture(tmp_path)
+    toolkit, _ = _cuda_toolkit_fixture(tmp_path / "toolchain")
+    cfg = replace(
+        cfg,
+        runtime=replace(cfg.runtime, cuda_toolkit_home=toolkit),
+    )
+    venv = tmp_path / "venv"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("fixture python\n", encoding="utf-8")
+    installed_inventories = _current_installed_inventories(installed_roots)
+    events: list[str] = []
+
+    def toolkit_preflight(config: object) -> object:
+        assert config is cfg
+        events.append("toolkit")
+        return object()
+
+    def patch_preflight(*args: object, **kwargs: object) -> dict[str, object]:
+        del args, kwargs
+        events.append("patch")
+        return {}
+
+    def torch_preflight(probed_python: Path) -> dict[str, object]:
+        assert probed_python == python
+        events.append("active_torch")
+        return {
+            "python": "3.10.16",
+            "torch": "2.13.0+cu130",
+            "torch_cuda": "13.0",
+        }
+
+    monkeypatch.setattr(installer, "load_config", lambda _: cfg)
+    monkeypatch.setattr(installer, "validate_cuda_toolkit", toolkit_preflight)
+    monkeypatch.setattr(installer, "_patch_preflight", patch_preflight)
+    monkeypatch.setattr(installer, "active_torch_snapshot", torch_preflight)
+    monkeypatch.setattr(installer, "build_provenance", lambda _: provenance)
+    monkeypatch.setattr(
+        installer,
+        "_installed_inventory",
+        lambda probed_python, distribution: installed_inventories[distribution],
+    )
+    monkeypatch.setattr(
+        installer,
+        "_xformers_snapshot",
+        lambda probed_python: xformers_snapshot,
+    )
+    return (
+        cfg,
+        provenance,
+        xformers_snapshot,
+        receipt_path,
+        repository,
+        venv,
+        installed_inventories,
+        events,
+    )
+
+
 def test_cuda_toolkit_preflight_executes_the_pinned_nvcc_and_records_snapshot(
     tmp_path: Path,
 ) -> None:
@@ -640,6 +711,161 @@ def test_install_preflights_cuda_toolkit_before_download_or_pip_mutation(
         install_runtime(venv, source, rebuild_xformers=True)
 
     assert mutations == []
+
+
+@pytest.mark.parametrize(
+    ("drift", "message"),
+    (
+        ("receipt", "prior Ling runtime receipt digest"),
+        ("abi", "xFormers ABI"),
+        ("provenance", "prior Ling runtime receipt provenance"),
+    ),
+)
+def test_invalid_reused_xformers_fails_before_download_or_pip_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    drift: str,
+    message: str,
+) -> None:
+    (
+        _,
+        _,
+        xformers_snapshot,
+        receipt_path,
+        repository,
+        venv,
+        _,
+        events,
+    ) = _reuse_install_fixture(tmp_path, monkeypatch)
+    if drift == "receipt":
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt["digest"] = "0" * 64
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    elif drift == "abi":
+        monkeypatch.setattr(
+            installer,
+            "_xformers_snapshot",
+            lambda _: {**xformers_snapshot, "build_cuda": 1208},
+        )
+    elif drift == "provenance":
+        changed_payload = {"fixture": "different-provenance"}
+        monkeypatch.setattr(
+            installer,
+            "build_provenance",
+            lambda _: Provenance(
+                payload=changed_payload,
+                digest=_canonical_digest(changed_payload),
+            ),
+        )
+    else:
+        raise AssertionError(f"unknown reuse drift: {drift}")
+
+    load_existing = installer._load_existing_xformers_receipt
+
+    def observed_load_existing(*args: object, **kwargs: object) -> object:
+        events.append("reuse_receipt")
+        return load_existing(*args, **kwargs)  # type: ignore[arg-type]
+
+    mutations: list[str] = []
+
+    def unexpected_download(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        mutations.append("download")
+        pytest.fail("download occurred before reused xFormers validation")
+
+    def unexpected_run(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        mutations.append("pip")
+        pytest.fail("pip mutation occurred before reused xFormers validation")
+
+    monkeypatch.setattr(
+        installer,
+        "_load_existing_xformers_receipt",
+        observed_load_existing,
+    )
+    monkeypatch.setattr(installer, "download_verified", unexpected_download)
+    monkeypatch.setattr(installer, "run", unexpected_run)
+
+    with pytest.raises(RuntimeError, match=message):
+        install_runtime(venv, repository, rebuild_xformers=False)
+
+    assert events == ["toolkit", "patch", "active_torch", "reuse_receipt"]
+    assert mutations == []
+
+
+def test_valid_reused_xformers_is_preflighted_once_and_never_rebuilt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (
+        cfg,
+        _,
+        xformers_snapshot,
+        receipt_path,
+        repository,
+        venv,
+        _,
+        events,
+    ) = _reuse_install_fixture(tmp_path, monkeypatch)
+    assert xformers_snapshot["build_cuda"] == 1301
+    original_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    patch_receipt = original_receipt["payload"]["vllm_patch"]
+    load_existing = installer._load_existing_xformers_receipt
+
+    def observed_load_existing(*args: object, **kwargs: object) -> object:
+        events.append("reuse_receipt")
+        return load_existing(*args, **kwargs)  # type: ignore[arg-type]
+
+    commands: list[tuple[str, ...]] = []
+
+    def fake_download(*args: object, **kwargs: object) -> dict[str, str]:
+        del args, kwargs
+        events.append("download")
+        return {
+            "path": str(tmp_path / cfg.runtime.fla_core_wheel),
+            "sha256": cfg.runtime.fla_core_sha256,
+        }
+
+    def fake_run(
+        command: object,
+        *,
+        cwd: Path,
+        capture: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del cwd, capture, env
+        rendered = tuple(str(part) for part in command)  # type: ignore[union-attr]
+        events.append("pip")
+        commands.append(rendered)
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        installer,
+        "_load_existing_xformers_receipt",
+        observed_load_existing,
+    )
+    monkeypatch.setattr(installer, "download_verified", fake_download)
+    monkeypatch.setattr(installer, "run", fake_run)
+    monkeypatch.setattr(
+        installer,
+        "_build_xformers",
+        lambda *a, **k: pytest.fail("reused xFormers was rebuilt"),
+    )
+    monkeypatch.setattr(
+        installer,
+        "apply_verified_patch",
+        lambda *a, **k: patch_receipt,
+    )
+    monkeypatch.setattr(installer, "_runtime_snapshot", lambda _: _runtime_snapshot())
+
+    install_runtime(venv, repository, rebuild_xformers=False)
+
+    assert events[:4] == ["toolkit", "patch", "active_torch", "reuse_receipt"]
+    assert events.count("reuse_receipt") == 1
+    assert all("uninstall" not in command for command in commands)
+    assert all("xformers" not in command for command in commands)
+    updated_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert updated_receipt["payload"]["xformers_abi"]["build_cuda"] == 1301
 
 
 def test_xformers_source_build_receives_only_the_pinned_toolchain_overrides(
