@@ -199,6 +199,71 @@ def _accept_fixture_host_compiler(
     )
 
 
+def test_run_capture_reports_real_nonzero_stdout_stderr_and_exit_code(
+    tmp_path: Path,
+) -> None:
+    command = tmp_path / "fail-with-diagnostics"
+    command.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' 'visible stdout diagnostic'\n"
+        "printf '%s\\n' 'visible stderr diagnostic' >&2\n"
+        "exit 37\n",
+        encoding="utf-8",
+    )
+    command.chmod(0o755)
+
+    with pytest.raises(RuntimeError) as captured:
+        cuda_installer._run_capture((command,), cwd=tmp_path)
+
+    message = str(captured.value)
+    assert "exit status 37" in message
+    assert "visible stdout diagnostic" in message
+    assert "visible stderr diagnostic" in message
+
+
+def test_run_capture_replaces_invalid_diagnostic_bytes_without_echoing_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_input = b"unrelated-input-secret"
+
+    def fail(*_: object, **__: object) -> subprocess.CompletedProcess[bytes]:
+        raise subprocess.CalledProcessError(
+            255,
+            ["rpm", "--initdb"],
+            output=b"rpm stdout \xff\n",
+            stderr=b"rpm stderr \xfe\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fail)
+
+    with pytest.raises(RuntimeError) as captured:
+        cuda_installer._run_capture(
+            ("rpm", "--initdb"),
+            cwd=tmp_path,
+            input_bytes=secret_input,
+        )
+
+    message = str(captured.value)
+    assert "exit status 255" in message
+    assert "rpm stdout �" in message
+    assert "rpm stderr �" in message
+    assert secret_input.decode("ascii") not in message
+
+
+def test_run_capture_distinguishes_process_start_oserror(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(*_: object, **__: object) -> subprocess.CompletedProcess[bytes]:
+        raise FileNotFoundError(2, "No such file or directory", "/missing/rpm")
+
+    monkeypatch.setattr(subprocess, "run", fail)
+
+    with pytest.raises(RuntimeError, match="could not start.*missing/rpm"):
+        cuda_installer._run_capture(("/missing/rpm", "--initdb"), cwd=tmp_path)
+
+
 @pytest.mark.parametrize(
     "member_name",
     (

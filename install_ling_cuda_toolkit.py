@@ -204,8 +204,27 @@ def _run_capture(
             input=input_bytes,
             capture_output=True,
         )
-    except (OSError, subprocess.CalledProcessError) as error:
-        raise RuntimeError(f"CUDA bootstrap command failed: {rendered!r}") from error
+    except subprocess.CalledProcessError as error:
+        stdout = (
+            error.stdout
+            if isinstance(error.stdout, str)
+            else (error.stdout or b"").decode("utf-8", errors="replace")
+        )
+        stderr = (
+            error.stderr
+            if isinstance(error.stderr, str)
+            else (error.stderr or b"").decode("utf-8", errors="replace")
+        )
+        raise RuntimeError(
+            "CUDA bootstrap command failed with exit status "
+            f"{error.returncode}: {rendered!r}\n"
+            f"captured stdout:\n{stdout or '<empty>'}\n"
+            f"captured stderr:\n{stderr or '<empty>'}"
+        ) from error
+    except OSError as error:
+        raise RuntimeError(
+            f"CUDA bootstrap command could not start: {rendered!r}: {error}"
+        ) from error
 
 
 def _verify_rpm_signatures(
