@@ -167,8 +167,9 @@ Phase 1 largely preserves the verified Gemma short packer semantics：
 - 每个 conversation 拥有独立 `cu_seqlens`，position 从零重新开始，attention 禁止跨 conversation。
 - Physical batch 不足 8K 时添加 dummy slots；dummy eligible/loss masks 全 false。
 - Schema error、非法 role order、错误 EOG/template contract 立即失败。
-- Tool samples 与 overlength samples 属于显式统计的 semantic rejections；unknown rejection category
-  立即失败。
+- Tool samples 与超过 131,072 tokens 的 samples 属于显式统计的 semantic rejections；长度为
+  8,193..131,072 的完整 conversations 记入 deferred-long manifest，不进入 Phase 1 teacher/student
+  batch。unknown rejection/deferred category 立即失败。
 
 Teacher 对每个 logical conversation 独立执行，再按照 student packed order 拼接十二个 target 和
 final target。拼接后的 shape、sequence boundaries 和 token identity 必须逐项一致。
@@ -177,7 +178,9 @@ final target。拼接后的 shape、sequence boundaries 和 token identity 必�
 
 ### 8.1 Phase 1：two-epoch online short distillation
 
-Structured JSONL 按 physical row 顺序完整扫描两个 epoch。训练前只运行 deterministic stratified
+Structured JSONL 按 physical row 顺序完整扫描两个 epoch。Epoch 0 将 Ling-tokenized 长度为
+8,193..131,072 的完整 conversations 以 row identity、token/mask digest 和 provenance 写入 atomic
+deferred-long manifest；epoch 1 对相同 rows 逐项重算并验证，不重复发布。训练前只运行 deterministic stratified
 sample，使用 Ling tokenizer 粗略估算单 epoch eligible-token 数；禁止为了精确计数预扫描完整
 corpus。
 
@@ -196,10 +199,11 @@ Phase 2 long threshold：
 ceil(A / 6)
 ```
 
-Reasoning trajectories 按 manifest 顺序重放。Teacher 为每条完整 trajectory 生成十二个
+Deferred conversations 按 Phase 1 manifest 顺序重放。Teacher 为每条完整 trajectory 生成十二个
 `router_input_hidden` targets 与 T24 final target，保持 native BF16。累计 eligible tokens 达到
 threshold 时，当前 trajectory 继续运行到完整结束并完整发布，因此最终 materialized token 数
-允许略高于 `A/6`。
+允许略高于 `A/6`。Manifest 的全部完整 conversations 仍不足 threshold 时立即失败；禁止循环或
+复制 trajectories。
 
 每个 Parquet shard 保存：
 
@@ -216,8 +220,10 @@ flush/fsync 和 atomic rename。Resume 只接受经过完整验证的连续 pref
 ### 8.3 Phase 3：teacher-free long distillation
 
 Phase 3 从 Phase 1 complete checkpoint 继续。启动前完整验证 deferred manifest、target manifest、
-所有 shard sizes/digests、tensor schema 和 provenance。验证完成后使用 bounded ordered prefetch
-读取 BF16 targets，teacher 不驻留 GPU。
+所有 shard sizes/digests、tensor schema 和 provenance。Phase 2 同时为 fixed periodic-eval prompt set
+物化 native-BF16 teacher oracle；Phase 3 启动时一并验证 oracle manifest、prompt token identity、tensor
+schema 和 digest。验证完成后使用 bounded ordered prefetch 读取 BF16 targets，teacher 不构造且不驻留
+GPU。Phase 3 periodic eval 使用该 immutable oracle，缺失或 provenance drift 立即失败。
 
 Phase 3 消费 Phase 2 发布的所有完整 trajectories。最后一条 trajectory 不截断，不使用 global
 exact-budget mask。Global token、optimizer、scheduler 和 TensorBoard state 从 Phase 1 继续。
@@ -252,9 +258,9 @@ prefix 表达。
 
 ## 10. Eval、OOB 与 TensorBoard
 
-每个 10M milestone 使用固定 prompt subset 和 training-resident teacher/student 做 prefill eval，
-记录：十二个 hidden alignments、final-output alignment、teacher/student entropy、top-1 agreement
-和 non-finite count。
+每个 10M milestone 使用固定 prompt subset 做 prefill eval。Phase 1 使用 training-resident teacher；
+Phase 3 使用 Phase 2 物化并验证的 immutable teacher oracle。两阶段都记录：十二个 hidden
+alignments、final-output alignment、teacher/student entropy、top-1 agreement和 non-finite count。
 
 Standalone OOB command 从指定 checkpoint 做 autoregressive generation。Phase 1/3 complete
 checkpoint 运行完整 fixed-prompt generation report。Generation 使用 independent frozen LM head，
