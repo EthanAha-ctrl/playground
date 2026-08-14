@@ -5,6 +5,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 import traceback
 from dataclasses import replace
 from pathlib import Path
@@ -569,6 +570,22 @@ def test_signature_verification_uses_isolated_rpmdb_and_exact_imported_key(
     )
 
 
+def test_system_temp_rpmdb_supports_real_rpm_initdb() -> None:
+    rpm_name = shutil.which("rpm")
+    if rpm_name is None:
+        pytest.fail("real rpm is required for the isolated rpmdb regression")
+
+    with tempfile.TemporaryDirectory(prefix="ling-cuda-rpmdb-") as name:
+        rpmdb = Path(name)
+        cuda_installer._run_capture(
+            (Path(rpm_name), "--dbpath", rpmdb, "--initdb"),
+            cwd=rpmdb,
+        )
+        assert tuple(rpmdb.iterdir())
+
+    assert not rpmdb.exists()
+
+
 def test_bootstrap_rejects_host_compiler_drift_before_any_tool_or_download(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -646,6 +663,7 @@ def test_bootstrap_downloads_verifies_smokes_and_atomically_reuses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg, reference, source_payloads = _fake_bootstrap_contract(tmp_path)
+    observed_rpmdb: list[Path] = []
     validated_host_cxx = tmp_path / "validated-host/usr/bin/g++-15"
     validated_host_cxx.parent.mkdir(parents=True)
     validated_host_cxx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -694,10 +712,22 @@ def test_bootstrap_downloads_verifies_smokes_and_atomically_reuses(
     def signatures(
         key: Path,
         rpms: tuple[Path, ...],
+        rpmdb: Path,
         **_: object,
     ) -> None:
         assert key.name == "73CD9B30.pub"
         assert len(rpms) == 19
+        try:
+            rpmdb.resolve().relative_to(cfg.runtime.cuda_toolchain_root.parent.resolve())
+        except ValueError:
+            pass
+        else:
+            raise PermissionError(
+                "simulated target-filesystem .rpm.lock permission denial"
+            )
+        assert rpmdb.parent == Path(tempfile.gettempdir()).resolve()
+        assert rpmdb.name.startswith("ling-cuda-rpmdb-")
+        observed_rpmdb.append(rpmdb)
         events.append("signatures")
 
     extracted = False
@@ -730,6 +760,8 @@ def test_bootstrap_downloads_verifies_smokes_and_atomically_reuses(
     assert events[21:] == ["extract"] * 19
     assert cfg.runtime.cuda_toolchain_root.is_dir()
     assert not cfg.runtime.cuda_toolchain_root.is_symlink()
+    assert len(observed_rpmdb) == 1
+    assert not observed_rpmdb[0].exists()
 
     monkeypatch.setattr(
         cuda_installer,

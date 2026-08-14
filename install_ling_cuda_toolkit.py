@@ -774,17 +774,21 @@ def bootstrap_cuda_toolkit(config: LingConfig) -> CudaToolkitSnapshot:
         return validate_cuda_toolkit(config)
 
     tools = _resolve_required_tools()
-    with tempfile.TemporaryDirectory(
-        dir=target.parent,
-        prefix=f".{target.name}.bootstrap-",
-    ) as temporary_name:
+    with (
+        tempfile.TemporaryDirectory(
+            dir=target.parent,
+            prefix=f".{target.name}.bootstrap-",
+        ) as temporary_name,
+        tempfile.TemporaryDirectory(
+            prefix="ling-cuda-rpmdb-",
+        ) as rpmdb_name,
+    ):
         temporary = Path(temporary_name)
         downloads = temporary / "downloads"
         stage = temporary / "root"
-        rpmdb = temporary / "rpmdb"
+        rpmdb = Path(rpmdb_name)
         downloads.mkdir()
         stage.mkdir()
-        rpmdb.mkdir()
 
         all_records = (key_record, *rpm_records)
         downloaded: dict[str, Path] = {}
