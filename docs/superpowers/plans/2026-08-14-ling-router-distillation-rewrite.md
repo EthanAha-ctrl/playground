@@ -49,10 +49,12 @@
 
 **Files:**
 - Create: ling_contract.py
+- Create: install_ling_host_compiler.py
 - Create: install_ling_runtime.py
 - Create: configs/ling_router_distillation.json
 - Modify: pyproject.toml
 - Test: tests/test_ling_contract.py
+- Test: tests/test_install_ling_host_compiler.py
 - Test: tests/test_install_ling_runtime.py
 
 **Interfaces:**
@@ -61,6 +63,8 @@
 - Produces: TrainingCursor(phase: str, epoch_index: int, physical_row: int, target_shard_index: int, global_eligible_tokens: int, phase_eligible_tokens: int, optimizer_steps: int)
 - Produces: RunContext(config: LingConfig, run_dir: Path, provenance: Provenance)
 - Produces: build_provenance(config: LingConfig) -> Provenance
+- Produces: build_host_toolchain_inventory(root: Path) -> HostToolchainInventory
+- Produces: bootstrap_host_compiler(config: LingConfig) -> HostCompilerSnapshot
 - Produces: validate_host_compiler(config: LingConfig) -> HostCompilerSnapshot
 - Produces: validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport
 - Produces: install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
@@ -136,16 +140,16 @@ The config carries: two epochs; 8,192 short tokens; 131,072 max context; 131,072
         "safetensors": "0.8.0",
     }
 
-The installer pins CUDA toolkit 13.1 separately from the Torch CUDA 13.0 runtime and pins the xFormers host toolchain to the exact regular non-symlink executables `/usr/bin/gcc-15` and `/usr/bin/g++-15`, both reporting `15.3.1`. Its compiler preflight runs before every download, pip install, or uninstall, rejects C/C++ version disagreement and any major above CUDA 13.1's supported maximum 15, and passes the pins as exact `CC`/`CXX` build overrides. Presence of either nvcc-recognized injection variable `NVCC_PREPEND_FLAGS` or `NVCC_APPEND_FLAGS` is fatal before mutation, including an empty or apparently harmless value; the installer never unsets or sanitizes them. This closes every supported path to `-allow-unsupported-compiler`. The compiler snapshot is bound into config provenance and the atomic runtime receipt, and reuse revalidates the same snapshot before mutation. The installer downloads the exact FLA wheel, verifies SHA256 before installation, rebuilds xFormers 0.0.35 from signed release commit 03b91d7 against the active Torch/CUDA, validates the resolved full commit before building, applies the pinned vLLM patch only when the source SHA/anchor matches, and records wheel/source hashes. Any subprocess nonzero exit, compiler drift, hash mismatch, current-wheel ABI mismatch, or dirty unexpected vLLM file raises.
+The host compiler bootstrap downloads the two exact Fedora `gcc15-15.3.1-1.fc44` RPMs from pinned Koji HTTPS URLs, checks their SHA256 hashes and full Fedora signing fingerprint with `rpmkeys -Kv`, extracts them with `rpm2cpio` and `cpio` into a temporary root without dnf/sudo, retains the source RPMs, runs an ordinary C++ compile/execute smoke, then atomically publishes `/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1`. Existing installation reuse recomputes the deterministic full-tree inventory and fails on any drift. The inventory digest binds every regular file's relative path, size and SHA256 plus every safe relative symlink's path and target; config and receipts retain its digest/count/total-size/symlink-count summary and both source RPM hashes. The runtime installer passes the rootless `gcc-15`/`g++-15` paths as exact `CC`/`CXX` overrides. Its compiler preflight runs before every download, pip install, or uninstall and rejects inventory, source, executable, version, or supported-major drift. Compiler acceptance alone makes no claim that a separately selected CUDA toolkit compiles against the host OS headers; that remains an independent fatal smoke gate. Presence of either nvcc-recognized injection variable `NVCC_PREPEND_FLAGS` or `NVCC_APPEND_FLAGS` is fatal before mutation, including an empty or apparently harmless value; the installer never unsets or sanitizes them. The compiler snapshot is bound into config provenance and the atomic runtime receipt, and reuse revalidates the same snapshot before mutation. The runtime installer downloads the exact FLA wheel, verifies SHA256 before installation, rebuilds xFormers 0.0.35 from signed release commit 03b91d7 against the active Torch/CUDA, validates the resolved full commit before building, applies the pinned vLLM patch only when the source SHA/anchor matches, and records wheel/source hashes. Any subprocess nonzero exit, compiler drift, hash mismatch, current-wheel ABI mismatch, or dirty unexpected vLLM file raises.
 
 - [ ] **Step 5: Run contract/installer tests**
 
-    Run: .venv/bin/python -m pytest tests/test_ling_contract.py tests/test_install_ling_runtime.py -q
+    Run: .venv/bin/python -m pytest tests/test_ling_contract.py tests/test_install_ling_host_compiler.py tests/test_install_ling_runtime.py -q
     Expected: PASS
 
 - [ ] **Step 6: Commit**
 
-    git add ling_contract.py install_ling_runtime.py configs/ling_router_distillation.json pyproject.toml tests/test_ling_contract.py tests/test_install_ling_runtime.py
+    git add ling_contract.py install_ling_host_compiler.py install_ling_runtime.py configs/ling_router_distillation.json pyproject.toml tests/test_ling_contract.py tests/test_install_ling_host_compiler.py tests/test_install_ling_runtime.py
     git commit -m "feat: define strict Ling runtime contract"
 
 ---

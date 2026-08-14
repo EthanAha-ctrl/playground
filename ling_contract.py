@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, fields, is_dataclass
@@ -100,10 +101,17 @@ class RuntimeContract:
     torch_cuda: str
     cuda_toolkit_version: str
     cuda_toolkit_home: Path
+    host_toolchain_root: Path
     host_c_compiler: Path
     host_cxx_compiler: Path
     host_compiler_version: str
     cuda_max_host_compiler_major: int
+    host_toolchain_inventory_digest: str
+    host_toolchain_file_count: int
+    host_toolchain_total_size: int
+    host_toolchain_symlink_count: int
+    host_toolchain_signing_fingerprint: str
+    host_toolchain_rpms: Mapping[str, Mapping[str, str]]
     xformers_cuda_arch_list: str
     transformers: str
     triton: str
@@ -223,6 +231,38 @@ class HostCompilerSnapshot:
     cuda_max_supported_major: int
     cxx_compiler: Path
     cxx_version: str
+    toolchain_root: Path
+    inventory_digest: str
+    inventory_file_count: int
+    inventory_total_size: int
+    inventory_symlink_count: int
+    source_rpm_sha256: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "source_rpm_sha256", _freeze(self.source_rpm_sha256))
+
+
+@dataclass(frozen=True)
+class HostToolchainFile:
+    path: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class HostToolchainSymlink:
+    path: str
+    target: str
+
+
+@dataclass(frozen=True)
+class HostToolchainInventory:
+    files: Sequence[HostToolchainFile]
+    symlinks: Sequence[HostToolchainSymlink]
+    digest: str
+    file_count: int
+    total_size: int
+    symlink_count: int
 
 
 @dataclass(frozen=True)
@@ -345,10 +385,28 @@ _CANONICAL_PAYLOAD: dict[str, object] = {
         "torch_cuda": "13.0",
         "cuda_toolkit_version": "13.1",
         "cuda_toolkit_home": "/usr/local/cuda-13.1",
-        "host_c_compiler": "/usr/bin/gcc-15",
-        "host_cxx_compiler": "/usr/bin/g++-15",
+        "host_toolchain_root": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1",
+        "host_c_compiler": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1/usr/bin/gcc-15",
+        "host_cxx_compiler": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1/usr/bin/g++-15",
         "host_compiler_version": "15.3.1",
         "cuda_max_host_compiler_major": 15,
+        "host_toolchain_inventory_digest": "f3af3fa4194d942e7d95ac05517297ff50c0c44015832bc8b7bf9a0f8315cd76",
+        "host_toolchain_file_count": 1118,
+        "host_toolchain_total_size": 352652585,
+        "host_toolchain_symlink_count": 30,
+        "host_toolchain_signing_fingerprint": "36f612dcf27f7d1a48a835e4dbfcf71c6d9f90a6",
+        "host_toolchain_rpms": {
+            "gcc15": {
+                "filename": "gcc15-15.3.1-1.fc44.x86_64.rpm",
+                "url": "https://kojipkgs.fedoraproject.org/packages/gcc15/15.3.1/1.fc44/x86_64/gcc15-15.3.1-1.fc44.x86_64.rpm",
+                "sha256": "cd6c958ff06a3b6c687f7cf28c597891617b7ba40d42cac0e321663be322b360",
+            },
+            "gcc15-c++": {
+                "filename": "gcc15-c++-15.3.1-1.fc44.x86_64.rpm",
+                "url": "https://kojipkgs.fedoraproject.org/packages/gcc15/15.3.1/1.fc44/x86_64/gcc15-c++-15.3.1-1.fc44.x86_64.rpm",
+                "sha256": "3429e00cd34573dcd1ade65fd8b9d220422cb413a2caa2792a1fc91447c9848d",
+            },
+        },
         "xformers_cuda_arch_list": "8.9",
         "transformers": "5.15.0",
         "triton": "3.7.1",
@@ -529,8 +587,15 @@ def load_config(path: Path) -> LingConfig:
             **{
                 **runtime,
                 "cuda_toolkit_home": Path(runtime["cuda_toolkit_home"]),
+                "host_toolchain_root": Path(runtime["host_toolchain_root"]),
                 "host_c_compiler": Path(runtime["host_c_compiler"]),
                 "host_cxx_compiler": Path(runtime["host_cxx_compiler"]),
+                "host_toolchain_rpms": MappingProxyType(
+                    {
+                        str(name): MappingProxyType(dict(rpm))
+                        for name, rpm in runtime["host_toolchain_rpms"].items()
+                    }
+                ),
                 "vllm_source": Path(runtime["vllm_source"]),
                 "runtime_receipt": Path(runtime["runtime_receipt"]),
                 "vllm_patch": Path(runtime["vllm_patch"]),
@@ -592,6 +657,92 @@ def _required_file_sha256(path: Path, label: str) -> str:
     except OSError as error:
         raise RuntimeError(f"failed to hash {label} {path}: {error}") from error
     return digest.hexdigest()
+
+
+def build_host_toolchain_inventory(root: Path) -> HostToolchainInventory:
+    if not root.is_absolute():
+        raise RuntimeError(f"host toolchain root must be absolute: {root}")
+    if root.is_symlink() or not root.is_dir():
+        raise RuntimeError(f"host toolchain root is missing or unsafe: {root}")
+    resolved_root = root.resolve(strict=True)
+    files: list[HostToolchainFile] = []
+    symlinks: list[HostToolchainSymlink] = []
+
+    def visit(directory: Path) -> None:
+        try:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        except OSError as error:
+            raise RuntimeError(
+                f"failed to enumerate host toolchain directory {directory}: {error}"
+            ) from error
+        for entry in entries:
+            candidate = Path(entry.path)
+            relative = candidate.relative_to(root).as_posix()
+            try:
+                mode = entry.stat(follow_symlinks=False).st_mode
+            except OSError as error:
+                raise RuntimeError(
+                    f"failed to inspect host toolchain entry {candidate}: {error}"
+                ) from error
+            if stat.S_ISLNK(mode):
+                try:
+                    target = os.readlink(candidate)
+                except OSError as error:
+                    raise RuntimeError(
+                        f"failed to read host toolchain symlink {candidate}: {error}"
+                    ) from error
+                if not target or Path(target).is_absolute():
+                    raise RuntimeError(
+                        f"host toolchain symlink target is unsafe: {relative} -> {target!r}"
+                    )
+                try:
+                    resolved_target = candidate.resolve(strict=True)
+                    resolved_target.relative_to(resolved_root)
+                except (OSError, RuntimeError, ValueError) as error:
+                    raise RuntimeError(
+                        f"host toolchain symlink is broken or escaping: "
+                        f"{relative} -> {target!r}"
+                    ) from error
+                symlinks.append(HostToolchainSymlink(path=relative, target=target))
+                continue
+            if stat.S_ISDIR(mode):
+                visit(candidate)
+                continue
+            if not stat.S_ISREG(mode):
+                raise RuntimeError(
+                    f"host toolchain contains unsupported file type: {candidate}"
+                )
+            size = entry.stat(follow_symlinks=False).st_size
+            files.append(
+                HostToolchainFile(
+                    path=relative,
+                    size=size,
+                    sha256=_required_file_sha256(candidate, "host toolchain file"),
+                )
+            )
+
+    visit(root)
+    files.sort(key=lambda record: record.path)
+    symlinks.sort(key=lambda record: record.path)
+    if not files:
+        raise RuntimeError(f"host toolchain has no regular files: {root}")
+    payload = {
+        "files": [
+            {"path": record.path, "size": record.size, "sha256": record.sha256}
+            for record in files
+        ],
+        "symlinks": [
+            {"path": record.path, "target": record.target} for record in symlinks
+        ],
+    }
+    return HostToolchainInventory(
+        files=tuple(files),
+        symlinks=tuple(symlinks),
+        digest=_canonical_digest(payload),
+        file_count=len(files),
+        total_size=sum(record.size for record in files),
+        symlink_count=len(symlinks),
+    )
 
 
 def build_installed_distribution_inventory(
@@ -791,12 +942,22 @@ def build_provenance(config: LingConfig) -> Provenance:
 
 
 def expected_host_compiler_snapshot(config: LingConfig) -> HostCompilerSnapshot:
+    source_rpm_sha256 = {
+        rpm["filename"]: rpm["sha256"]
+        for rpm in config.runtime.host_toolchain_rpms.values()
+    }
     return HostCompilerSnapshot(
         c_compiler=config.runtime.host_c_compiler,
         c_version=config.runtime.host_compiler_version,
         cuda_max_supported_major=config.runtime.cuda_max_host_compiler_major,
         cxx_compiler=config.runtime.host_cxx_compiler,
         cxx_version=config.runtime.host_compiler_version,
+        toolchain_root=config.runtime.host_toolchain_root,
+        inventory_digest=config.runtime.host_toolchain_inventory_digest,
+        inventory_file_count=config.runtime.host_toolchain_file_count,
+        inventory_total_size=config.runtime.host_toolchain_total_size,
+        inventory_symlink_count=config.runtime.host_toolchain_symlink_count,
+        source_rpm_sha256=source_rpm_sha256,
     )
 
 
@@ -830,6 +991,50 @@ def _host_compiler_version(path: Path, label: str) -> str:
 
 def validate_host_compiler(config: LingConfig) -> HostCompilerSnapshot:
     expected = expected_host_compiler_snapshot(config)
+    if not expected.toolchain_root.is_absolute():
+        raise RuntimeError(
+            f"pinned host toolchain root must be absolute: {expected.toolchain_root}"
+        )
+    if expected.c_compiler != expected.toolchain_root / "usr/bin/gcc-15" or (
+        expected.cxx_compiler != expected.toolchain_root / "usr/bin/g++-15"
+    ):
+        raise RuntimeError(
+            "host compiler paths must be the pinned files beneath the toolchain root"
+        )
+    inventory = build_host_toolchain_inventory(expected.toolchain_root)
+    actual_inventory_summary = (
+        inventory.digest,
+        inventory.file_count,
+        inventory.total_size,
+        inventory.symlink_count,
+    )
+    expected_inventory_summary = (
+        expected.inventory_digest,
+        expected.inventory_file_count,
+        expected.inventory_total_size,
+        expected.inventory_symlink_count,
+    )
+    if actual_inventory_summary != expected_inventory_summary:
+        raise RuntimeError(
+            "host toolchain inventory drift: "
+            f"expected {expected_inventory_summary!r}, got {actual_inventory_summary!r}"
+        )
+    actual_source_hashes: dict[str, str] = {}
+    sources = expected.toolchain_root / "sources"
+    for filename, expected_sha256 in sorted(expected.source_rpm_sha256.items()):
+        pure = PurePosixPath(filename)
+        if pure.is_absolute() or len(pure.parts) != 1 or pure.name != filename:
+            raise RuntimeError(f"unsafe host toolchain source RPM filename: {filename!r}")
+        source = sources / filename
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError(f"host toolchain source RPM is missing or unsafe: {source}")
+        actual_sha256 = _required_file_sha256(source, "host toolchain source RPM")
+        if actual_sha256 != expected_sha256:
+            raise RuntimeError(
+                "host toolchain source RPM hash drift: "
+                f"expected {expected_sha256}, got {actual_sha256} for {filename}"
+            )
+        actual_source_hashes[filename] = actual_sha256
     if type(expected.cuda_max_supported_major) is not int or (
         expected.cuda_max_supported_major < 1
     ):
@@ -861,6 +1066,12 @@ def validate_host_compiler(config: LingConfig) -> HostCompilerSnapshot:
         cuda_max_supported_major=expected.cuda_max_supported_major,
         cxx_compiler=expected.cxx_compiler,
         cxx_version=cxx_version,
+        toolchain_root=expected.toolchain_root,
+        inventory_digest=inventory.digest,
+        inventory_file_count=inventory.file_count,
+        inventory_total_size=inventory.total_size,
+        inventory_symlink_count=inventory.symlink_count,
+        source_rpm_sha256=actual_source_hashes,
     )
 
 

@@ -240,10 +240,47 @@ def test_loader_returns_the_exact_canonical_contract() -> None:
     assert cfg.runtime.torch_cuda == "13.0"
     assert cfg.runtime.cuda_toolkit_version == "13.1"
     assert cfg.runtime.cuda_toolkit_home == Path("/usr/local/cuda-13.1")
-    assert cfg.runtime.host_c_compiler == Path("/usr/bin/gcc-15")
-    assert cfg.runtime.host_cxx_compiler == Path("/usr/bin/g++-15")
+    toolchain_root = Path(
+        "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1"
+    )
+    assert cfg.runtime.host_toolchain_root == toolchain_root
+    assert cfg.runtime.host_c_compiler == toolchain_root / "usr/bin/gcc-15"
+    assert cfg.runtime.host_cxx_compiler == toolchain_root / "usr/bin/g++-15"
     assert cfg.runtime.host_compiler_version == "15.3.1"
     assert cfg.runtime.cuda_max_host_compiler_major == 15
+    assert (
+        cfg.runtime.host_toolchain_inventory_digest
+        == "f3af3fa4194d942e7d95ac05517297ff50c0c44015832bc8b7bf9a0f8315cd76"
+    )
+    assert cfg.runtime.host_toolchain_file_count == 1_118
+    assert cfg.runtime.host_toolchain_total_size == 352_652_585
+    assert cfg.runtime.host_toolchain_symlink_count == 30
+    assert (
+        cfg.runtime.host_toolchain_signing_fingerprint
+        == "36f612dcf27f7d1a48a835e4dbfcf71c6d9f90a6"
+    )
+    assert dict(cfg.runtime.host_toolchain_rpms) == {
+        "gcc15": {
+            "filename": "gcc15-15.3.1-1.fc44.x86_64.rpm",
+            "url": (
+                "https://kojipkgs.fedoraproject.org/packages/gcc15/15.3.1/"
+                "1.fc44/x86_64/gcc15-15.3.1-1.fc44.x86_64.rpm"
+            ),
+            "sha256": (
+                "cd6c958ff06a3b6c687f7cf28c597891617b7ba40d42cac0e321663be322b360"
+            ),
+        },
+        "gcc15-c++": {
+            "filename": "gcc15-c++-15.3.1-1.fc44.x86_64.rpm",
+            "url": (
+                "https://kojipkgs.fedoraproject.org/packages/gcc15/15.3.1/"
+                "1.fc44/x86_64/gcc15-c++-15.3.1-1.fc44.x86_64.rpm"
+            ),
+            "sha256": (
+                "3429e00cd34573dcd1ade65fd8b9d220422cb413a2caa2792a1fc91447c9848d"
+            ),
+        },
+    }
     assert cfg.runtime.xformers_cuda_arch_list == "8.9"
     assert cfg.runtime.transformers == "5.15.0"
     assert cfg.runtime.triton == "3.7.1"
@@ -411,11 +448,34 @@ def test_build_provenance_is_deterministic_and_binds_the_runtime_contract(
     assert first.payload["tokenizer_revision"] == cfg.tokenizer.revision
     assert first.payload["vllm_commit"] == cfg.runtime.vllm_commit
     assert first.payload["host_compiler_snapshot"] == {
-        "c_compiler": "/usr/bin/gcc-15",
+        "c_compiler": (
+            "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/"
+            "gcc15-15.3.1/usr/bin/gcc-15"
+        ),
         "c_version": "15.3.1",
         "cuda_max_supported_major": 15,
-        "cxx_compiler": "/usr/bin/g++-15",
+        "cxx_compiler": (
+            "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/"
+            "gcc15-15.3.1/usr/bin/g++-15"
+        ),
         "cxx_version": "15.3.1",
+        "toolchain_root": (
+            "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1"
+        ),
+        "inventory_digest": (
+            "f3af3fa4194d942e7d95ac05517297ff50c0c44015832bc8b7bf9a0f8315cd76"
+        ),
+        "inventory_file_count": 1_118,
+        "inventory_total_size": 352_652_585,
+        "inventory_symlink_count": 30,
+        "source_rpm_sha256": {
+            "gcc15-15.3.1-1.fc44.x86_64.rpm": (
+                "cd6c958ff06a3b6c687f7cf28c597891617b7ba40d42cac0e321663be322b360"
+            ),
+            "gcc15-c++-15.3.1-1.fc44.x86_64.rpm": (
+                "3429e00cd34573dcd1ade65fd8b9d220422cb413a2caa2792a1fc91447c9848d"
+            ),
+        },
     }
     assert first.payload["config_sha256"] != first.digest
 

@@ -31,6 +31,7 @@ from install_ling_runtime import (
 )
 from ling_contract import (
     Provenance,
+    build_host_toolchain_inventory,
     build_installed_distribution_inventory,
     build_runtime_receipt,
     load_config,
@@ -40,6 +41,7 @@ from ling_contract import (
 
 CONFIG_PATH = Path("configs/ling_router_distillation.json")
 SHARED_PYTHON = Path("/mnt/s8t/scratch-up-llm/playground/.venv/bin/python")
+_HOST_TOOLCHAIN_CONTRACTS: dict[Path, tuple[object, dict[str, dict[str, str]]]] = {}
 
 
 def _git(repository: Path, *arguments: str) -> str:
@@ -621,8 +623,10 @@ def _host_compiler_fixture(
     c_version: str = "15.3.1",
     cxx_version: str = "15.3.1",
 ) -> tuple[Path, Path]:
-    binary_directory = tmp_path / "bin"
+    binary_directory = tmp_path / "usr/bin"
     binary_directory.mkdir(parents=True)
+    sources = tmp_path / "sources"
+    sources.mkdir()
     c_compiler = binary_directory / "gcc-15"
     cxx_compiler = binary_directory / "g++-15"
     for compiler, version in (
@@ -637,6 +641,32 @@ def _host_compiler_fixture(
             encoding="utf-8",
         )
         compiler.chmod(0o755)
+    rpm_payloads = {
+        "gcc15-15.3.1-1.fc44.x86_64.rpm": b"fixture gcc RPM\n",
+        "gcc15-c++-15.3.1-1.fc44.x86_64.rpm": b"fixture g++ RPM\n",
+    }
+    for filename, payload in rpm_payloads.items():
+        (sources / filename).write_bytes(payload)
+    inventory = build_host_toolchain_inventory(tmp_path)
+    rpms = {
+        "gcc15": {
+            "filename": "gcc15-15.3.1-1.fc44.x86_64.rpm",
+            "url": (
+                "https://kojipkgs.fedoraproject.org/packages/gcc15/15.3.1/"
+                "1.fc44/x86_64/gcc15-15.3.1-1.fc44.x86_64.rpm"
+            ),
+            "sha256": hashlib.sha256(rpm_payloads["gcc15-15.3.1-1.fc44.x86_64.rpm"]).hexdigest(),
+        },
+        "gcc15-c++": {
+            "filename": "gcc15-c++-15.3.1-1.fc44.x86_64.rpm",
+            "url": (
+                "https://kojipkgs.fedoraproject.org/packages/gcc15/15.3.1/"
+                "1.fc44/x86_64/gcc15-c++-15.3.1-1.fc44.x86_64.rpm"
+            ),
+            "sha256": hashlib.sha256(rpm_payloads["gcc15-c++-15.3.1-1.fc44.x86_64.rpm"]).hexdigest(),
+        },
+    }
+    _HOST_TOOLCHAIN_CONTRACTS[tmp_path] = (inventory, rpms)
     return c_compiler, cxx_compiler
 
 
@@ -665,14 +695,25 @@ def _config_with_host_compiler(
     maximum_major: int = 15,
 ):
     cfg = load_config(CONFIG_PATH)
+    absolute_compiler = next(
+        path for path in (c_compiler, cxx_compiler) if path.is_absolute()
+    )
+    toolchain_root = absolute_compiler.parents[2]
+    inventory, rpms = _HOST_TOOLCHAIN_CONTRACTS[toolchain_root]
     return replace(
         cfg,
         runtime=replace(
             cfg.runtime,
             host_c_compiler=c_compiler,
             host_cxx_compiler=cxx_compiler,
+            host_toolchain_root=toolchain_root,
             host_compiler_version=version,
             cuda_max_host_compiler_major=maximum_major,
+            host_toolchain_inventory_digest=inventory.digest,
+            host_toolchain_file_count=inventory.file_count,
+            host_toolchain_total_size=inventory.total_size,
+            host_toolchain_symlink_count=inventory.symlink_count,
+            host_toolchain_rpms=rpms,
         ),
     )
 
@@ -685,7 +726,36 @@ def _compatible_host_compiler_snapshot(cfg: object) -> dict[str, object]:
         "cuda_max_supported_major": runtime.cuda_max_host_compiler_major,
         "cxx_compiler": str(runtime.host_cxx_compiler),
         "cxx_version": runtime.host_compiler_version,
+        "toolchain_root": str(runtime.host_toolchain_root),
+        "inventory_digest": runtime.host_toolchain_inventory_digest,
+        "inventory_file_count": runtime.host_toolchain_file_count,
+        "inventory_total_size": runtime.host_toolchain_total_size,
+        "inventory_symlink_count": runtime.host_toolchain_symlink_count,
+        "source_rpm_sha256": {
+            rpm["filename"]: rpm["sha256"]
+            for rpm in runtime.host_toolchain_rpms.values()
+        },
     }
+
+
+def _host_compiler_snapshot_value(cfg: object) -> installer.HostCompilerSnapshot:
+    runtime = cfg.runtime  # type: ignore[attr-defined]
+    return installer.HostCompilerSnapshot(
+        c_compiler=runtime.host_c_compiler,
+        c_version=runtime.host_compiler_version,
+        cuda_max_supported_major=runtime.cuda_max_host_compiler_major,
+        cxx_compiler=runtime.host_cxx_compiler,
+        cxx_version=runtime.host_compiler_version,
+        toolchain_root=runtime.host_toolchain_root,
+        inventory_digest=runtime.host_toolchain_inventory_digest,
+        inventory_file_count=runtime.host_toolchain_file_count,
+        inventory_total_size=runtime.host_toolchain_total_size,
+        inventory_symlink_count=runtime.host_toolchain_symlink_count,
+        source_rpm_sha256={
+            rpm["filename"]: rpm["sha256"]
+            for rpm in runtime.host_toolchain_rpms.values()
+        },
+    )
 
 
 def _reuse_install_fixture(
@@ -721,13 +791,7 @@ def _reuse_install_fixture(
     def host_compiler_preflight(config: object) -> object:
         assert config is cfg
         events.append("host_compiler")
-        return installer.HostCompilerSnapshot(
-            c_compiler=cfg.runtime.host_c_compiler,
-            c_version=cfg.runtime.host_compiler_version,
-            cuda_max_supported_major=cfg.runtime.cuda_max_host_compiler_major,
-            cxx_compiler=cfg.runtime.host_cxx_compiler,
-            cxx_version=cfg.runtime.host_compiler_version,
-        )
+        return _host_compiler_snapshot_value(cfg)
 
     def patch_preflight(*args: object, **kwargs: object) -> dict[str, object]:
         del args, kwargs
@@ -883,13 +947,7 @@ def _idempotent_install_fixture(
     monkeypatch.setattr(
         installer,
         "validate_host_compiler",
-        lambda _: installer.HostCompilerSnapshot(
-            c_compiler=cfg.runtime.host_c_compiler,
-            c_version=cfg.runtime.host_compiler_version,
-            cuda_max_supported_major=cfg.runtime.cuda_max_host_compiler_major,
-            cxx_compiler=cfg.runtime.host_cxx_compiler,
-            cxx_version=cfg.runtime.host_compiler_version,
-        ),
+        lambda _: _host_compiler_snapshot_value(cfg),
     )
     monkeypatch.setattr(installer, "build_provenance", lambda _: provenance)
     monkeypatch.setattr(installer, "_git", observed_git)
@@ -923,13 +981,7 @@ def test_host_compiler_preflight_executes_both_pins_and_records_snapshot(
 
     snapshot = installer.validate_host_compiler(cfg)
 
-    assert snapshot == installer.HostCompilerSnapshot(
-        c_compiler=c_compiler,
-        c_version="15.3.1",
-        cuda_max_supported_major=15,
-        cxx_compiler=cxx_compiler,
-        cxx_version="15.3.1",
-    )
+    assert snapshot == _host_compiler_snapshot_value(cfg)
     with pytest.raises(FrozenInstanceError):
         snapshot.c_version = "16.1.1"  # type: ignore[misc]
 
@@ -990,7 +1042,7 @@ def test_host_compiler_preflight_rejects_unsafe_pinned_paths(
         raise AssertionError(f"unknown unsafe kind: {unsafe_kind}")
     cfg = _config_with_host_compiler(c_compiler, cxx_compiler)
 
-    with pytest.raises(RuntimeError, match="host compiler"):
+    with pytest.raises(RuntimeError, match="host (?:compiler|toolchain)"):
         installer.validate_host_compiler(cfg)
 
 
@@ -1183,13 +1235,7 @@ def test_install_rejects_any_inherited_nvcc_flag_injection_before_mutation(
             vllm_patch=patch,
         ),
     )
-    compiler_snapshot = installer.HostCompilerSnapshot(
-        c_compiler=cfg.runtime.host_c_compiler,
-        c_version=cfg.runtime.host_compiler_version,
-        cuda_max_supported_major=cfg.runtime.cuda_max_host_compiler_major,
-        cxx_compiler=cfg.runtime.host_cxx_compiler,
-        cxx_version=cfg.runtime.host_compiler_version,
-    )
+    compiler_snapshot = _host_compiler_snapshot_value(cfg)
     monkeypatch.setattr(installer, "load_config", lambda _: cfg)
     monkeypatch.setattr(installer, "validate_cuda_toolkit", lambda _: object())
     monkeypatch.setattr(
@@ -1492,14 +1538,14 @@ def test_xformers_source_build_receives_only_the_pinned_toolchain_overrides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     toolkit, _ = _cuda_toolkit_fixture(tmp_path)
-    cfg = _config_with_cuda_toolkit(toolkit)
     c_compiler, cxx_compiler = _host_compiler_fixture(tmp_path / "host")
+    cfg = _config_with_host_compiler(c_compiler, cxx_compiler)
     cfg = replace(
         cfg,
         runtime=replace(
             cfg.runtime,
-            host_c_compiler=c_compiler,
-            host_cxx_compiler=cxx_compiler,
+            cuda_toolkit_home=toolkit,
+            cuda_toolkit_version="13.1",
         ),
     )
     toolkit_snapshot = installer.validate_cuda_toolkit(cfg)

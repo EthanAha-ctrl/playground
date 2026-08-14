@@ -66,10 +66,28 @@
     "torch_cuda": "13.0",
     "cuda_toolkit_version": "13.1",
     "cuda_toolkit_home": "/usr/local/cuda-13.1",
-    "host_c_compiler": "/usr/bin/gcc-15",
-    "host_cxx_compiler": "/usr/bin/g++-15",
+    "host_toolchain_root": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1",
+    "host_c_compiler": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1/usr/bin/gcc-15",
+    "host_cxx_compiler": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1/usr/bin/g++-15",
     "host_compiler_version": "15.3.1",
     "cuda_max_host_compiler_major": 15,
+    "host_toolchain_inventory_digest": "f3af3fa4194d942e7d95ac05517297ff50c0c44015832bc8b7bf9a0f8315cd76",
+    "host_toolchain_file_count": 1118,
+    "host_toolchain_total_size": 352652585,
+    "host_toolchain_symlink_count": 30,
+    "host_toolchain_signing_fingerprint": "36f612dcf27f7d1a48a835e4dbfcf71c6d9f90a6",
+    "host_toolchain_rpms": {
+      "gcc15": {
+        "filename": "gcc15-15.3.1-1.fc44.x86_64.rpm",
+        "url": "https://kojipkgs.fedoraproject.org/packages/gcc15/15.3.1/1.fc44/x86_64/gcc15-15.3.1-1.fc44.x86_64.rpm",
+        "sha256": "cd6c958ff06a3b6c687f7cf28c597891617b7ba40d42cac0e321663be322b360"
+      },
+      "gcc15-c++": {
+        "filename": "gcc15-c++-15.3.1-1.fc44.x86_64.rpm",
+        "url": "https://kojipkgs.fedoraproject.org/packages/gcc15/15.3.1/1.fc44/x86_64/gcc15-c++-15.3.1-1.fc44.x86_64.rpm",
+        "sha256": "3429e00cd34573dcd1ade65fd8b9d220422cb413a2caa2792a1fc91447c9848d"
+      }
+    },
     "xformers_cuda_arch_list": "8.9",
     "transformers": "5.15.0",
     "triton": "3.7.1",

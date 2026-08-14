@@ -40,8 +40,9 @@ revision: 94219734724fb6be94c2d5574333b499cf8cb632
 ```text
 Torch:       2.13.0+cu130
 CUDA toolkit: 13.1
-host C:      /usr/bin/gcc-15, exact 15.3.1
-host C++:    /usr/bin/g++-15, exact 15.3.1
+host root:   /mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1
+host C:      <host root>/usr/bin/gcc-15, exact 15.3.1
+host C++:    <host root>/usr/bin/g++-15, exact 15.3.1
 vLLM commit: ba1cdcfcf05f581d1f58cc911644fed62317c8c6
 FlashInfer:  0.6.16.post4
 weights:     FP8 E4M3 block-quantized
@@ -49,12 +50,27 @@ compute:     BF16
 activations: BF16
 ```
 
-CUDA 13.1 仅支持至 GCC major 15。Host compiler preflight 必须在任何 download、pip install 或
-uninstall 前验证两个绝对、非 symlink executable，且 C/C++ version 完全一致；xFormers build 固定
-`CC=/usr/bin/gcc-15` 和 `CXX=/usr/bin/g++-15`。nvcc 官方支持的 `NVCC_PREPEND_FLAGS` 或
+Host compiler 由 Fedora 官方签名的 `gcc15-15.3.1-1.fc44` 和
+`gcc15-c++-15.3.1-1.fc44` RPM 以 rootless 方式安装。bootstrap 固定两个 Koji HTTPS URL、文件名、
+SHA256 和签名 fingerprint；先在同一父目录的 temporary root 下载、验 hash、执行 `rpmkeys -Kv`、
+用 `rpm2cpio | cpio` 等价流程解包、保留 `sources/*.rpm`、验证 compiler version 和最小 C++
+compile/run，再原子发布。已有 root 只允许 exact validation 后幂等返回，任何 drift 都 fatal，不调用
+dnf、sudo 或 system compiler fallback。
+
+完整 tree inventory 对所有 regular files 绑定 POSIX relative path、size、SHA256，对所有 symlink 绑定
+relative path 和 relative target；拒绝 absolute、broken、escaping symlink 及其他 file types。Canonical
+summary 固定为 digest `f3af3fa4194d942e7d95ac05517297ff50c0c44015832bc8b7bf9a0f8315cd76`、
+1118 regular files、352652585 bytes、30 symlinks。Host compiler preflight 必须在任何 runtime
+download、pip install 或 uninstall 前重算并 exact compare inventory summary 与 source RPM hashes，
+且验证两个绝对、非 symlink executable 和一致的 `15.3.1` version；xFormers build 固定使用上述
+rootless `CC`/`CXX`。这个 compiler contract 不推导当前 CUDA toolkit 对 host OS headers 的可用性；
+toolkit compile smoke 仍是独立 fatal gate。
+
+nvcc 官方支持的 `NVCC_PREPEND_FLAGS` 或
 `NVCC_APPEND_FLAGS` 只要存在就必须在 mutation 前 fatal，包括空值或看似无害的值；禁止 unset、
 sanitize 以及任何 `-allow-unsupported-compiler` 注入路径。Compiler snapshot 同时进入 provenance
-和 atomic runtime receipt，reuse 也必须在 mutation 前复验。
+和 atomic runtime receipt，包含完整 inventory summary 与两个 source RPM hashes；reuse 也必须在
+mutation 前复验。
 
 Teacher identity、model revision、raw config、tokenizer files、safetensors index、shard set、
 runtime commit 和 dependency versions 都进入 provenance。FP8 weights 与 BF16 activations 是

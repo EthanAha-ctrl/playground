@@ -748,11 +748,26 @@ def _build_xformers(
 
 
 def _inventory_payload(inventory: object) -> object:
-    from dataclasses import asdict, is_dataclass
+    from dataclasses import fields, is_dataclass
 
     if not is_dataclass(inventory) or isinstance(inventory, type):
         raise RuntimeError("installed distribution inventory is malformed")
-    return json.loads(json.dumps(asdict(inventory)))
+
+    def serialize(value: object) -> object:
+        if isinstance(value, Path):
+            return str(value)
+        if is_dataclass(value) and not isinstance(value, type):
+            return {
+                field.name: serialize(getattr(value, field.name))
+                for field in fields(value)
+            }
+        if isinstance(value, Mapping):
+            return {str(key): serialize(child) for key, child in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [serialize(child) for child in value]
+        return value
+
+    return serialize(inventory)
 
 
 def _load_existing_xformers_receipt(
@@ -796,13 +811,7 @@ def _load_existing_xformers_receipt(
     provenance = build_provenance(config)
     if payload.get("provenance_digest") != provenance.digest:
         raise RuntimeError("prior Ling runtime receipt provenance drift")
-    expected_host_compiler = {
-        "c_compiler": str(host_compiler.c_compiler),
-        "c_version": host_compiler.c_version,
-        "cuda_max_supported_major": host_compiler.cuda_max_supported_major,
-        "cxx_compiler": str(host_compiler.cxx_compiler),
-        "cxx_version": host_compiler.cxx_version,
-    }
+    expected_host_compiler = _inventory_payload(host_compiler)
     if payload.get("host_compiler") != expected_host_compiler:
         raise RuntimeError("prior Ling runtime receipt host compiler drift")
     xformers = payload.get("xformers")
