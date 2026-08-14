@@ -1152,6 +1152,84 @@ def test_install_preflights_host_compiler_before_download_or_pip_mutation(
 
 
 @pytest.mark.parametrize(
+    ("variable", "value"),
+    (
+        ("NVCC_PREPEND_FLAGS", "-allow-unsupported-compiler"),
+        ("NVCC_APPEND_FLAGS", "--allow-unsupported-compiler"),
+        ("NVCC_PREPEND_FLAGS", "-lineinfo"),
+        ("NVCC_APPEND_FLAGS", ""),
+    ),
+)
+def test_install_rejects_any_inherited_nvcc_flag_injection_before_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    value: str,
+) -> None:
+    cfg = load_config(CONFIG_PATH)
+    source = tmp_path / "vllm-source"
+    source.mkdir()
+    patch = tmp_path / "vllm.patch"
+    patch.write_text("fixture patch\n", encoding="utf-8")
+    venv = tmp_path / "venv"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("fixture python\n", encoding="utf-8")
+    cfg = replace(
+        cfg,
+        runtime=replace(
+            cfg.runtime,
+            vllm_source=source,
+            vllm_patch=patch,
+        ),
+    )
+    compiler_snapshot = installer.HostCompilerSnapshot(
+        c_compiler=cfg.runtime.host_c_compiler,
+        c_version=cfg.runtime.host_compiler_version,
+        cuda_max_supported_major=cfg.runtime.cuda_max_host_compiler_major,
+        cxx_compiler=cfg.runtime.host_cxx_compiler,
+        cxx_version=cfg.runtime.host_compiler_version,
+    )
+    monkeypatch.setattr(installer, "load_config", lambda _: cfg)
+    monkeypatch.setattr(installer, "validate_cuda_toolkit", lambda _: object())
+    monkeypatch.setattr(
+        installer,
+        "validate_host_compiler",
+        lambda _: compiler_snapshot,
+    )
+    monkeypatch.setattr(installer, "_patch_preflight", lambda *a, **k: {})
+    monkeypatch.setattr(
+        installer,
+        "active_torch_snapshot",
+        lambda _: {
+            "python": "3.10.16",
+            "torch": "2.13.0+cu130",
+            "torch_cuda": "13.0",
+        },
+    )
+    monkeypatch.setenv(variable, value)
+    mutations: list[str] = []
+
+    def unexpected_download(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        mutations.append("download")
+        pytest.fail("download received inherited nvcc flag injection")
+
+    def unexpected_run(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        mutations.append("subprocess")
+        pytest.fail("subprocess received inherited nvcc flag injection")
+
+    monkeypatch.setattr(installer, "download_verified", unexpected_download)
+    monkeypatch.setattr(installer, "run", unexpected_run)
+
+    with pytest.raises(RuntimeError, match=variable):
+        install_runtime(venv, source, rebuild_xformers=True)
+
+    assert mutations == []
+
+
+@pytest.mark.parametrize(
     ("drift", "message"),
     (
         ("receipt", "prior Ling runtime receipt digest"),

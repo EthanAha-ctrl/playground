@@ -51,8 +51,10 @@ activations: BF16
 
 CUDA 13.1 仅支持至 GCC major 15。Host compiler preflight 必须在任何 download、pip install 或
 uninstall 前验证两个绝对、非 symlink executable，且 C/C++ version 完全一致；xFormers build 固定
-`CC=/usr/bin/gcc-15` 和 `CXX=/usr/bin/g++-15`，禁止 `-allow-unsupported-compiler`。Compiler
-snapshot 同时进入 provenance 和 atomic runtime receipt，reuse 也必须在 mutation 前复验。
+`CC=/usr/bin/gcc-15` 和 `CXX=/usr/bin/g++-15`。nvcc 官方支持的 `NVCC_PREPEND_FLAGS` 或
+`NVCC_APPEND_FLAGS` 只要存在就必须在 mutation 前 fatal，包括空值或看似无害的值；禁止 unset、
+sanitize 以及任何 `-allow-unsupported-compiler` 注入路径。Compiler snapshot 同时进入 provenance
+和 atomic runtime receipt，reuse 也必须在 mutation 前复验。
 
 Teacher identity、model revision、raw config、tokenizer files、safetensors index、shard set、
 runtime commit 和 dependency versions 都进入 provenance。FP8 weights 与 BF16 activations 是

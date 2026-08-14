@@ -46,6 +46,10 @@ XFORMERS_VERSION = "0.0.35"
 XFORMERS_COMMIT = "03b91d7d9ff295ae68a320e2e733dd6c2ef8f342"
 VLLM_COMMIT = "ba1cdcfcf05f581d1f58cc911644fed62317c8c6"
 RUNTIME_RECEIPT = "ling-runtime.json"
+NVCC_FLAG_ENVIRONMENT_VARIABLES = (
+    "NVCC_PREPEND_FLAGS",
+    "NVCC_APPEND_FLAGS",
+)
 
 
 @dataclass(frozen=True)
@@ -134,6 +138,22 @@ def validate_cuda_toolkit(config: LingConfig) -> CudaToolkitSnapshot:
         release=release,
         version=version,
     )
+
+
+def validate_nvcc_build_environment(
+    environment: Mapping[str, str] | None = None,
+) -> None:
+    inherited = os.environ if environment is None else environment
+    injected = [
+        variable
+        for variable in NVCC_FLAG_ENVIRONMENT_VARIABLES
+        if variable in inherited
+    ]
+    if injected:
+        raise RuntimeError(
+            "inherited nvcc flag injection is forbidden: "
+            + ", ".join(injected)
+        )
 
 
 def _sha256(path: Path) -> str:
@@ -849,6 +869,7 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
 
     toolchain = validate_cuda_toolkit(config)
     host_compiler = validate_host_compiler(config)
+    validate_nvcc_build_environment()
 
     _patch_preflight(
         source,
