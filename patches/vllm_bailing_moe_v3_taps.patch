@@ -1,0 +1,557 @@
+diff --git a/vllm/model_executor/models/bailing_moe_v3.py b/vllm/model_executor/models/bailing_moe_v3.py
+index a2b105572..8451b0811 100644
+--- a/vllm/model_executor/models/bailing_moe_v3.py
++++ b/vllm/model_executor/models/bailing_moe_v3.py
+@@ -82,7 +82,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
+ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+
+-from .interfaces import HasInnerState, IsHybrid, SupportsPP
++from .interfaces import HasInnerState, IsHybrid, SupportsEagle3, SupportsPP
+ from .utils import (
+     PPMissingLayer,
+     WeightsMapper,
+@@ -92,6 +92,59 @@ from .utils import (
+ )
+
+
++LING_AUX_HIDDEN_STATE_LAYERS = (
++    2,
++    4,
++    6,
++    8,
++    10,
++    12,
++    14,
++    16,
++    18,
++    20,
++    22,
++    24,
++    25,
++)
++
++
++def _validate_ling_aux_hidden_states(
++    aux_hidden_states: list[torch.Tensor],
++    positions: torch.Tensor,
++    hidden_size: int,
++) -> None:
++    if len(aux_hidden_states) != len(LING_AUX_HIDDEN_STATE_LAYERS):
++        raise RuntimeError(
++            "Ling auxiliary hidden-state count drift: expected "
++            f"{len(LING_AUX_HIDDEN_STATE_LAYERS)}, got {len(aux_hidden_states)}"
++        )
++
++    expected_shape = (positions.shape[0], hidden_size)
++    storage_pointers: set[int] = set()
++    for slot, hidden_state in zip(
++        LING_AUX_HIDDEN_STATE_LAYERS, aux_hidden_states, strict=True
++    ):
++        if hidden_state.dtype is not torch.bfloat16:
++            raise RuntimeError(
++                f"Ling auxiliary hidden state {slot} dtype drift: expected "
++                f"torch.bfloat16, got {hidden_state.dtype}"
++            )
++        if tuple(hidden_state.shape) != expected_shape:
++            raise RuntimeError(
++                f"Ling auxiliary hidden state {slot} shape drift: expected "
++                f"{expected_shape}, got {tuple(hidden_state.shape)}"
++            )
++        if not bool(torch.isfinite(hidden_state).all()):
++            raise RuntimeError(f"Ling auxiliary hidden state {slot} is non-finite")
++        storage_pointer = hidden_state.untyped_storage().data_ptr()
++        if storage_pointer in storage_pointers:
++            raise RuntimeError(
++                f"Ling auxiliary hidden state {slot} aliases another slot"
++            )
++        storage_pointers.add(storage_pointer)
++
++
+ def bailing_v3_kda_attention(
+     q_proj_states: torch.Tensor,
+     k_proj_states: torch.Tensor,
+@@ -1215,6 +1268,7 @@ class BailingMoeV3DecoderLayer(nn.Module):
+         hidden_states: torch.Tensor,
+         positions: torch.Tensor,
+         residual: torch.Tensor | None = None,
++        aux_hidden_states: list[torch.Tensor] | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         if residual is None:
+             residual = hidden_states
+@@ -1229,6 +1283,8 @@ class BailingMoeV3DecoderLayer(nn.Module):
+             attn_output = self.self_attn(hidden_states, positions)
+
+         hidden_states, residual = self.post_attention_layernorm(attn_output, residual)
++        if aux_hidden_states is not None:
++            aux_hidden_states.append(hidden_states.clone())
+         hidden_states = self.mlp(hidden_states)
+         return hidden_states, residual
+
+@@ -1258,6 +1314,7 @@ class BailingMoeV3Model(nn.Module):
+         self.vocab_size = config.vocab_size
+         self.embed_dim = config.hidden_size
+         self.num_layers = config.num_hidden_layers
++        self.aux_hidden_state_layers: tuple[int, ...] = ()
+
+         if get_pp_group().is_first_rank:
+             self.word_embeddings = VocabParallelEmbedding(
+@@ -1303,6 +1360,50 @@ class BailingMoeV3Model(nn.Module):
+         intermediate_tensors: IntermediateTensors | None = None,
+         inputs_embeds: torch.Tensor | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
++        aux_layers = self.aux_hidden_state_layers
++        if not aux_layers:
++            if get_pp_group().is_first_rank:
++                hidden_states = (
++                    self.word_embeddings(input_ids)
++                    if inputs_embeds is None
++                    else inputs_embeds
++                )
++                residual = None
++            else:
++                assert intermediate_tensors is not None
++                hidden_states = intermediate_tensors["hidden_states"]
++                residual = intermediate_tensors["residual"]
++
++            for layer in self.layers[self.start_layer : self.end_layer]:
++                hidden_states, residual = layer(hidden_states, positions, residual)
++
++            if not get_pp_group().is_last_rank:
++                return IntermediateTensors(
++                    {"hidden_states": hidden_states, "residual": residual}
++                )
++            if residual is not None:
++                hidden_states, _ = self.norm(hidden_states, residual)
++            else:
++                hidden_states = self.norm(hidden_states)
++            return hidden_states
++
++        if aux_layers != LING_AUX_HIDDEN_STATE_LAYERS:
++            raise RuntimeError(
++                "Ling auxiliary layer tuple drift: expected "
++                f"{LING_AUX_HIDDEN_STATE_LAYERS}, got {aux_layers}"
++            )
++        if (
++            self.start_layer != 0
++            or self.end_layer != 24
++            or len(self.layers) != 24
++            or not get_pp_group().is_first_rank
++            or not get_pp_group().is_last_rank
++        ):
++            raise RuntimeError(
++                "Ling auxiliary extraction requires all 24 layers on one "
++                "pipeline rank"
++            )
++
+         if get_pp_group().is_first_rank:
+             hidden_states = (
+                 self.word_embeddings(input_ids)
+@@ -1315,18 +1416,38 @@ class BailingMoeV3Model(nn.Module):
+             hidden_states = intermediate_tensors["hidden_states"]
+             residual = intermediate_tensors["residual"]
+
+-        for layer in self.layers[self.start_layer : self.end_layer]:
+-            hidden_states, residual = layer(hidden_states, positions, residual)
++        aux_hidden_states: list[torch.Tensor] = []
++        router_layer_ids = LING_AUX_HIDDEN_STATE_LAYERS[:-1]
++        for layer_idx, layer in enumerate(
++            self.layers[self.start_layer : self.end_layer], start=self.start_layer
++        ):
++            layer_number = layer_idx + 1
++            layer_taps = (
++                aux_hidden_states if layer_number in router_layer_ids else None
++            )
++            hidden_states, residual = layer(
++                hidden_states,
++                positions,
++                residual,
++                aux_hidden_states=layer_taps,
++            )
+
+         if not get_pp_group().is_last_rank:
+             return IntermediateTensors(
+                 {"hidden_states": hidden_states, "residual": residual}
+             )
+-        if residual is not None:
+-            hidden_states, _ = self.norm(hidden_states, residual)
+-        else:
+-            hidden_states = self.norm(hidden_states)
+-        return hidden_states
++        if residual is None:
++            raise RuntimeError(
++                "Ling auxiliary extraction requires a fused final residual"
++            )
++        final_normalized, final_residual = self.norm(hidden_states, residual)
++        aux_hidden_states.append(final_residual.clone())
++        _validate_ling_aux_hidden_states(
++            aux_hidden_states,
++            positions,
++            self.embed_dim,
++        )
++        return final_normalized, aux_hidden_states
+
+     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
+         return fused_moe_make_expert_params_mapping(
+@@ -1338,7 +1459,9 @@ class BailingMoeV3Model(nn.Module):
+         )
+
+
+-class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
++class BailingMoeV3ForCausalLM(
++    nn.Module, HasInnerState, IsHybrid, SupportsPP, SupportsEagle3
++):
+     hf_to_vllm_mapper = WeightsMapper(orig_to_new_substr={".attention.": ".self_attn."})
+
+     packed_modules_mapping = {
+@@ -1354,6 +1477,13 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
+         _configure_ling_fp8_quant_config(quant_config)
+         self.config = config
+         self.quant_config = quant_config
++        self._ling_tensor_parallel_size = (
++            vllm_config.parallel_config.tensor_parallel_size
++        )
++        self._ling_pipeline_parallel_size = (
++            vllm_config.parallel_config.pipeline_parallel_size
++        )
++        self._ling_use_v2_model_runner = vllm_config.use_v2_model_runner
+         self.model = BailingMoeV3Model(
+             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
+         )
+@@ -1371,6 +1501,26 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.model.embed_input_ids(input_ids)
+
++    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        if layers == ():
++            self.model.aux_hidden_state_layers = ()
++            return
++        if layers != LING_AUX_HIDDEN_STATE_LAYERS:
++            raise RuntimeError(
++                "Ling auxiliary layer tuple drift: expected "
++                f"{LING_AUX_HIDDEN_STATE_LAYERS}, got {layers}"
++            )
++        if self._ling_tensor_parallel_size != 1:
++            raise RuntimeError("Ling extraction requires tensor parallel size 1")
++        if self._ling_pipeline_parallel_size != 1:
++            raise RuntimeError("Ling extraction requires pipeline parallel size 1")
++        if self._ling_use_v2_model_runner:
++            raise RuntimeError("Ling extraction does not support the V2 model runner")
++        self.model.aux_hidden_state_layers = layers
++
++    def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
++        return LING_AUX_HIDDEN_STATE_LAYERS
++
+     def forward(
+         self,
+         input_ids: torch.Tensor | None,
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py
+index 299ff037a..9d47b0b08 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py
+@@ -2,10 +2,12 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import fcntl
+ import os
++import shutil
++import stat
+ from concurrent.futures import Future, ThreadPoolExecutor
+ from dataclasses import dataclass, field
+-from functools import partial
+ from importlib.metadata import version
++from pathlib import Path
+ from typing import TYPE_CHECKING, Any
+
+ import torch
+@@ -31,6 +33,54 @@ if TYPE_CHECKING:
+
+ logger = init_logger(__name__)
+
++LING_STORAGE_PATH = "/dev/shm/ling-router-teacher"
++LING_MIN_FREE_BYTES = 2 * 312 * 1024 * 1024
++
++
++def _validate_ling_storage_path(storage_path: object) -> str:
++    if storage_path != LING_STORAGE_PATH:
++        raise RuntimeError(
++            "Ling hidden-state storage path must be exactly "
++            f"{LING_STORAGE_PATH}, got {storage_path!r}"
++        )
++    try:
++        path_stat = os.lstat(LING_STORAGE_PATH)
++    except OSError as exc:
++        raise RuntimeError(
++            "Ling hidden-state storage must be an existing non-symlink "
++            f"directory: {LING_STORAGE_PATH}"
++        ) from exc
++    if stat.S_ISLNK(path_stat.st_mode) or not stat.S_ISDIR(path_stat.st_mode):
++        raise RuntimeError(
++            "Ling hidden-state storage must be an existing non-symlink "
++            f"directory: {LING_STORAGE_PATH}"
++        )
++    free_bytes = shutil.disk_usage(LING_STORAGE_PATH).free
++    if free_bytes < LING_MIN_FREE_BYTES:
++        raise RuntimeError(
++            "Ling hidden-state storage free space is insufficient: expected "
++            f"at least {LING_MIN_FREE_BYTES} bytes, got {free_bytes}"
++        )
++    return LING_STORAGE_PATH
++
++
++def _require_ling_tp_rank_zero(tp_rank: int) -> None:
++    if tp_rank != 0:
++        raise RuntimeError(
++            f"Ling hidden-state extraction requires TP rank zero, got {tp_rank}"
++        )
++
++
++def _validate_ling_output_filename(req_id: str, filename: str) -> None:
++    if not req_id or Path(req_id).name != req_id or req_id in {".", ".."}:
++        raise RuntimeError(f"Invalid Ling hidden-state request ID: {req_id!r}")
++    expected = Path(LING_STORAGE_PATH) / f"{req_id}.safetensors"
++    if Path(filename) != expected:
++        raise RuntimeError(
++            f"Ling hidden-state filename drift for request {req_id}: "
++            f"expected {expected}, got {filename}"
++        )
++
+
+ def extract_from_kv_cache(
+     kv_cache: torch.Tensor,
+@@ -169,8 +219,10 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+         self._block_size = self._get_cache_block_size(
+             vllm_config, kv_cache_config, self._cache_kv_group_id
+         )
+-        self._storage_path = self._kv_transfer_config.get_from_extra_config(
+-            "shared_storage_path", "/tmp"
++        self._storage_path = _validate_ling_storage_path(
++            self._kv_transfer_config.get_from_extra_config(
++                "shared_storage_path", None
++            )
+         )
+         self.cache_layers: list[str] = []  # set by self.register_kv_caches
+         logger.info(self._kv_transfer_config)
+@@ -203,6 +255,18 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+         # Set in register_kv_caches (after distributed init).
+         self._is_tp_rank_zero: bool = True
+
++        allow_custom_save_path = self._kv_transfer_config.get_from_extra_config(
++            "allow_custom_save_path", False
++        )
++        if allow_custom_save_path:
++            raise RuntimeError("Ling extraction forbids custom hidden-state paths")
++        self.allow_custom_save_path = False
++        self.use_lock = self._kv_transfer_config.get_from_extra_config(
++            "use_synchronization_lock", True
++        )
++        if self.use_lock is not True:
++            raise RuntimeError("Ling extraction requires the synchronization lock")
++
+         # Async write infrastructure (worker-side).
+         # Dedicated CUDA stream for DtoH copies so they don't block
+         # the default stream (model forward). Thread pool for disk writes.
+@@ -213,21 +277,6 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+             ),
+             thread_name_prefix="vllm-hs-save",
+         )
+-        # Whether to use a filesystem lock when writing files to shared storage.
+-        # This is necessary for online transfer clients to avoid incomplete reads,
+-        # but can be disabled for offline tasks that run tasks in batches to completion
+-        self.allow_custom_save_path = self._kv_transfer_config.get_from_extra_config(
+-            "allow_custom_save_path", False
+-        )
+-        if self.allow_custom_save_path:
+-            logger.warning(
+-                "allow_custom_save_path is enabled. API clients can write "
+-                "hidden states to arbitrary paths on the server filesystem. "
+-                "Only enable this with trusted clients."
+-            )
+-        self.use_lock = self._kv_transfer_config.get_from_extra_config(
+-            "use_synchronization_lock", True
+-        )
+         # req_id → open fd on the .lock file with LOCK_EX held.
+         # Pre-created in wait_for_save when a request first arrives,
+         # consumed by _submit_async_write which passes the fd to the
+@@ -235,6 +284,8 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+         self._lock_fds: dict[str, int] = {}
+         # req_id → in-flight disk-write Future for that req_id.
+         self._req_futures: dict[str, Future] = {}
++        # req_id → output filename retained alongside the Future for errors.
++        self._req_future_filenames: dict[str, str] = {}
+         # req_id → CUDA event marking completion of the DtoH copy. Once
+         # this event is complete the request is considered "done sending"
+         # by get_finished; clients block on the per-file flock to wait for
+@@ -276,23 +327,17 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+         for req_id, filename in metadata.new_req_filenames.items():
+             if req_id in self._lock_fds:
+                 continue
++            _validate_ling_output_filename(req_id, filename)
+             lock_path = filename + ".lock"
+-            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+             lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+             fcntl.flock(lock_fd, fcntl.LOCK_EX)
+             self._lock_fds[req_id] = lock_fd
+
+-    def _on_write_done(self, req_id: str, future: Future) -> None:
+-        """Surface any exception from the disk-write thread and drop the
+-        completed future from the in-flight tracking dict."""
+-        self._req_futures.pop(req_id, None)
+-        exc = future.exception()
+-        if exc is not None:
+-            logger.error("Hidden-states write failed for req_id=%s: %r", req_id, exc)
+-
+     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+         # Delay tp rank0 initialization until after distributed init
+-        self._is_tp_rank_zero = get_tensor_model_parallel_rank() == 0
++        tp_rank = get_tensor_model_parallel_rank()
++        _require_ling_tp_rank_zero(tp_rank)
++        self._is_tp_rank_zero = True
+
+         from vllm.model_executor.models.extract_hidden_states import (
+             CacheOnlyAttentionLayer,
+@@ -357,8 +402,10 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+         Called from get_finished for each request that has finished generating.
+         """
+         if not self._is_tp_rank_zero:
+-            return
+-        assert self._kv_cache is not None
++            raise RuntimeError("Ling hidden-state extraction requires TP rank zero")
++        if self._kv_cache is None:
++            raise RuntimeError("Ling hidden-state KV cache was not registered")
++        _validate_ling_output_filename(pending.req_id, pending.filename)
+
+         # Compute slot mapping from block_ids
+         block_ids_t = torch.tensor(pending.block_ids, dtype=torch.long)
+@@ -410,25 +457,26 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+
+         # Submit to thread pool for disk write.
+         prior = self._req_futures.get(pending.req_id)
+-        assert prior is None, "Found another KV transfer request with same req_id!"
+-
+-        os.makedirs(os.path.dirname(pending.filename), exist_ok=True)
++        if prior is not None:
++            raise RuntimeError(
++                "Found another hidden-state transfer with request ID "
++                f"{pending.req_id}"
++            )
+
+-        # Use the pre-created lock fd from wait_for_save (already holds
+-        # LOCK_EX). Falls back to creating one here if use_lock is True
+-        # but no pre-created fd exists (shouldn't happen in normal flow).
++        # Use the pre-created lock fd from wait_for_save (already holds LOCK_EX).
+         lock_fd = self._lock_fds.pop(pending.req_id, None)
+-        if lock_fd is None and self.use_lock:
+-            lock_path = pending.filename + ".lock"
+-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
++        if lock_fd is None:
++            raise RuntimeError(
++                "Missing pre-created hidden-state lock for request "
++                f"{pending.req_id}: {pending.filename}"
++            )
+
+         future = self._executor.submit(
+             self._write_tensors, tensors, copy_done, pending.filename, lock_fd
+         )
+         self._req_copy_events[pending.req_id] = copy_done
+         self._req_futures[pending.req_id] = future
+-        future.add_done_callback(partial(self._on_write_done, pending.req_id))
++        self._req_future_filenames[pending.req_id] = pending.filename
+
+     # ==============================
+     # Scheduler-side methods
+@@ -493,15 +541,12 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+                 else None
+             ) or {}
+             custom_path = kv_params.get("hidden_states_path")
+-            if custom_path is not None and not self.allow_custom_save_path:
+-                logger.warning(
+-                    "Request %s provided hidden_states_path but "
+-                    "allow_custom_save_path is disabled. Ignoring "
+-                    "custom path and using default.",
+-                    new_req.req_id,
++            if custom_path is not None:
++                raise RuntimeError(
++                    "Ling extraction forbids custom hidden_states_path for "
++                    f"request {new_req.req_id}: {custom_path}"
+                 )
+-                custom_path = None
+-            filename = custom_path or default_path
++            filename = default_path
+             self._request_filenames[new_req.req_id] = filename
+             meta.new_req_filenames[new_req.req_id] = filename
+
+@@ -546,15 +591,14 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+     def get_finished(
+         self, finished_req_ids: set[str]
+     ) -> tuple[set[str] | None, set[str] | None]:
+-        """Extract hidden states and poll DtoH-copy completion.
++        """Extract hidden states and poll complete disk writes.
+
+         On the worker side, connector metadata carries pending saves from the
+         scheduler. For each one we extract from the KV cache and launch an
+         async DtoH copy + thread-pool disk write.
+
+-        We then poll accumulated finished req_ids: a request is "done sending"
+-        once its DtoH copy event is complete. The subsequent disk write may
+-        still be in flight; clients block on the per-file flock to wait for it.
++        A request is done sending only after its DtoH event and disk-write
++        Future are complete and Future.result() succeeds.
+         """
+         # Extract and submit async writes for newly finished requests
+         if self.has_connector_metadata():
+@@ -563,20 +607,44 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+                 for pending in connector_metadata.pending_saves:
+                     self._submit_async_write(pending)
+
+-        # Poll for completed DtoH copies
++        if not self._is_tp_rank_zero and finished_req_ids:
++            raise RuntimeError("Ling hidden-state extraction requires TP rank zero")
++
++        # Poll for completed DtoH copies and disk writes.
+         self._accumulated_finished_req_ids.update(finished_req_ids)
+
+         done_sending: set[str] = set()
+         for req_id in list(self._accumulated_finished_req_ids):
+             event = self._req_copy_events.get(req_id)
+-            if event is None or event.query():
+-                self._req_copy_events.pop(req_id, None)
+-                done_sending.add(req_id)
+-                self._accumulated_finished_req_ids.discard(req_id)
+-                # Clean up any leftover lock fds (e.g. aborted requests
+-                # that never went through _submit_async_write).
+-                lock_fd = self._lock_fds.pop(req_id, None)
+-                if lock_fd is not None:
+-                    os.close(lock_fd)
++            future = self._req_futures.get(req_id)
++            filename = self._req_future_filenames.get(req_id)
++            if event is None:
++                raise RuntimeError(
++                    f"Request {req_id} is missing its DtoH event"
++                )
++            if future is None:
++                raise RuntimeError(
++                    f"Request {req_id} is missing its write future"
++                )
++            if filename is None:
++                raise RuntimeError(f"Request {req_id} is missing its filename")
++            if not event.query() or not future.done():
++                continue
++            try:
++                future.result()
++            except Exception as exc:
++                raise RuntimeError(
++                    f"Hidden-state write failed for request {req_id}: {filename}"
++                ) from exc
++            if req_id in self._lock_fds:
++                raise RuntimeError(
++                    f"Request {req_id} retained an exclusive lock after "
++                    f"successful write: {filename}"
++                )
++            self._req_copy_events.pop(req_id)
++            self._req_futures.pop(req_id)
++            self._req_future_filenames.pop(req_id)
++            done_sending.add(req_id)
++            self._accumulated_finished_req_ids.discard(req_id)
+
+         return done_sending or None, None
