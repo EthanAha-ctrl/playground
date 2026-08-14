@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import shlex
 import shutil
+import stat
+import subprocess
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,6 +16,84 @@ from ling_contract import build_cuda_toolchain_inventory, load_config
 
 
 CONFIG_PATH = Path("configs/ling_router_distillation.json")
+
+
+def _newc_archive(
+    members: tuple[tuple[str, int, bytes, int, int], ...],
+    *,
+    include_trailer: bool = True,
+) -> bytes:
+    archive = bytearray()
+
+    def append_member(
+        name: str,
+        mode: int,
+        data: bytes,
+        inode: int,
+        links: int,
+    ) -> None:
+        name_bytes = name.encode("utf-8") + b"\x00"
+        fields = (
+            inode,
+            mode,
+            0,
+            0,
+            links,
+            0,
+            len(data),
+            0,
+            0,
+            0,
+            0,
+            len(name_bytes),
+            0,
+        )
+        archive.extend(b"070701")
+        archive.extend(b"".join(f"{field:08x}".encode("ascii") for field in fields))
+        archive.extend(name_bytes)
+        archive.extend(b"\x00" * (-len(archive) % 4))
+        archive.extend(data)
+        archive.extend(b"\x00" * (-len(archive) % 4))
+
+    for member in members:
+        append_member(*member)
+    if include_trailer:
+        append_member("TRAILER!!!", 0, b"", 0, 1)
+        archive.extend(b"\x00" * (-len(archive) % 512))
+    return bytes(archive)
+
+
+def _extract_fixture_archive(
+    tmp_path: Path,
+    stage: Path,
+    archive_bytes: bytes,
+    *,
+    label: str,
+    directory_modes: dict[tuple[str, ...], int] | None = None,
+) -> None:
+    cat_name = shutil.which("cat")
+    cpio_name = shutil.which("cpio")
+    if cat_name is None or cpio_name is None:
+        pytest.fail("real cat and cpio are required for the rpm2cpio fixture")
+    archive = tmp_path / f"{label}.newc"
+    archive.write_bytes(archive_bytes)
+    rpm = tmp_path / f"{label}.rpm"
+    rpm.write_bytes(b"fixture rpm\n")
+    rpm2cpio = tmp_path / f"rpm2cpio-{label}"
+    rpm2cpio.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        f"exec {shlex.quote(cat_name)} {shlex.quote(str(archive))}\n",
+        encoding="utf-8",
+    )
+    rpm2cpio.chmod(0o755)
+    kwargs = {} if directory_modes is None else {"directory_modes": directory_modes}
+    cuda_installer._extract_rpm(
+        rpm,
+        stage,
+        {"rpm2cpio": rpm2cpio, "cpio": Path(cpio_name)},
+        **kwargs,
+    )
 
 
 def _fake_bootstrap_contract(tmp_path: Path):
@@ -101,13 +183,248 @@ def _fake_bootstrap_contract(tmp_path: Path):
     return cfg, reference, source_payloads
 
 
-def test_cpio_member_validation_rejects_absolute_parent_and_empty_paths() -> None:
-    cuda_installer._validate_cpio_members(
-        ("./usr/local/cuda-13.3/bin/nvcc", "usr/local/cuda-13.3/include/a.h")
+def _accept_fixture_host_compiler(
+    monkeypatch: pytest.MonkeyPatch,
+    cfg: object,
+    host_cxx: Path,
+) -> None:
+    monkeypatch.setattr(
+        cuda_installer,
+        "validate_host_compiler",
+        lambda observed: (
+            SimpleNamespace(cxx_compiler=host_cxx)
+            if observed is cfg
+            else pytest.fail("bootstrap validated the wrong host compiler config")
+        ),
     )
-    for member in ("/etc/passwd", "../escape", "usr/../../escape", ""):
-        with pytest.raises(RuntimeError, match="cpio|archive"):
-            cuda_installer._validate_cpio_members((member,))
+
+
+@pytest.mark.parametrize(
+    "member_name",
+    (
+        "/absolute",
+        "../escape",
+        "usr/../../escape",
+        "usr//noncanonical",
+        "././noncanonical",
+    ),
+)
+def test_extract_rpm_rejects_unsafe_newc_member_paths(
+    tmp_path: Path,
+    member_name: str,
+) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    archive = _newc_archive(
+        ((member_name, stat.S_IFREG | 0o644, b"payload", 1, 1),)
+    )
+
+    with pytest.raises(RuntimeError, match="path|unsafe|canonical"):
+        _extract_fixture_archive(
+            tmp_path,
+            stage,
+            archive,
+            label="unsafe-member",
+        )
+
+    assert tuple(stage.iterdir()) == ()
+
+
+def test_extract_rpm_rejects_real_cpio_symlink_ancestor_escape(
+    tmp_path: Path,
+) -> None:
+    cpio_name = shutil.which("cpio")
+    cat_name = shutil.which("cat")
+    if cpio_name is None or cat_name is None:
+        pytest.fail("real cpio and cat are required for the extraction regression")
+
+    payload_root = tmp_path / "payload"
+    payload = payload_root / "usr/link/pwn"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"escaped\n")
+    archive = tmp_path / "payload.newc"
+    with archive.open("wb") as output:
+        subprocess.run(
+            [cpio_name, "-o", "-H", "newc", "--quiet"],
+            cwd=payload_root,
+            input=b"usr/link/pwn\n",
+            stdout=output,
+            check=True,
+        )
+
+    rpm = tmp_path / "component.rpm"
+    rpm.write_bytes(b"fixture rpm\n")
+    rpm2cpio = tmp_path / "rpm2cpio"
+    rpm2cpio.write_text(
+        "#!/bin/sh\n"
+        "set -eu\n"
+        f"exec {shlex.quote(cat_name)} {shlex.quote(str(archive))}\n",
+        encoding="utf-8",
+    )
+    rpm2cpio.chmod(0o755)
+
+    stage = tmp_path / "stage"
+    outside = tmp_path / "outside"
+    (stage / "usr").mkdir(parents=True)
+    outside.mkdir()
+    (stage / "usr/link").symlink_to("../../outside")
+
+    with pytest.raises(RuntimeError, match="symlink|unsafe|escape"):
+        cuda_installer._extract_rpm(
+            rpm,
+            stage,
+            {"rpm2cpio": rpm2cpio, "cpio": Path(cpio_name)},
+        )
+
+    assert not (outside / "pwn").exists()
+
+
+@pytest.mark.parametrize("target", ("../../outside", "/absolute/outside"))
+def test_extract_rpm_rejects_escaping_symlink_member(
+    tmp_path: Path,
+    target: str,
+) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    archive = _newc_archive(
+        (
+            ("usr", stat.S_IFDIR | 0o755, b"", 1, 2),
+            ("usr/link", stat.S_IFLNK | 0o777, target.encode("ascii"), 2, 1),
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="symlink|escape|unsafe"):
+        _extract_fixture_archive(tmp_path, stage, archive, label="escaping-link")
+
+    assert not (stage / "usr/link").is_symlink()
+
+
+@pytest.mark.parametrize(
+    "unsupported_mode",
+    (
+        stat.S_IFIFO | 0o600,
+        stat.S_IFCHR | 0o600,
+        stat.S_IFBLK | 0o600,
+        stat.S_IFSOCK | 0o600,
+    ),
+)
+def test_extract_rpm_rejects_unsupported_newc_types(
+    tmp_path: Path,
+    unsupported_mode: int,
+) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    archive = _newc_archive((("unsupported", unsupported_mode, b"", 1, 1),))
+
+    with pytest.raises(RuntimeError, match="unsupported|type"):
+        _extract_fixture_archive(
+            tmp_path,
+            stage,
+            archive,
+            label=f"unsupported-{unsupported_mode:o}",
+        )
+
+    assert not (stage / "unsupported").exists()
+
+
+def test_extract_rpm_rejects_newc_hardlink_semantics(tmp_path: Path) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    archive = _newc_archive(
+        (
+            ("first", stat.S_IFREG | 0o644, b"payload", 7, 2),
+            ("second", stat.S_IFREG | 0o644, b"", 7, 2),
+        )
+    )
+
+    with pytest.raises(RuntimeError, match="hardlink|link count|unsupported"):
+        _extract_fixture_archive(tmp_path, stage, archive, label="hardlinks")
+
+    assert not (stage / "first").exists()
+    assert not (stage / "second").exists()
+
+
+def test_extract_rpm_safely_applies_deterministic_cross_rpm_overrides(
+    tmp_path: Path,
+) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    first = _newc_archive(
+        (
+            ("usr", stat.S_IFDIR | 0o755, b"", 1, 2),
+            ("usr/tool", stat.S_IFREG | 0o644, b"first\n", 2, 1),
+        )
+    )
+    second = _newc_archive(
+        (
+            ("usr", stat.S_IFDIR | 0o700, b"", 3, 2),
+            ("usr/tool", stat.S_IFREG | 0o755, b"second\n", 4, 1),
+            ("usr/current", stat.S_IFLNK | 0o777, b"tool", 5, 1),
+        )
+    )
+
+    _extract_fixture_archive(tmp_path, stage, first, label="first")
+    _extract_fixture_archive(tmp_path, stage, second, label="second")
+
+    assert (stage / "usr/tool").read_bytes() == b"second\n"
+    assert stat.S_IMODE((stage / "usr/tool").stat().st_mode) == 0o755
+    assert (stage / "usr/current").readlink() == Path("tool")
+
+
+def test_extract_rpm_rejects_newc_without_trailer(tmp_path: Path) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    archive = _newc_archive(
+        (("file", stat.S_IFREG | 0o644, b"payload", 1, 1),),
+        include_trailer=False,
+    )
+
+    with pytest.raises(RuntimeError, match="newc|trailer|archive|command"):
+        _extract_fixture_archive(tmp_path, stage, archive, label="no-trailer")
+
+
+@pytest.mark.parametrize("corruption", ("magic", "checksum", "trailing"))
+def test_extract_rpm_rejects_malformed_newc_structure(
+    tmp_path: Path,
+    corruption: str,
+) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    archive = bytearray(
+        _newc_archive((("file", stat.S_IFREG | 0o644, b"payload", 1, 1),))
+    )
+    if corruption == "magic":
+        archive[:6] = b"070702"
+    elif corruption == "checksum":
+        archive[102:110] = b"00000001"
+    elif corruption == "trailing":
+        archive[-1] = 1
+    else:
+        raise AssertionError(f"unknown corruption: {corruption}")
+
+    with pytest.raises(RuntimeError, match="newc|checksum|trailer"):
+        _extract_fixture_archive(
+            tmp_path,
+            stage,
+            bytes(archive),
+            label=f"malformed-{corruption}",
+        )
+
+    assert tuple(stage.iterdir()) == ()
+
+
+def test_extract_rpm_accepts_valid_trailer_only_meta_rpm(tmp_path: Path) -> None:
+    stage = tmp_path / "stage"
+    stage.mkdir()
+
+    _extract_fixture_archive(
+        tmp_path,
+        stage,
+        _newc_archive(()),
+        label="empty-meta-rpm",
+    )
+
+    assert tuple(stage.iterdir()) == ()
 
 
 def test_signature_verification_uses_isolated_rpmdb_and_exact_imported_key(
@@ -160,11 +477,111 @@ def test_signature_verification_uses_isolated_rpmdb_and_exact_imported_key(
     )
 
 
+def test_bootstrap_rejects_host_compiler_drift_before_any_tool_or_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _, _ = _fake_bootstrap_contract(tmp_path)
+    events: list[str] = []
+
+    def unexpected_tools() -> dict[str, Path]:
+        events.append("tools")
+        raise RuntimeError("tool resolution reached before host validation")
+
+    def unexpected_download(*_: object) -> None:
+        events.append("download")
+        raise RuntimeError("download reached before host validation")
+
+    monkeypatch.setattr(cuda_installer, "_resolve_required_tools", unexpected_tools)
+    monkeypatch.setattr(cuda_installer, "_download_to", unexpected_download)
+
+    with pytest.raises(RuntimeError, match="host|compiler"):
+        cuda_installer.bootstrap_cuda_toolkit(cfg)
+
+    assert events == []
+    assert not cfg.runtime.cuda_toolchain_root.exists()
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    (
+        ("NVCC_PREPEND_FLAGS", "-lineinfo"),
+        ("NVCC_APPEND_FLAGS", ""),
+    ),
+)
+def test_bootstrap_rejects_nvcc_flag_injection_before_any_tool_or_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    variable: str,
+    value: str,
+) -> None:
+    cfg, _, _ = _fake_bootstrap_contract(tmp_path)
+    events: list[str] = []
+
+    def unexpected_tools() -> dict[str, Path]:
+        events.append("tools")
+        raise RuntimeError("tool resolution reached with injected nvcc flags")
+
+    monkeypatch.setattr(cuda_installer, "_resolve_required_tools", unexpected_tools)
+    monkeypatch.setattr(
+        cuda_installer,
+        "_download_to",
+        lambda *_: events.append("download"),
+    )
+    monkeypatch.setenv(variable, value)
+
+    with pytest.raises(RuntimeError, match=variable):
+        cuda_installer.bootstrap_cuda_toolkit(cfg)
+
+    assert events == []
+    assert not cfg.runtime.cuda_toolchain_root.exists()
+
+
+def test_bootstrap_reuse_rejects_empty_nvcc_flag_injection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, reference, _ = _fake_bootstrap_contract(tmp_path)
+    shutil.copytree(reference, cfg.runtime.cuda_toolchain_root)
+    monkeypatch.setenv("NVCC_APPEND_FLAGS", "")
+
+    with pytest.raises(RuntimeError, match="NVCC_APPEND_FLAGS"):
+        cuda_installer.bootstrap_cuda_toolkit(cfg)
+
+
 def test_bootstrap_downloads_verifies_smokes_and_atomically_reuses(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg, reference, source_payloads = _fake_bootstrap_contract(tmp_path)
+    validated_host_cxx = tmp_path / "validated-host/usr/bin/g++-15"
+    validated_host_cxx.parent.mkdir(parents=True)
+    validated_host_cxx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    validated_host_cxx.chmod(0o755)
+    nvcc = reference / "usr/local/cuda-13.3/bin/nvcc"
+    nvcc.write_text(
+        nvcc.read_text(encoding="utf-8").replace(
+            str(cfg.runtime.host_cxx_compiler),
+            str(validated_host_cxx),
+        ),
+        encoding="utf-8",
+    )
+    inventory = build_cuda_toolchain_inventory(reference)
+    cfg = replace(
+        cfg,
+        runtime=replace(
+            cfg.runtime,
+            cuda_toolchain_inventory_digest=inventory.digest,
+            cuda_toolchain_file_count=inventory.file_count,
+            cuda_toolchain_total_size=inventory.total_size,
+            cuda_toolchain_symlink_count=inventory.symlink_count,
+        ),
+    )
+    _accept_fixture_host_compiler(
+        monkeypatch,
+        cfg,
+        validated_host_cxx,
+    )
     events: list[str] = []
     monkeypatch.setattr(
         cuda_installer,
@@ -193,7 +610,12 @@ def test_bootstrap_downloads_verifies_smokes_and_atomically_reuses(
 
     extracted = False
 
-    def extract(rpm: Path, root: Path, tools: object) -> None:
+    def extract(
+        rpm: Path,
+        root: Path,
+        tools: object,
+        **_: object,
+    ) -> None:
         nonlocal extracted
         del rpm, tools
         if not extracted:
@@ -232,6 +654,11 @@ def test_bootstrap_failure_never_publishes_a_partial_target(
     failure: str,
 ) -> None:
     cfg, reference, source_payloads = _fake_bootstrap_contract(tmp_path)
+    _accept_fixture_host_compiler(
+        monkeypatch,
+        cfg,
+        cfg.runtime.host_cxx_compiler,
+    )
     monkeypatch.setattr(
         cuda_installer,
         "_resolve_required_tools",
@@ -256,7 +683,12 @@ def test_bootstrap_failure_never_publishes_a_partial_target(
 
     extracted = False
 
-    def extract(rpm: Path, root: Path, tools: object) -> None:
+    def extract(
+        rpm: Path,
+        root: Path,
+        tools: object,
+        **_: object,
+    ) -> None:
         nonlocal extracted
         del rpm, tools
         if not extracted:
@@ -280,6 +712,11 @@ def test_existing_cuda_toolchain_drift_is_fatal_without_download(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cfg, reference, _ = _fake_bootstrap_contract(tmp_path)
+    _accept_fixture_host_compiler(
+        monkeypatch,
+        cfg,
+        cfg.runtime.host_cxx_compiler,
+    )
     shutil.copytree(reference, cfg.runtime.cuda_toolchain_root)
     (cfg.runtime.cuda_toolkit_home / "bin/nvcc").write_bytes(b"drift\n")
     downloaded = False
