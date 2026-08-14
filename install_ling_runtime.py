@@ -30,13 +30,13 @@ from ling_contract import (
 
 REPO_ROOT = Path(__file__).resolve().parent
 CONFIG_PATH = REPO_ROOT / "configs/ling_router_distillation.json"
-FLA_WHEEL = "fla_core-0.5.2-py3-none-any.whl"
-FLA_SHA256 = "5e830c85bad3d0d34677f98ac7074d08687a3756f0f0499d95ceb96eb6920761"
+FLA_WHEEL = "fla_core-0.5.1-py3-none-any.whl"
+FLA_SHA256 = "02150d34aa1e37f6b8ed9b2feec5d29af93680573e5077ed981238179c11fb06"
 REQUIRED = {
     "torch": "2.13.0+cu130",
     "transformers": "5.15.0",
     "triton": "3.7.1",
-    "fla-core": "0.5.2",
+    "fla-core": "0.5.1",
     "xformers": "0.0.35",
     "safetensors": "0.8.0",
 }

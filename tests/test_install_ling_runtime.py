@@ -216,7 +216,7 @@ def _runtime_snapshot() -> dict[str, object]:
         "packages": {
             "transformers": "5.15.0",
             "triton": "3.7.1",
-            "fla-core": "0.5.2",
+            "fla-core": "0.5.1",
             "xformers": "0.0.35",
             "safetensors": "0.8.0",
             "pyarrow": "24.0.0",
@@ -316,16 +316,25 @@ def _current_installed_inventories(
 
 
 def test_runtime_pins_are_exact() -> None:
-    assert FLA_WHEEL == "fla_core-0.5.2-py3-none-any.whl"
+    cfg = load_config(CONFIG_PATH)
+
+    assert FLA_WHEEL == "fla_core-0.5.1-py3-none-any.whl"
     assert (
         FLA_SHA256
-        == "5e830c85bad3d0d34677f98ac7074d08687a3756f0f0499d95ceb96eb6920761"
+        == "02150d34aa1e37f6b8ed9b2feec5d29af93680573e5077ed981238179c11fb06"
+    )
+    assert cfg.runtime.fla_core_wheel == FLA_WHEEL
+    assert cfg.runtime.fla_core_sha256 == FLA_SHA256
+    assert cfg.runtime.fla_core_url == (
+        "https://files.pythonhosted.org/packages/ce/78/"
+        "a55ee7a62515dcb9220770dd99dfe59ac6599da8af84ad1d20f9f407df4d/"
+        "fla_core-0.5.1-py3-none-any.whl"
     )
     assert REQUIRED == {
         "torch": "2.13.0+cu130",
         "transformers": "5.15.0",
         "triton": "3.7.1",
-        "fla-core": "0.5.2",
+        "fla-core": "0.5.1",
         "xformers": "0.0.35",
         "safetensors": "0.8.0",
     }

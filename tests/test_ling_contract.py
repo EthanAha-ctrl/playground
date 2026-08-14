@@ -243,10 +243,16 @@ def test_loader_returns_the_exact_canonical_contract() -> None:
     assert cfg.runtime.xformers_cuda_arch_list == "8.9"
     assert cfg.runtime.transformers == "5.15.0"
     assert cfg.runtime.triton == "3.7.1"
-    assert cfg.runtime.fla_core == "0.5.2"
+    assert cfg.runtime.fla_core == "0.5.1"
+    assert cfg.runtime.fla_core_wheel == "fla_core-0.5.1-py3-none-any.whl"
+    assert cfg.runtime.fla_core_url == (
+        "https://files.pythonhosted.org/packages/ce/78/"
+        "a55ee7a62515dcb9220770dd99dfe59ac6599da8af84ad1d20f9f407df4d/"
+        "fla_core-0.5.1-py3-none-any.whl"
+    )
     assert (
         cfg.runtime.fla_core_sha256
-        == "5e830c85bad3d0d34677f98ac7074d08687a3756f0f0499d95ceb96eb6920761"
+        == "02150d34aa1e37f6b8ed9b2feec5d29af93680573e5077ed981238179c11fb06"
     )
     assert cfg.runtime.xformers == "0.0.35"
     assert (
@@ -320,6 +326,28 @@ def test_loader_rejects_contract_drift(
         load_config(_write_payload(tmp_path, payload))
 
 
+def test_loader_rejects_unpublished_fla_core_0_5_2_artifact(
+    tmp_path: Path,
+) -> None:
+    payload = _payload()
+    payload["runtime"].update(
+        {
+            "fla_core": "0.5.2",
+            "fla_core_wheel": "fla_core-0.5.2-py3-none-any.whl",
+            "fla_core_url": (
+                "https://github.com/fla-org/flash-linear-attention/releases/"
+                "download/v0.5.2/fla_core-0.5.2-py3-none-any.whl"
+            ),
+            "fla_core_sha256": (
+                "5e830c85bad3d0d34677f98ac7074d08687a3756f0f0499d95ceb96eb6920761"
+            ),
+        }
+    )
+
+    with pytest.raises(RuntimeError, match="runtime.fla_core"):
+        load_config(_write_payload(tmp_path, payload))
+
+
 def test_loader_rejects_wrong_depth_mapping(tmp_path: Path) -> None:
     payload = _payload()
     payload["student"]["attention_sources"][0] = 1
@@ -390,7 +418,7 @@ def test_runtime_accepts_exact_versions_without_requiring_a_gpu(
     versions = {
         "transformers": "5.15.0",
         "triton": "3.7.1",
-        "fla-core": "0.5.2",
+        "fla-core": "0.5.1",
         "xformers": "0.0.35",
         "safetensors": "0.8.0",
         "pyarrow": "24.0.0",
@@ -447,7 +475,7 @@ def test_production_runtime_requires_the_atomic_installer_receipt(
     versions = {
         "transformers": "5.15.0",
         "triton": "3.7.1",
-        "fla-core": "0.5.2",
+        "fla-core": "0.5.1",
         "xformers": "0.0.35",
         "safetensors": "0.8.0",
         "pyarrow": "24.0.0",

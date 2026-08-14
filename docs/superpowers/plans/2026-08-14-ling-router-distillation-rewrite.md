@@ -6,7 +6,7 @@
 
 **Architecture:** The student retains Ling KDA/MLA attention, parameterized norms, and shared FFNs while omitting all routers and routed experts. Phase 1 performs two online short-corpus epochs, Phase 2 materializes complete long trajectories plus immutable eval oracles in native BF16 Parquet, and Phase 3 trains teacher-free from those artifacts. Every runtime, tensor, cursor, and publication boundary is validated and errors terminate the run.
 
-**Tech Stack:** Python 3.10.16, PyTorch 2.13.0+cu130, Triton 3.7.1, fla-core 0.5.2, source-built xFormers 0.0.35, vLLM ba1cdcfcf05f581d1f58cc911644fed62317c8c6, FlashInfer 0.6.16.post4, safetensors 0.8.0, PyArrow 24.0.0, TensorBoard 2.20.0, pytest.
+**Tech Stack:** Python 3.10.16, PyTorch 2.13.0+cu130, Triton 3.7.1, fla-core 0.5.1, source-built xFormers 0.0.35, vLLM ba1cdcfcf05f581d1f58cc911644fed62317c8c6, FlashInfer 0.6.16.post4, safetensors 0.8.0, PyArrow 24.0.0, TensorBoard 2.20.0, pytest.
 
 ## Global Constraints
 
@@ -124,13 +124,13 @@ The config carries: two epochs; 8,192 short tokens; 131,072 max context; 131,072
 
 - [ ] **Step 4: Implement a destructive in-place installer with hash checks**
 
-    FLA_WHEEL = "fla_core-0.5.2-py3-none-any.whl"
-    FLA_SHA256 = "5e830c85bad3d0d34677f98ac7074d08687a3756f0f0499d95ceb96eb6920761"
+    FLA_WHEEL = "fla_core-0.5.1-py3-none-any.whl"
+    FLA_SHA256 = "02150d34aa1e37f6b8ed9b2feec5d29af93680573e5077ed981238179c11fb06"
     REQUIRED = {
         "torch": "2.13.0+cu130",
         "transformers": "5.15.0",
         "triton": "3.7.1",
-        "fla-core": "0.5.2",
+        "fla-core": "0.5.1",
         "xformers": "0.0.35",
         "safetensors": "0.8.0",
     }
