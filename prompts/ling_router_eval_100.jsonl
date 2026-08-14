@@ -1,0 +1,100 @@
+{"id":"eval-001","messages":[{"role":"user","content":"What is the capital of France? Answer in one sentence."}]}
+{"id":"eval-002","messages":[{"role":"user","content":"Name the largest planet in the Solar System and give one reason it is notable."}]}
+{"id":"eval-003","messages":[{"role":"user","content":"Who wrote Pride and Prejudice? Add the publication year if you know it."}]}
+{"id":"eval-004","messages":[{"role":"user","content":"What is photosynthesis? Explain it for a twelve-year-old."}]}
+{"id":"eval-005","messages":[{"role":"user","content":"List three differences between mammals and reptiles."}]}
+{"id":"eval-006","messages":[{"role":"user","content":"What does DNA stand for, and what is its basic role in living organisms?"}]}
+{"id":"eval-007","messages":[{"role":"user","content":"Explain why the sky appears blue during the day."}]}
+{"id":"eval-008","messages":[{"role":"user","content":"What is the boiling point of water at sea level in Celsius and Fahrenheit?"}]}
+{"id":"eval-009","messages":[{"role":"user","content":"Give a short description of the Great Barrier Reef."}]}
+{"id":"eval-010","messages":[{"role":"user","content":"What is the difference between weather and climate?"}]}
+{"id":"eval-011","messages":[{"role":"user","content":"A store sells notebooks for $3 each. If I buy 7 notebooks and pay with a $25 bill, how much change should I receive?"}]}
+{"id":"eval-012","messages":[{"role":"user","content":"If a train travels 180 miles in 3 hours at a constant speed, what is its speed in miles per hour?"}]}
+{"id":"eval-013","messages":[{"role":"user","content":"A recipe uses 2 cups of flour for 12 cookies. How many cups are needed for 30 cookies?"}]}
+{"id":"eval-014","messages":[{"role":"user","content":"There are 5 red balls, 3 blue balls, and 2 green balls in a bag. What fraction of the balls are blue?"}]}
+{"id":"eval-015","messages":[{"role":"user","content":"If today is Tuesday, what day of the week will it be 17 days from now?"}]}
+{"id":"eval-016","messages":[{"role":"user","content":"A rectangle has a length of 9 cm and a width of 4 cm. What are its area and perimeter?"}]}
+{"id":"eval-017","messages":[{"role":"user","content":"Solve for x: 3x + 7 = 22. Show the answer briefly."}]}
+{"id":"eval-018","messages":[{"role":"user","content":"Which is larger: 3/5 or 7/12? Explain briefly."}]}
+{"id":"eval-019","messages":[{"role":"user","content":"A car uses 8 gallons of gas to travel 240 miles. What is its fuel efficiency in miles per gallon?"}]}
+{"id":"eval-020","messages":[{"role":"user","content":"If every bloop is a zarp, and every zarp is a glim, is every bloop a glim? Answer yes or no and explain."}]}
+{"id":"eval-021","messages":[{"role":"user","content":"Write a calm two-sentence description of a rainy morning in a city."}]}
+{"id":"eval-022","messages":[{"role":"user","content":"Continue this sentence for one paragraph: The old radio crackled to life just after midnight"}]}
+{"id":"eval-023","messages":[{"role":"user","content":"Write a friendly email asking a coworker to review a short document by Friday."}]}
+{"id":"eval-024","messages":[{"role":"user","content":"Rewrite this sentence to sound more professional: I need your stuff soon or the project gets messy."}]}
+{"id":"eval-025","messages":[{"role":"user","content":"Write a haiku about winter light."}]}
+{"id":"eval-026","messages":[{"role":"user","content":"Give me three possible titles for an essay about learning from mistakes."}]}
+{"id":"eval-027","messages":[{"role":"user","content":"Write a product description for a simple stainless steel water bottle."}]}
+{"id":"eval-028","messages":[{"role":"user","content":"Turn this note into a clear task: talk to Sam budget slides maybe before lunch"}]}
+{"id":"eval-029","messages":[{"role":"user","content":"Write a one-paragraph museum label for a 19th-century compass."}]}
+{"id":"eval-030","messages":[{"role":"user","content":"Explain the phrase 'measure twice, cut once' without using another proverb."}]}
+{"id":"eval-031","messages":[{"role":"user","content":"Summarize in one sentence: Solar panels convert sunlight into electricity. They can reduce power bills, but their output depends on weather, roof angle, and local regulations."}]}
+{"id":"eval-032","messages":[{"role":"user","content":"Summarize this in three bullet points: The team finished the prototype, found two performance issues, postponed the mobile layout work, and plans to run user testing next week."}]}
+{"id":"eval-033","messages":[{"role":"user","content":"Give a short headline for this text: A small library extended its weekend hours after local students asked for more quiet study time before exams."}]}
+{"id":"eval-034","messages":[{"role":"user","content":"Extract the key action item: Dana will send the revised contract to legal by Wednesday afternoon, while Priya checks the pricing appendix."}]}
+{"id":"eval-035","messages":[{"role":"user","content":"Summarize the tradeoff: Electric cars have lower tailpipe emissions and fewer moving parts, but charging access and battery production remain important considerations."}]}
+{"id":"eval-036","messages":[{"role":"user","content":"Compress this paragraph into 20 words or fewer: The city council approved a pilot program to plant shade trees near bus stops in neighborhoods with high summer temperatures."}]}
+{"id":"eval-037","messages":[{"role":"user","content":"What is the main idea of this sentence? Reusable packaging can reduce waste, but it only helps if customers return it consistently."}]}
+{"id":"eval-038","messages":[{"role":"user","content":"Create a meeting recap from this: agreed on launch date, unresolved analytics owner, next review Monday, Marco to draft announcement."}]}
+{"id":"eval-039","messages":[{"role":"user","content":"Summarize for a child: A vaccine trains the immune system to recognize a germ before the real germ causes illness."}]}
+{"id":"eval-040","messages":[{"role":"user","content":"Give a concise abstract for a paper about using small robots to inspect bridges safely."}]}
+{"id":"eval-041","messages":[{"role":"user","content":"Write a Python function that returns the factorial of a non-negative integer using a loop."}]}
+{"id":"eval-042","messages":[{"role":"user","content":"In JavaScript, how do I remove duplicate values from an array? Give a short example."}]}
+{"id":"eval-043","messages":[{"role":"user","content":"Explain what this Python expression does: [x * x for x in nums if x % 2 == 0]"}]}
+{"id":"eval-044","messages":[{"role":"user","content":"Write a SQL query that selects name and email from users where active is true."}]}
+{"id":"eval-045","messages":[{"role":"user","content":"What is a race condition in software? Use a simple example."}]}
+{"id":"eval-046","messages":[{"role":"user","content":"Write a bash command to find all .txt files under the current directory."}]}
+{"id":"eval-047","messages":[{"role":"user","content":"Explain the difference between a list and a tuple in Python."}]}
+{"id":"eval-048","messages":[{"role":"user","content":"Write pseudocode for binary search over a sorted array."}]}
+{"id":"eval-049","messages":[{"role":"user","content":"What does HTTP status code 404 mean?"}]}
+{"id":"eval-050","messages":[{"role":"user","content":"Given a JSON object with keys name and age, show how to access age in Python."}]}
+{"id":"eval-051","messages":[{"role":"user","content":"Give me a numbered checklist for preparing a laptop before a presentation."}]}
+{"id":"eval-052","messages":[{"role":"user","content":"Create a simple plan for cleaning a small apartment in 45 minutes."}]}
+{"id":"eval-053","messages":[{"role":"user","content":"Explain how to make a cup of tea, step by step."}]}
+{"id":"eval-054","messages":[{"role":"user","content":"Give three safety tips for hiking on a hot day."}]}
+{"id":"eval-055","messages":[{"role":"user","content":"I have ten minutes before a meeting. Suggest a quick desk organization routine."}]}
+{"id":"eval-056","messages":[{"role":"user","content":"Make a packing list for a two-day work trip."}]}
+{"id":"eval-057","messages":[{"role":"user","content":"Give a beginner-friendly routine for learning a new keyboard shortcut each day."}]}
+{"id":"eval-058","messages":[{"role":"user","content":"Tell me how to politely decline an optional meeting when I have a deadline."}]}
+{"id":"eval-059","messages":[{"role":"user","content":"Give a simple troubleshooting sequence for a home Wi-Fi connection that stopped working."}]}
+{"id":"eval-060","messages":[{"role":"user","content":"Create a three-step plan for improving sleep hygiene this week."}]}
+{"id":"eval-061","messages":[{"role":"user","content":"Return a JSON object with two keys: animal and sound. Use cat and meow."}]}
+{"id":"eval-062","messages":[{"role":"user","content":"Return exactly three comma-separated colors, with no extra explanation."}]}
+{"id":"eval-063","messages":[{"role":"user","content":"Make a Markdown table with columns Item and Quantity for apples: 4 and oranges: 2."}]}
+{"id":"eval-064","messages":[{"role":"user","content":"Answer with only YES or NO: Is 11 a prime number?"}]}
+{"id":"eval-065","messages":[{"role":"user","content":"Convert this list into alphabetical order: pear, apple, mango, banana."}]}
+{"id":"eval-066","messages":[{"role":"user","content":"Return a YAML snippet with name: test and enabled: true."}]}
+{"id":"eval-067","messages":[{"role":"user","content":"Write a regex-like pattern description for a US ZIP code, in plain English."}]}
+{"id":"eval-068","messages":[{"role":"user","content":"Give a CSV row for name Alice, role Engineer, city Seattle."}]}
+{"id":"eval-069","messages":[{"role":"user","content":"Answer in exactly five words: What should a good password be?"}]}
+{"id":"eval-070","messages":[{"role":"user","content":"Wrap the word important in HTML bold tags."}]}
+{"id":"eval-071","messages":[{"role":"user","content":"Read this short context and answer the question. Context: Mira keeps a notebook of garden observations. On Monday she saw two bees near the lavender. On Tuesday she watered the tomatoes. On Wednesday she noticed the basil had new leaves. Question: What plant had new leaves?"}]}
+{"id":"eval-072","messages":[{"role":"user","content":"Context: The conference schedule changed. The keynote moved from Room A to Room C. The workshop on databases stayed in Room B. Lunch begins at noon. Question: Where is the keynote now?"}]}
+{"id":"eval-073","messages":[{"role":"user","content":"Context: A small bakery sells bread, muffins, and soup. Bread is available every day. Muffins are only baked on weekends. Soup is served only in winter. Question: When are muffins baked?"}]}
+{"id":"eval-074","messages":[{"role":"user","content":"Context: Leo borrowed a blue umbrella from Nina and a history book from Omar. He returned the book yesterday but still has the umbrella. Question: What item does Leo still have?"}]}
+{"id":"eval-075","messages":[{"role":"user","content":"Context: The robot has three modes: scan, carry, and charge. It scans shelves in the morning, carries boxes after lunch, and charges overnight. Question: What does it do overnight?"}]}
+{"id":"eval-076","messages":[{"role":"user","content":"Context: The project has three milestones. Design review is due April 5. Prototype demo is due May 12. Final report is due June 1. Question: Which milestone is due May 12?"}]}
+{"id":"eval-077","messages":[{"role":"user","content":"Context: In the game, silver keys open library doors, brass keys open tower doors, and glass keys open garden doors. Question: Which key opens the tower doors?"}]}
+{"id":"eval-078","messages":[{"role":"user","content":"Context: Ava's password hint says: first pet plus birth month. Her first pet was named Rocket, and her birth month is March. Question: What two words are in the hint answer?"}]}
+{"id":"eval-079","messages":[{"role":"user","content":"Context: The lab stores samples at three temperatures: room temperature for soil, refrigerated for water, and frozen for blood. Question: How is water stored?"}]}
+{"id":"eval-080","messages":[{"role":"user","content":"Context: A playlist has jazz first, then folk, then electronic, then classical. The listener skipped the second track. Question: Which genre was skipped?"}]}
+{"id":"eval-081","messages":[{"role":"user","content":"Repeat the word 'echo' exactly four times, separated by spaces."}]}
+{"id":"eval-082","messages":[{"role":"user","content":"What is the next letter in this sequence: A, C, E, G, ?"}]}
+{"id":"eval-083","messages":[{"role":"user","content":"Correct the typo in this sentence: The quik brown fox jumps over the lazy dog."}]}
+{"id":"eval-084","messages":[{"role":"user","content":"Answer the question inside the quotes: 'What color do you get when you mix red and white?'"}]}
+{"id":"eval-085","messages":[{"role":"user","content":"If a prompt asks for no explanation, should the answer include an explanation? Answer briefly."}]}
+{"id":"eval-086","messages":[{"role":"user","content":"Write the number 42 in words."}]}
+{"id":"eval-087","messages":[{"role":"user","content":"Reverse this string: drawer"}]}
+{"id":"eval-088","messages":[{"role":"user","content":"Count the vowels in the word education."}]}
+{"id":"eval-089","messages":[{"role":"user","content":"Give one antonym of ancient."}]}
+{"id":"eval-090","messages":[{"role":"user","content":"What is 0 divided by 5?"}]}
+{"id":"eval-091","messages":[{"role":"user","content":"Invent a plausible name for a tiny moon orbiting a blue gas giant."}]}
+{"id":"eval-092","messages":[{"role":"user","content":"Give two reasons a fictional city might build bridges between rooftops."}]}
+{"id":"eval-093","messages":[{"role":"user","content":"Describe a useful household robot that does not use wheels."}]}
+{"id":"eval-094","messages":[{"role":"user","content":"Create a short motto for a team that values careful experiments."}]}
+{"id":"eval-095","messages":[{"role":"user","content":"Give a surprising but harmless use for a paperclip."}]}
+{"id":"eval-096","messages":[{"role":"user","content":"Imagine a school on Mars. Name one normal problem and one unusual problem students might have."}]}
+{"id":"eval-097","messages":[{"role":"user","content":"Write a two-sentence opening for a mystery story set in a greenhouse."}]}
+{"id":"eval-098","messages":[{"role":"user","content":"Suggest a simple board game mechanic involving shadows."}]}
+{"id":"eval-099","messages":[{"role":"user","content":"Give a metaphor for debugging a program, but keep it professional."}]}
+{"id":"eval-100","messages":[{"role":"user","content":"Describe a new calendar holiday that celebrates quiet focus."}]}

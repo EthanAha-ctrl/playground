@@ -37,19 +37,13 @@ htmlcov/
 
 out/*.pth
 
-# Generated teacher-gate artifacts
-.project01_build/
+# Generated Ling artifacts
 reports/*.json
 reports/*.jsonl
 reports/*.md
 checkpoints/
 cache/
-artifacts/project01/teacher_pca_smoke/
-artifacts/project01/student_training/
-artifacts/project01/student_evaluation/
-artifacts/project01/student_full_width_100m/
-artifacts/project01/student_*/
-runs/project01_student/
+runs/ling-router-distill/
 
 # Data
 data/

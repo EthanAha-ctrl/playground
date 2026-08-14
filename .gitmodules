@@ -4,9 +4,3 @@
 [submodule "reference/modded-nanogpt"]
 	path = reference/modded-nanogpt
 	url = https://github.com/EthanAha-ctrl/modded-nanogpt
-[submodule "reference/llama.cpp"]
-	path = reference/llama.cpp
-	url = https://github.com/ggml-org/llama.cpp.git
-[submodule "reference/vllm"]
-	path = reference/vllm
-	url = https://github.com/vllm-project/vllm.git
