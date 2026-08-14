@@ -1,16 +1,12 @@
 #!/usr/bin/env python3
-"""Strict FP8 checkpoint loading for the Ling distillation student.
-
-This module deliberately owns weight inventory, dequantization, mapping, copying,
-and freeze policy only.  The trainable KDA/MLA implementations are added by the
-student-model task and must not be imported here.
-"""
+"""Strict Ling student architecture and FP8 checkpoint loading."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import math
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -18,8 +14,10 @@ from types import MappingProxyType
 from typing import Iterable, Iterator, Mapping, Sequence
 
 import torch
+import torch.nn.functional as F
 from safetensors import safe_open
 from torch import Tensor, nn
+from torch.utils import checkpoint as activation_checkpoint
 
 
 ATTENTION_SOURCES: tuple[int, ...] = (
@@ -746,12 +744,765 @@ def load_student_weights(
         raise
 
 
+@dataclass(frozen=True)
+class LingStudentConfig:
+    """Shape contract for the fixed 12-block Ling student.
+
+    Non-default dimensions exist only so structural CPU tests can instantiate a
+    faithful miniature.  The depth, hybrid pattern, BF16 precision, and KDA gate
+    semantics are invariant.
+    """
+
+    vocab_size: int = 157_184
+    hidden_size: int = 1_536
+    num_blocks: int = 12
+    attention_pattern: tuple[str, ...] = ATTENTION_PATTERN
+    num_heads: int = 16
+    head_dim: int = 128
+    q_lora_rank: int = 256
+    kv_lora_rank: int = 512
+    qk_nope_head_dim: int = 128
+    qk_rope_head_dim: int = 64
+    v_head_dim: int = 128
+    shared_intermediate_size: int = 512
+    short_conv_kernel_size: int = 4
+    rms_norm_eps: float = 1e-6
+    rope_theta: float = 6_000_000.0
+    max_position_embeddings: int = 131_072
+    safe_gate: bool = True
+    lower_bound: float = -5.0
+    dtype: torch.dtype = torch.bfloat16
+
+    def __post_init__(self) -> None:
+        if self.num_blocks != 12:
+            raise ValueError(f"num_blocks must remain 12, got {self.num_blocks}")
+        if self.attention_pattern != ATTENTION_PATTERN:
+            raise ValueError(
+                "attention_pattern must remain [KDA,KDA,KDA,MLA]x3, got "
+                f"{self.attention_pattern!r}"
+            )
+        if self.safe_gate is not True:
+            raise ValueError(f"safe_gate must remain true, got {self.safe_gate!r}")
+        if self.lower_bound != -5.0:
+            raise ValueError(
+                f"lower_bound must remain -5.0, got {self.lower_bound!r}"
+            )
+        if self.dtype is not torch.bfloat16:
+            raise TypeError(f"dtype must remain torch.bfloat16, got {self.dtype}")
+        integer_fields = {
+            "vocab_size": self.vocab_size,
+            "hidden_size": self.hidden_size,
+            "num_heads": self.num_heads,
+            "head_dim": self.head_dim,
+            "q_lora_rank": self.q_lora_rank,
+            "kv_lora_rank": self.kv_lora_rank,
+            "qk_nope_head_dim": self.qk_nope_head_dim,
+            "qk_rope_head_dim": self.qk_rope_head_dim,
+            "v_head_dim": self.v_head_dim,
+            "shared_intermediate_size": self.shared_intermediate_size,
+            "short_conv_kernel_size": self.short_conv_kernel_size,
+            "max_position_embeddings": self.max_position_embeddings,
+        }
+        for name, value in integer_fields.items():
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an integer, got {value!r}")
+            if value <= 0:
+                raise ValueError(f"{name} must be positive, got {value!r}")
+        if self.qk_rope_head_dim % 2 != 0:
+            raise ValueError(
+                "qk_rope_head_dim must be even for interleaved RoPE, got "
+                f"{self.qk_rope_head_dim}"
+            )
+        if not isinstance(self.rms_norm_eps, float) or self.rms_norm_eps <= 0:
+            raise ValueError(
+                f"rms_norm_eps must be a positive float, got {self.rms_norm_eps!r}"
+            )
+        if not isinstance(self.rope_theta, float) or self.rope_theta <= 0:
+            raise ValueError(
+                f"rope_theta must be a positive float, got {self.rope_theta!r}"
+            )
+
+
+@dataclass(frozen=True)
+class PackedAttention:
+    cu_seqlens: Tensor
+    positions: Tensor
+    max_seqlen: int
+
+
+@dataclass(frozen=True)
+class StudentForward:
+    router_inputs: Sequence[Tensor]
+    final_output: Tensor
+    logits: Tensor | None
+
+    def __post_init__(self) -> None:
+        router_inputs = tuple(self.router_inputs)
+        object.__setattr__(self, "router_inputs", router_inputs)
+        if len(router_inputs) != 12:
+            raise ValueError(
+                f"StudentForward requires 12 router inputs, got {len(router_inputs)}"
+            )
+        if not isinstance(self.final_output, Tensor) or self.final_output.ndim != 2:
+            raise TypeError("final_output must be a two-dimensional torch.Tensor")
+        expected_shape = tuple(self.final_output.shape)
+        expected_device = self.final_output.device
+        for index, hidden in enumerate(router_inputs, start=1):
+            if not isinstance(hidden, Tensor):
+                raise TypeError(f"router input {index} must be a torch.Tensor")
+            if tuple(hidden.shape) != expected_shape:
+                raise ValueError(
+                    f"router input {index} shape drift: expected {expected_shape}, "
+                    f"got {tuple(hidden.shape)}"
+                )
+            if hidden.device != expected_device:
+                raise ValueError(
+                    f"router input {index} device drift: expected {expected_device}, "
+                    f"got {hidden.device}"
+                )
+            if hidden.dtype is not torch.bfloat16:
+                raise TypeError(
+                    f"router input {index} must be BF16, got {hidden.dtype}"
+                )
+        if self.final_output.dtype is not torch.bfloat16:
+            raise TypeError(
+                f"final_output must be BF16, got {self.final_output.dtype}"
+            )
+        if self.logits is not None:
+            if not isinstance(self.logits, Tensor) or self.logits.ndim != 2:
+                raise TypeError("logits must be None or a two-dimensional torch.Tensor")
+            if self.logits.shape[0] != expected_shape[0]:
+                raise ValueError(
+                    "logits token dimension drift: expected "
+                    f"{expected_shape[0]}, got {self.logits.shape[0]}"
+                )
+            if self.logits.device != expected_device:
+                raise ValueError(
+                    f"logits device drift: expected {expected_device}, "
+                    f"got {self.logits.device}"
+                )
+
+
+def _require_tensor_metadata(meta: PackedAttention) -> None:
+    if not isinstance(meta, PackedAttention):
+        raise TypeError(
+            f"attention must be PackedAttention, got {type(meta).__name__}"
+        )
+    if not isinstance(meta.cu_seqlens, Tensor):
+        raise TypeError("cu_seqlens must be a torch.Tensor")
+    if not isinstance(meta.positions, Tensor):
+        raise TypeError("positions must be a torch.Tensor")
+    if meta.cu_seqlens.ndim != 1:
+        raise ValueError(
+            f"cu_seqlens must be one-dimensional, got {tuple(meta.cu_seqlens.shape)}"
+        )
+    if meta.positions.ndim != 1:
+        raise ValueError(
+            f"positions must be one-dimensional, got {tuple(meta.positions.shape)}"
+        )
+    if meta.cu_seqlens.dtype is not torch.int32:
+        raise TypeError(
+            f"cu_seqlens must be CUDA int32, got {meta.cu_seqlens.dtype}"
+        )
+    if meta.positions.dtype is not torch.int64:
+        raise TypeError(f"positions must be CUDA int64, got {meta.positions.dtype}")
+    if isinstance(meta.max_seqlen, bool) or not isinstance(meta.max_seqlen, int):
+        raise TypeError(f"max_seqlen must be an integer, got {meta.max_seqlen!r}")
+
+
+def validate_packed_attention(meta: PackedAttention, token_count: int) -> None:
+    """Validate one positive, complete, causal packed-sequence partition."""
+
+    _require_tensor_metadata(meta)
+    if isinstance(token_count, bool) or not isinstance(token_count, int):
+        raise TypeError(f"token_count must be an integer, got {token_count!r}")
+    if token_count <= 0:
+        raise ValueError(f"token_count must be positive, got {token_count}")
+    if meta.positions.numel() != token_count:
+        raise ValueError(
+            "positions length must equal token_count: "
+            f"{meta.positions.numel()} != {token_count}"
+        )
+    if meta.cu_seqlens.numel() < 2:
+        raise ValueError("cu_seqlens must contain at least one sequence")
+    values = tuple(int(value) for value in meta.cu_seqlens.detach().cpu().tolist())
+    if values[0] != 0:
+        raise ValueError(f"cu_seqlens must start at zero, got {values[0]}")
+    if any(right <= left for left, right in zip(values, values[1:])):
+        raise ValueError(f"cu_seqlens must be a strict positive partition: {values}")
+    if values[-1] != token_count:
+        raise ValueError(
+            "cu_seqlens must be a strict complete partition ending at token_count: "
+            f"{values[-1]} != {token_count}"
+        )
+    lengths = tuple(right - left for left, right in zip(values, values[1:]))
+    expected_positions = tuple(
+        position for length in lengths for position in range(length)
+    )
+    positions = tuple(int(value) for value in meta.positions.detach().cpu().tolist())
+    if positions != expected_positions:
+        raise ValueError(
+            "positions must reset to zero at every packed boundary: "
+            f"expected {expected_positions}, got {positions}"
+        )
+    expected_max = max(lengths)
+    if meta.max_seqlen != expected_max:
+        raise ValueError(
+            f"max_seqlen drift: expected {expected_max}, got {meta.max_seqlen}"
+        )
+    if meta.cu_seqlens.device.type != "cuda":
+        raise TypeError(
+            "cu_seqlens must be CUDA int32; CPU metadata is unsupported"
+        )
+    if meta.positions.device.type != "cuda":
+        raise TypeError("positions must be CUDA int64; CPU metadata is unsupported")
+    if meta.positions.device != meta.cu_seqlens.device:
+        raise ValueError(
+            "positions and cu_seqlens must share one CUDA device: "
+            f"{meta.positions.device} != {meta.cu_seqlens.device}"
+        )
+
+
+def validate_training_backends() -> None:
+    """Require the explicitly approved training kernels before any model work."""
+
+    flash_kda = os.environ.get("FLA_FLASH_KDA")
+    if flash_kda is None:
+        raise RuntimeError(
+            "FLA_FLASH_KDA=0 is required for the Triton KDA training backend"
+        )
+    if flash_kda != "0":
+        raise RuntimeError(
+            f"FlashKDA is forbidden for training; require FLA_FLASH_KDA=0, got {flash_kda!r}"
+        )
+    tilelang = os.environ.get("FLA_TILELANG")
+    if tilelang is None:
+        raise RuntimeError(
+            "FLA_TILELANG=0 is required for the Triton KDA training backend"
+        )
+    if tilelang != "0":
+        raise RuntimeError(
+            f"TileLang is forbidden for training; require FLA_TILELANG=0, got {tilelang!r}"
+        )
+
+
+def _assert_finite(hidden: Tensor, message: str) -> None:
+    finite = torch.isfinite(hidden).all()
+    if hidden.device.type == "cuda":
+        torch._assert_async(finite, message)
+        return
+    if not bool(finite.item()):
+        raise FloatingPointError(message)
+
+
+class _RMSNorm(nn.Module):
+    def __init__(self, width: int, eps: float, dtype: torch.dtype) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(width, dtype=dtype))
+        self.eps = eps
+
+    def forward(self, hidden: Tensor) -> Tensor:
+        input_dtype = hidden.dtype
+        normalized = hidden.float()
+        normalized = normalized * torch.rsqrt(
+            normalized.square().mean(dim=-1, keepdim=True) + self.eps
+        )
+        return normalized.to(input_dtype) * self.weight
+
+
+class _SharedExpert(nn.Module):
+    def __init__(self, config: LingStudentConfig) -> None:
+        super().__init__()
+        factory = {"bias": False, "dtype": config.dtype}
+        self.gate_proj = nn.Linear(
+            config.hidden_size, config.shared_intermediate_size, **factory
+        )
+        self.up_proj = nn.Linear(
+            config.hidden_size, config.shared_intermediate_size, **factory
+        )
+        self.down_proj = nn.Linear(
+            config.shared_intermediate_size, config.hidden_size, **factory
+        )
+
+    def forward(self, hidden: Tensor) -> Tensor:
+        return self.down_proj(F.silu(self.gate_proj(hidden)) * self.up_proj(hidden))
+
+
+def _packed_lengths(attention: PackedAttention) -> tuple[int, ...]:
+    values = tuple(
+        int(value) for value in attention.cu_seqlens.detach().cpu().tolist()
+    )
+    return tuple(right - left for left, right in zip(values, values[1:]))
+
+
+def _triton_causal_short_conv(
+    hidden: Tensor, convolution: nn.Conv1d, attention: PackedAttention
+) -> Tensor:
+    try:
+        from fla.modules.conv.causal_conv1d import causal_conv1d
+    except Exception as exc:
+        raise RuntimeError(
+            f"failed importing FLA Triton short convolution: {exc}"
+        ) from exc
+    output, final_state = causal_conv1d(
+        x=hidden.unsqueeze(0),
+        weight=convolution.weight.reshape(hidden.shape[-1], -1),
+        bias=None,
+        output_final_state=False,
+        activation="silu",
+        backend="triton",
+        cu_seqlens=attention.cu_seqlens,
+    )
+    if final_state is not None:
+        raise RuntimeError(
+            "Triton short convolution returned an unexpected final state"
+        )
+    expected = (1, hidden.shape[0], hidden.shape[1])
+    if tuple(output.shape) != expected:
+        raise RuntimeError(
+            "Triton short convolution output shape drift: "
+            f"expected {expected}, got {tuple(output.shape)}"
+        )
+    return output.squeeze(0)
+
+
+def _triton_chunk_kda():
+    try:
+        from fla.ops.kda import chunk_kda
+    except Exception as exc:
+        raise RuntimeError(f"failed importing FLA KDA training kernel: {exc}") from exc
+
+    implementation = chunk_kda
+    seen: set[int] = set()
+    while hasattr(implementation, "__wrapped__"):
+        identity = id(implementation)
+        if identity in seen:
+            raise RuntimeError("FLA chunk_kda wrapper cycle detected")
+        seen.add(identity)
+        implementation = implementation.__wrapped__
+    if (
+        not callable(implementation)
+        or implementation.__name__ != "chunk_kda"
+        or implementation.__module__ != "fla.ops.kda.chunk"
+    ):
+        raise RuntimeError(
+            "unable to resolve the FLA Triton chunk_kda implementation; "
+            f"got {implementation!r}"
+        )
+    return implementation
+
+
+class KDAAttention(nn.Module):
+    kind = "KDA"
+
+    def __init__(self, config: LingStudentConfig) -> None:
+        super().__init__()
+        self.config = config
+        self._executed_backend: str | None = None
+        projection = config.num_heads * config.head_dim
+        factory = {"bias": False, "dtype": config.dtype}
+        self.q_proj = nn.Linear(config.hidden_size, projection, **factory)
+        self.k_proj = nn.Linear(config.hidden_size, projection, **factory)
+        self.v_proj = nn.Linear(config.hidden_size, projection, **factory)
+        conv_factory = {
+            "in_channels": projection,
+            "out_channels": projection,
+            "kernel_size": config.short_conv_kernel_size,
+            "groups": projection,
+            "bias": False,
+            "dtype": config.dtype,
+        }
+        self.q_conv1d = nn.Conv1d(**conv_factory)
+        self.k_conv1d = nn.Conv1d(**conv_factory)
+        self.v_conv1d = nn.Conv1d(**conv_factory)
+        self.A_log = nn.Parameter(torch.zeros(config.num_heads, dtype=torch.float32))
+        self.f_proj = nn.Linear(config.hidden_size, projection, **factory)
+        self.dt_bias = nn.Parameter(torch.zeros(projection, dtype=torch.float32))
+        self.b_proj = nn.Linear(config.hidden_size, config.num_heads, **factory)
+        self.g_proj = nn.Linear(config.hidden_size, projection, **factory)
+        self.o_norm = _RMSNorm(config.head_dim, config.rms_norm_eps, config.dtype)
+        self.o_proj = nn.Linear(projection, config.hidden_size, **factory)
+
+    def forward(self, hidden: Tensor, attention: PackedAttention) -> Tensor:
+        self._executed_backend = None
+        if hidden.device.type != "cuda" or hidden.dtype is not torch.bfloat16:
+            raise RuntimeError(
+                "KDA training requires CUDA BF16 hidden states, got "
+                f"{hidden.device}/{hidden.dtype}"
+            )
+        tokens = hidden.shape[0]
+        q = _triton_causal_short_conv(self.q_proj(hidden), self.q_conv1d, attention)
+        k = _triton_causal_short_conv(self.k_proj(hidden), self.k_conv1d, attention)
+        v = _triton_causal_short_conv(self.v_proj(hidden), self.v_conv1d, attention)
+        raw_gate = self.f_proj(hidden)
+        beta = self.b_proj(hidden).float().sigmoid().to(hidden.dtype)
+        q = q.view(1, tokens, self.config.num_heads, self.config.head_dim)
+        k = k.view(1, tokens, self.config.num_heads, self.config.head_dim)
+        v = v.view(1, tokens, self.config.num_heads, self.config.head_dim)
+        raw_gate = raw_gate.view(
+            1, tokens, self.config.num_heads, self.config.head_dim
+        )
+        beta = beta.view(1, tokens, self.config.num_heads)
+        chunk_kda = _triton_chunk_kda()
+        output, final_state = chunk_kda(
+            q=q,
+            k=k,
+            v=v,
+            g=raw_gate,
+            beta=beta,
+            A_log=self.A_log,
+            dt_bias=self.dt_bias,
+            output_final_state=False,
+            use_qk_l2norm_in_kernel=True,
+            use_gate_in_kernel=True,
+            safe_gate=self.config.safe_gate,
+            lower_bound=self.config.lower_bound,
+            cu_seqlens=attention.cu_seqlens,
+        )
+        if final_state is not None:
+            raise RuntimeError("KDA returned an unexpected final state during training")
+        expected = (1, tokens, self.config.num_heads, self.config.head_dim)
+        if tuple(output.shape) != expected:
+            raise RuntimeError(
+                f"KDA output shape drift: expected {expected}, got {tuple(output.shape)}"
+            )
+        output = self.o_norm(output)
+        output_gate = self.g_proj(hidden).view(
+            1, tokens, self.config.num_heads, self.config.head_dim
+        )
+        output = output * output_gate.float().sigmoid().to(output.dtype)
+        result = self.o_proj(output.reshape(tokens, -1))
+        self._executed_backend = "triton"
+        return result
+
+
+def _rotate_half(hidden: Tensor) -> Tensor:
+    first, second = hidden.chunk(2, dim=-1)
+    return torch.cat((-second, first), dim=-1)
+
+
+class MLAAttention(nn.Module):
+    kind = "MLA"
+
+    def __init__(self, config: LingStudentConfig) -> None:
+        super().__init__()
+        self.config = config
+        self._executed_backend: str | None = None
+        qk_head_dim = config.qk_nope_head_dim + config.qk_rope_head_dim
+        factory = {"bias": False, "dtype": config.dtype}
+        self.q_a_proj = nn.Linear(config.hidden_size, config.q_lora_rank, **factory)
+        self.q_a_layernorm = _RMSNorm(
+            config.q_lora_rank, config.rms_norm_eps, config.dtype
+        )
+        self.q_b_proj = nn.Linear(
+            config.q_lora_rank, config.num_heads * qk_head_dim, **factory
+        )
+        self.kv_a_proj_with_mqa = nn.Linear(
+            config.hidden_size,
+            config.kv_lora_rank + config.qk_rope_head_dim,
+            **factory,
+        )
+        self.kv_a_layernorm = _RMSNorm(
+            config.kv_lora_rank, config.rms_norm_eps, config.dtype
+        )
+        self.kv_b_proj = nn.Linear(
+            config.kv_lora_rank,
+            config.num_heads * (config.qk_nope_head_dim + config.v_head_dim),
+            **factory,
+        )
+        self.g_proj = nn.Linear(config.hidden_size, config.num_heads, **factory)
+        self.dense = nn.Linear(
+            config.num_heads * config.v_head_dim, config.hidden_size, **factory
+        )
+        inv_frequency = 1.0 / (
+            config.rope_theta
+            ** (
+                torch.arange(0, config.qk_rope_head_dim, 2, dtype=torch.float32)
+                / config.qk_rope_head_dim
+            )
+        )
+        self.register_buffer("inv_frequency", inv_frequency, persistent=False)
+        self.scaling = qk_head_dim**-0.5
+
+    def _apply_interleaved_rope(
+        self, q: Tensor, k: Tensor, positions: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        tokens = q.shape[0]
+        rope_width = self.config.qk_rope_head_dim
+        q = q.reshape(tokens, self.config.num_heads, rope_width // 2, 2)
+        q = q.transpose(-1, -2).reshape(tokens, self.config.num_heads, rope_width)
+        k = k.reshape(tokens, 1, rope_width // 2, 2)
+        k = k.transpose(-1, -2).reshape(tokens, 1, rope_width)
+        frequencies = torch.outer(positions.float(), self.inv_frequency.float())
+        embeddings = torch.cat((frequencies, frequencies), dim=-1)
+        cosine = embeddings.cos().to(q.dtype).unsqueeze(1)
+        sine = embeddings.sin().to(q.dtype).unsqueeze(1)
+        q_rotated = q * cosine + _rotate_half(q) * sine
+        k_rotated = k * cosine + _rotate_half(k) * sine
+        q_pair_interleaved = (
+            q_rotated.reshape(
+                tokens, self.config.num_heads, 2, rope_width // 2
+            )
+            .transpose(-1, -2)
+            .reshape(tokens, self.config.num_heads, rope_width)
+        )
+        k_pair_interleaved = (
+            k_rotated.reshape(tokens, 1, 2, rope_width // 2)
+            .transpose(-1, -2)
+            .reshape(tokens, 1, rope_width)
+        )
+        return (
+            q_pair_interleaved,
+            k_pair_interleaved,
+        )
+
+    def forward(self, hidden: Tensor, attention: PackedAttention) -> Tensor:
+        self._executed_backend = None
+        if hidden.device.type != "cuda" or hidden.dtype is not torch.bfloat16:
+            raise RuntimeError(
+                "MLA training requires CUDA BF16 hidden states, got "
+                f"{hidden.device}/{hidden.dtype}"
+            )
+        try:
+            from xformers.ops import memory_efficient_attention
+            from xformers.ops.fmha import MemoryEfficientAttentionCutlassOp
+            from xformers.ops.fmha.attn_bias import BlockDiagonalCausalMask
+        except Exception as exc:
+            raise RuntimeError(f"failed importing xFormers CUTLASS MLA: {exc}") from exc
+
+        tokens = hidden.shape[0]
+        qk_head_dim = self.config.qk_nope_head_dim + self.config.qk_rope_head_dim
+        q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden)))
+        q = q.view(tokens, self.config.num_heads, qk_head_dim)
+        q_nope, q_rope = q.split(
+            (self.config.qk_nope_head_dim, self.config.qk_rope_head_dim), dim=-1
+        )
+        compressed = self.kv_a_proj_with_mqa(hidden)
+        latent, k_rope = compressed.split(
+            (self.config.kv_lora_rank, self.config.qk_rope_head_dim), dim=-1
+        )
+        kv = self.kv_b_proj(self.kv_a_layernorm(latent)).view(
+            tokens,
+            self.config.num_heads,
+            self.config.qk_nope_head_dim + self.config.v_head_dim,
+        )
+        k_nope, value = kv.split(
+            (self.config.qk_nope_head_dim, self.config.v_head_dim), dim=-1
+        )
+        q_rope, k_rope = self._apply_interleaved_rope(
+            q_rope, k_rope.view(tokens, 1, -1), attention.positions
+        )
+        key = torch.cat(
+            (k_nope, k_rope.expand(-1, self.config.num_heads, -1)), dim=-1
+        )
+        query = torch.cat((q_nope, q_rope), dim=-1)
+        lengths = _packed_lengths(attention)
+        bias = BlockDiagonalCausalMask.from_seqlens(
+            lengths, device=hidden.device
+        )
+        try:
+            output = memory_efficient_attention(
+                query.unsqueeze(0),
+                key.unsqueeze(0),
+                value.unsqueeze(0),
+                attn_bias=bias,
+                p=0.0,
+                scale=self.scaling,
+                op=MemoryEfficientAttentionCutlassOp,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"CUTLASS MLA execution failed: {exc}") from exc
+        expected = (1, tokens, self.config.num_heads, self.config.v_head_dim)
+        if tuple(output.shape) != expected:
+            raise RuntimeError(
+                f"MLA output shape drift: expected {expected}, got {tuple(output.shape)}"
+            )
+        gate = self.g_proj(hidden).float().sigmoid().to(hidden.dtype)
+        output = output.squeeze(0) * gate.unsqueeze(-1)
+        result = self.dense(output.reshape(tokens, -1))
+        self._executed_backend = "cutlass"
+        return result
+
+
+class LingStudentBlock(nn.Module):
+    def __init__(self, config: LingStudentConfig, kind: str) -> None:
+        super().__init__()
+        if kind not in {"KDA", "MLA"}:
+            raise ValueError(f"unsupported student attention kind: {kind!r}")
+        self.kind = kind
+        self.input_layernorm = _RMSNorm(
+            config.hidden_size, config.rms_norm_eps, config.dtype
+        )
+        self.attention = (
+            KDAAttention(config) if kind == "KDA" else MLAAttention(config)
+        )
+        self.post_attention_layernorm = _RMSNorm(
+            config.hidden_size, config.rms_norm_eps, config.dtype
+        )
+        self.shared_expert = _SharedExpert(config)
+
+    def forward(
+        self, hidden: Tensor, attention: PackedAttention
+    ) -> tuple[Tensor, Tensor]:
+        attention_output = self.attention(self.input_layernorm(hidden), attention)
+        attention_residual = hidden + attention_output
+        router_input = self.post_attention_layernorm(attention_residual)
+        block_output = attention_residual + self.shared_expert(router_input)
+        return block_output, router_input
+
+
+class LingStudent(nn.Module):
+    """Router-free, 12-block Ling student with future MoE attachment taps."""
+
+    def __init__(self, config: LingStudentConfig | None = None) -> None:
+        super().__init__()
+        self.config = config if config is not None else LingStudentConfig()
+        self.embedding = nn.Embedding(
+            self.config.vocab_size,
+            self.config.hidden_size,
+            dtype=self.config.dtype,
+        )
+        self.blocks = nn.ModuleList(
+            LingStudentBlock(self.config, kind)
+            for kind in self.config.attention_pattern
+        )
+        self.final_norm = _RMSNorm(
+            self.config.hidden_size, self.config.rms_norm_eps, self.config.dtype
+        )
+        self.lm_head = nn.Linear(
+            self.config.hidden_size,
+            self.config.vocab_size,
+            bias=False,
+            dtype=self.config.dtype,
+        )
+        self.embedding.weight.requires_grad_(False)
+        self.final_norm.weight.requires_grad_(False)
+        self.lm_head.weight.requires_grad_(False)
+        if self.embedding.weight.data_ptr() == self.lm_head.weight.data_ptr():
+            raise RuntimeError("embedding and LM head must have independent storage")
+
+    @property
+    def backend_report(self) -> dict[str, str]:
+        report: dict[str, str] = {}
+        for block_index, block in enumerate(self.blocks, start=1):
+            if block.kind == "KDA":
+                expected_module = KDAAttention
+                expected_backend = "triton"
+                report_key = "kda"
+            elif block.kind == "MLA":
+                expected_module = MLAAttention
+                expected_backend = "cutlass"
+                report_key = "mla"
+            else:
+                raise RuntimeError(
+                    f"student block {block_index} attention kind drift: {block.kind!r}"
+                )
+            if not isinstance(block.attention, expected_module):
+                raise RuntimeError(
+                    f"student block {block_index} {block.kind} attention module drift: "
+                    f"got {type(block.attention).__name__}"
+                )
+            actual_backend = block.attention._executed_backend
+            if actual_backend is None:
+                raise RuntimeError(
+                    f"student block {block_index} {block.kind} backend has not executed"
+                )
+            if actual_backend != expected_backend:
+                raise RuntimeError(
+                    f"student block {block_index} {block.kind} backend drift: "
+                    f"expected {expected_backend!r}, got {actual_backend!r}"
+                )
+            report[report_key] = expected_backend
+        if report != {"kda": "triton", "mla": "cutlass"}:
+            raise RuntimeError(f"student backend coverage drift: {report!r}")
+        return report
+
+    def forward(
+        self,
+        input_ids: Tensor,
+        attention: PackedAttention,
+        *,
+        return_logits: bool = False,
+    ) -> StudentForward:
+        if not isinstance(input_ids, Tensor):
+            raise TypeError(f"input_ids must be a torch.Tensor, got {type(input_ids).__name__}")
+        if input_ids.ndim == 2:
+            if input_ids.shape[0] != 1:
+                raise ValueError(
+                    "packed input_ids may only have a singleton batch dimension, got "
+                    f"{tuple(input_ids.shape)}"
+                )
+            input_ids = input_ids.reshape(-1)
+        elif input_ids.ndim != 1:
+            raise ValueError(
+                f"input_ids must have shape [tokens] or [1,tokens], got {tuple(input_ids.shape)}"
+            )
+        if input_ids.dtype is not torch.int64:
+            raise TypeError(f"input_ids must be int64, got {input_ids.dtype}")
+        validate_packed_attention(attention, int(input_ids.numel()))
+        if input_ids.device != attention.cu_seqlens.device:
+            raise ValueError(
+                "input_ids and packed metadata must share one CUDA device: "
+                f"{input_ids.device} != {attention.cu_seqlens.device}"
+            )
+        if attention.max_seqlen > self.config.max_position_embeddings:
+            raise ValueError(
+                "packed sequence exceeds student context: "
+                f"{attention.max_seqlen} > {self.config.max_position_embeddings}"
+            )
+        validate_training_backends()
+
+        hidden = self.embedding(input_ids)
+        router_inputs: list[Tensor] = []
+        for block_index, block in enumerate(self.blocks, start=1):
+            if self.training:
+                def block_call(
+                    states: Tensor, current_block: LingStudentBlock = block
+                ) -> tuple[Tensor, Tensor]:
+                    return current_block(states, attention)
+
+                hidden, router_input = activation_checkpoint.checkpoint(
+                    block_call, hidden, use_reentrant=False
+                )
+            else:
+                hidden, router_input = block(hidden, attention)
+            if hidden.dtype is not torch.bfloat16 or router_input.dtype is not torch.bfloat16:
+                raise RuntimeError(
+                    f"student block {block_index} dtype drift: "
+                    f"output={hidden.dtype}, router_input={router_input.dtype}"
+                )
+            _assert_finite(
+                hidden, f"student block {block_index} produced non-finite output"
+            )
+            _assert_finite(
+                router_input,
+                f"student block {block_index} produced non-finite router input",
+            )
+            router_inputs.append(router_input)
+
+        final_output = hidden
+        logits = None
+        if return_logits:
+            logits = self.lm_head(self.final_norm(final_output))
+            _assert_finite(logits, "student logits contain non-finite values")
+        return StudentForward(tuple(router_inputs), final_output, logits)
+
+
 __all__ = [
     "ATTENTION_PATTERN",
     "ATTENTION_SOURCES",
     "IndexedSafetensorReader",
+    "KDAAttention",
+    "LingStudent",
+    "LingStudentBlock",
+    "LingStudentConfig",
     "LoadReport",
+    "MLAAttention",
+    "PackedAttention",
     "POST_ATTENTION_SOURCES",
+    "StudentForward",
     "dequantize_block_fp8",
     "load_student_weights",
+    "validate_packed_attention",
+    "validate_training_backends",
 ]
