@@ -34,6 +34,7 @@ from ling_contract import (
     build_host_toolchain_inventory,
     build_installed_distribution_inventory,
     build_runtime_receipt,
+    expected_cuda_toolkit_snapshot,
     load_config,
     validate_runtime_receipt,
 )
@@ -42,6 +43,10 @@ from ling_contract import (
 CONFIG_PATH = Path("configs/ling_router_distillation.json")
 SHARED_PYTHON = Path("/mnt/s8t/scratch-up-llm/playground/.venv/bin/python")
 _HOST_TOOLCHAIN_CONTRACTS: dict[Path, tuple[object, dict[str, dict[str, str]]]] = {}
+_CUDA_TOOLCHAIN_CONTRACTS: dict[
+    Path,
+    tuple[object, dict[str, str], dict[str, dict[str, str]]],
+] = {}
 
 
 def _git(repository: Path, *arguments: str) -> str:
@@ -203,7 +208,7 @@ def _compatible_xformers_snapshot() -> dict[str, object]:
         "runtime_cuda": "13.0",
         "runtime_python": "3.10.16",
         "build_torch": "2.13.0+cu130",
-        "build_cuda": 1301,
+        "build_cuda": 1303,
         "build_python": "3.10.16",
         "extension_loaded": True,
     }
@@ -276,6 +281,7 @@ def _runtime_receipt_fixture(tmp_path: Path):
     )
     xformers_snapshot = _compatible_xformers_snapshot()
     host_compiler_snapshot = _compatible_host_compiler_snapshot(cfg)
+    cuda_toolkit_snapshot = expected_cuda_toolkit_snapshot(cfg)
     receipt = build_runtime_receipt(
         cfg,
         provenance,
@@ -292,6 +298,7 @@ def _runtime_receipt_fixture(tmp_path: Path):
         },
         xformers_abi=xformers_snapshot,
         host_compiler=host_compiler_snapshot,
+        cuda_toolkit=cuda_toolkit_snapshot,
         vllm_patch=patch_receipt,
         runtime=_runtime_snapshot(),
     )
@@ -599,12 +606,65 @@ def test_run_propagates_an_explicit_private_environment_without_global_mutation(
     assert "LING_RUN_ENV_FIXTURE" not in os.environ
 
 
+def test_runtime_nvcc_preflight_compiles_and_links_a_real_kernel_with_gxx15(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = load_config(CONFIG_PATH)
+    toolkit = expected_cuda_toolkit_snapshot(cfg)
+    host_compiler = _host_compiler_snapshot_value(cfg)
+    commands: list[tuple[str, ...]] = []
+
+    def fake_run(
+        command: object,
+        *,
+        cwd: Path,
+        capture: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del capture, env
+        rendered = tuple(str(part) for part in command)  # type: ignore[union-attr]
+        commands.append(rendered)
+        if rendered[0] == str(toolkit.nvcc_path):
+            assert rendered[1:5] == (
+                "-std=c++17",
+                "-ccbin",
+                str(host_compiler.cxx_compiler),
+                "-arch=sm_89",
+            )
+            source = Path(rendered[5])
+            assert source.parent == cwd
+            source_text = source.read_text(encoding="utf-8")
+            assert "#include <cuda_runtime.h>" in source_text
+            assert "__global__" in source_text
+            assert rendered[6] == "-o"
+            executable = Path(rendered[7])
+            executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            executable.chmod(0o755)
+            return subprocess.CompletedProcess(rendered, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            rendered,
+            0,
+            stdout="ling-runtime-cuda133-ok\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(installer, "run", fake_run)
+
+    installer._nvcc_compile_link_smoke(toolkit, host_compiler)
+
+    assert len(commands) == 2
+    assert all("allow-unsupported-compiler" not in part for part in commands[0])
+    assert all("-U_GNU_SOURCE" not in part for part in commands[0])
+
+
 def _cuda_toolkit_fixture(
     tmp_path: Path,
     *,
-    output: str = "Cuda compilation tools, release 13.1, V13.1.115\n",
+    output: str = "Cuda compilation tools, release 13.3, V13.3.73\n",
 ) -> tuple[Path, Path]:
-    toolkit = tmp_path / "cuda-13.1"
+    root = tmp_path / "cuda-root"
+    toolkit = root / "usr/local/cuda-13.3"
     binary_directory = toolkit / "bin"
     binary_directory.mkdir(parents=True)
     nvcc = binary_directory / "nvcc"
@@ -614,6 +674,36 @@ def _cuda_toolkit_fixture(
         encoding="utf-8",
     )
     nvcc.chmod(0o755)
+    sources = root / "sources"
+    sources.mkdir()
+    key_payload = b"fixture NVIDIA signing key\n"
+    key = {
+        "filename": "73CD9B30.pub",
+        "url": (
+            "https://developer.download.nvidia.com/compute/cuda/repos/"
+            "fedora44/x86_64/73CD9B30.pub"
+        ),
+        "sha256": hashlib.sha256(key_payload).hexdigest(),
+        "fingerprint": "129994480ec63d2789bc98e490dfed2f73cd9b30",
+        "rpm_key_id": "90dfed2f73cd9b30",
+    }
+    (sources / key["filename"]).write_bytes(key_payload)
+    rpms: dict[str, dict[str, str]] = {}
+    for index in range(19):
+        name = f"fixture-cuda-{index:02d}"
+        filename = f"fixture-cuda-{index:02d}-13.3.73-1.x86_64.rpm"
+        payload = f"fixture cuda rpm {index:02d}\n".encode("ascii")
+        (sources / filename).write_bytes(payload)
+        rpms[name] = {
+            "filename": filename,
+            "url": (
+                "https://developer.download.nvidia.com/compute/cuda/repos/"
+                f"fedora44/x86_64/{filename}"
+            ),
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+    inventory = build_host_toolchain_inventory(root)
+    _CUDA_TOOLCHAIN_CONTRACTS[root] = (inventory, key, rpms)
     return toolkit, nvcc
 
 
@@ -673,15 +763,26 @@ def _host_compiler_fixture(
 def _config_with_cuda_toolkit(
     toolkit: Path,
     *,
-    version: str = "13.1",
+    version: str = "13.3",
+    nvcc_version: str = "13.3.73",
 ):
     cfg = load_config(CONFIG_PATH)
+    root = toolkit.parents[2]
+    inventory, key, rpms = _CUDA_TOOLCHAIN_CONTRACTS[root]
     return replace(
         cfg,
         runtime=replace(
             cfg.runtime,
             cuda_toolkit_version=version,
+            cuda_nvcc_version=nvcc_version,
+            cuda_toolchain_root=root,
             cuda_toolkit_home=toolkit,
+            cuda_toolchain_inventory_digest=inventory.digest,
+            cuda_toolchain_file_count=inventory.file_count,
+            cuda_toolchain_total_size=inventory.total_size,
+            cuda_toolchain_symlink_count=inventory.symlink_count,
+            cuda_toolchain_signing_key=key,
+            cuda_toolchain_rpms=rpms,
             xformers_cuda_arch_list="8.9",
         ),
     )
@@ -771,11 +872,6 @@ def _reuse_install_fixture(
         _,
         installed_roots,
     ) = _runtime_receipt_fixture(tmp_path)
-    toolkit, _ = _cuda_toolkit_fixture(tmp_path / "toolchain")
-    cfg = replace(
-        cfg,
-        runtime=replace(cfg.runtime, cuda_toolkit_home=toolkit),
-    )
     venv = tmp_path / "venv"
     python = venv / "bin" / "python"
     python.parent.mkdir(parents=True)
@@ -783,15 +879,24 @@ def _reuse_install_fixture(
     installed_inventories = _current_installed_inventories(installed_roots)
     events: list[str] = []
 
+    def environment_preflight(environment: object = None) -> None:
+        assert environment is None
+        events.append("nvcc_env")
+
     def toolkit_preflight(config: object) -> object:
         assert config is cfg
         events.append("toolkit")
-        return object()
+        return expected_cuda_toolkit_snapshot(cfg)
 
     def host_compiler_preflight(config: object) -> object:
         assert config is cfg
         events.append("host_compiler")
         return _host_compiler_snapshot_value(cfg)
+
+    def nvcc_smoke(toolkit: object, host_compiler: object) -> None:
+        assert toolkit == expected_cuda_toolkit_snapshot(cfg)
+        assert host_compiler == _host_compiler_snapshot_value(cfg)
+        events.append("nvcc_smoke")
 
     def patch_preflight(*args: object, **kwargs: object) -> dict[str, object]:
         del args, kwargs
@@ -808,8 +913,14 @@ def _reuse_install_fixture(
         }
 
     monkeypatch.setattr(installer, "load_config", lambda _: cfg)
+    monkeypatch.setattr(
+        installer,
+        "validate_nvcc_build_environment",
+        environment_preflight,
+    )
     monkeypatch.setattr(installer, "validate_cuda_toolkit", toolkit_preflight)
     monkeypatch.setattr(installer, "validate_host_compiler", host_compiler_preflight)
+    monkeypatch.setattr(installer, "_nvcc_compile_link_smoke", nvcc_smoke)
     monkeypatch.setattr(installer, "_patch_preflight", patch_preflight)
     monkeypatch.setattr(installer, "active_torch_snapshot", torch_preflight)
     monkeypatch.setattr(installer, "build_provenance", lambda _: provenance)
@@ -902,7 +1013,12 @@ def _idempotent_install_fixture(
         return subprocess.CompletedProcess(rendered, 0, stdout="", stderr="")
 
     monkeypatch.setattr(installer, "load_config", lambda _: cfg)
-    monkeypatch.setattr(installer, "validate_cuda_toolkit", lambda _: object())
+    monkeypatch.setattr(
+        installer,
+        "validate_cuda_toolkit",
+        lambda _: expected_cuda_toolkit_snapshot(cfg),
+    )
+    monkeypatch.setattr(installer, "_nvcc_compile_link_smoke", lambda *a: None)
     monkeypatch.setattr(
         installer,
         "active_torch_snapshot",
@@ -964,10 +1080,21 @@ def test_cuda_toolkit_preflight_executes_the_pinned_nvcc_and_records_snapshot(
     snapshot = installer.validate_cuda_toolkit(cfg)
 
     assert snapshot == installer.CudaToolkitSnapshot(
+        toolchain_root=toolkit.parents[2],
         cuda_toolkit_home=toolkit,
         nvcc_path=nvcc,
-        release="13.1",
-        version="13.1.115",
+        release="13.3",
+        version="13.3.73",
+        inventory_digest=cfg.runtime.cuda_toolchain_inventory_digest,
+        inventory_file_count=cfg.runtime.cuda_toolchain_file_count,
+        inventory_total_size=cfg.runtime.cuda_toolchain_total_size,
+        inventory_symlink_count=cfg.runtime.cuda_toolchain_symlink_count,
+        signing_key_sha256=cfg.runtime.cuda_toolchain_signing_key["sha256"],
+        signing_fingerprint="129994480ec63d2789bc98e490dfed2f73cd9b30",
+        source_rpm_sha256={
+            record["filename"]: record["sha256"]
+            for record in cfg.runtime.cuda_toolchain_rpms.values()
+        },
     )
     with pytest.raises(FrozenInstanceError):
         snapshot.release = "13.0"  # type: ignore[misc]
@@ -1049,8 +1176,8 @@ def test_host_compiler_preflight_rejects_unsafe_pinned_paths(
 @pytest.mark.parametrize(
     ("output", "message"),
     (
-        ("Cuda compilation tools, release 13.0, V13.0.115\n", "version drift"),
-        ("Cuda compilation tools, release 13.1, V13.2.115\n", "version drift"),
+        ("Cuda compilation tools, release 13.1, V13.1.115\n", "version drift"),
+        ("Cuda compilation tools, release 13.3, V13.3.72\n", "version drift"),
         ("nvcc fixture without version metadata\n", "malformed"),
     ),
 )
@@ -1077,7 +1204,7 @@ def test_cuda_toolkit_preflight_rejects_unsafe_pinned_paths(
     toolkit, nvcc = _cuda_toolkit_fixture(tmp_path)
     configured_home = toolkit
     if unsafe_kind == "relative_home":
-        configured_home = Path("relative/cuda-13.1")
+        configured_home = Path("relative/cuda-13.3")
     elif unsafe_kind == "home_symlink":
         configured_home = tmp_path / "cuda-link"
         configured_home.symlink_to(toolkit, target_is_directory=True)
@@ -1091,9 +1218,13 @@ def test_cuda_toolkit_preflight_rejects_unsafe_pinned_paths(
         nvcc.chmod(0o644)
     else:
         raise AssertionError(f"unknown unsafe kind: {unsafe_kind}")
-    cfg = _config_with_cuda_toolkit(configured_home)
+    cfg = _config_with_cuda_toolkit(toolkit)
+    cfg = replace(
+        cfg,
+        runtime=replace(cfg.runtime, cuda_toolkit_home=configured_home),
+    )
 
-    with pytest.raises(RuntimeError, match="CUDA toolkit|nvcc"):
+    with pytest.raises(RuntimeError, match="CUDA tool(?:kit|chain)|nvcc"):
         installer.validate_cuda_toolkit(cfg)
 
 
@@ -1143,7 +1274,7 @@ def test_install_preflights_cuda_toolkit_before_download_or_pip_mutation(
     monkeypatch.setattr(installer, "download_verified", unexpected_download)
     monkeypatch.setattr(installer, "run", unexpected_run)
 
-    with pytest.raises(RuntimeError, match="CUDA toolkit"):
+    with pytest.raises(RuntimeError, match="CUDA tool(?:kit|chain)"):
         install_runtime(venv, source, rebuild_xformers=True)
 
     assert mutations == []
@@ -1363,8 +1494,10 @@ def test_invalid_reused_xformers_fails_before_download_or_pip_mutation(
         install_runtime(venv, repository, rebuild_xformers=False)
 
     assert events == [
-        "toolkit",
+        "nvcc_env",
         "host_compiler",
+        "toolkit",
+        "nvcc_smoke",
         "patch",
         "active_torch",
         "reuse_receipt",
@@ -1386,7 +1519,7 @@ def test_valid_reused_xformers_is_preflighted_once_and_never_rebuilt(
         _,
         events,
     ) = _reuse_install_fixture(tmp_path, monkeypatch)
-    assert xformers_snapshot["build_cuda"] == 1301
+    assert xformers_snapshot["build_cuda"] == 1303
     original_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     patch_receipt = original_receipt["payload"]["vllm_patch"]
     load_existing = installer._load_existing_xformers_receipt
@@ -1439,9 +1572,11 @@ def test_valid_reused_xformers_is_preflighted_once_and_never_rebuilt(
 
     install_runtime(venv, repository, rebuild_xformers=False)
 
-    assert events[:5] == [
-        "toolkit",
+    assert events[:7] == [
+        "nvcc_env",
         "host_compiler",
+        "toolkit",
+        "nvcc_smoke",
         "patch",
         "active_torch",
         "reuse_receipt",
@@ -1450,7 +1585,7 @@ def test_valid_reused_xformers_is_preflighted_once_and_never_rebuilt(
     assert all("uninstall" not in command for command in commands)
     assert all("xformers" not in command for command in commands)
     updated_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    assert updated_receipt["payload"]["xformers_abi"]["build_cuda"] == 1301
+    assert updated_receipt["payload"]["xformers_abi"]["build_cuda"] == 1303
 
 
 def test_install_runtime_real_second_invocation_does_not_reapply_patch(
@@ -1540,12 +1675,23 @@ def test_xformers_source_build_receives_only_the_pinned_toolchain_overrides(
     toolkit, _ = _cuda_toolkit_fixture(tmp_path)
     c_compiler, cxx_compiler = _host_compiler_fixture(tmp_path / "host")
     cfg = _config_with_host_compiler(c_compiler, cxx_compiler)
+    cuda_runtime = _config_with_cuda_toolkit(toolkit).runtime
     cfg = replace(
         cfg,
         runtime=replace(
             cfg.runtime,
-            cuda_toolkit_home=toolkit,
-            cuda_toolkit_version="13.1",
+            cuda_toolkit_version=cuda_runtime.cuda_toolkit_version,
+            cuda_nvcc_version=cuda_runtime.cuda_nvcc_version,
+            cuda_toolchain_root=cuda_runtime.cuda_toolchain_root,
+            cuda_toolkit_home=cuda_runtime.cuda_toolkit_home,
+            cuda_toolchain_inventory_digest=(
+                cuda_runtime.cuda_toolchain_inventory_digest
+            ),
+            cuda_toolchain_file_count=cuda_runtime.cuda_toolchain_file_count,
+            cuda_toolchain_total_size=cuda_runtime.cuda_toolchain_total_size,
+            cuda_toolchain_symlink_count=cuda_runtime.cuda_toolchain_symlink_count,
+            cuda_toolchain_signing_key=cuda_runtime.cuda_toolchain_signing_key,
+            cuda_toolchain_rpms=cuda_runtime.cuda_toolchain_rpms,
         ),
     )
     toolkit_snapshot = installer.validate_cuda_toolkit(cfg)
@@ -1591,6 +1737,7 @@ def test_xformers_source_build_receives_only_the_pinned_toolchain_overrides(
     assert build_env == {
         **inherited,
         "CUDA_HOME": str(toolkit),
+        "PATH": str(toolkit / "bin") + os.pathsep + inherited["PATH"],
         "CC": str(c_compiler),
         "CXX": str(cxx_compiler),
         "TORCH_CUDA_ARCH_LIST": "8.9",
@@ -1702,7 +1849,7 @@ def test_xformers_abi_snapshot_accepts_an_active_runtime_build() -> None:
         "runtime_cuda": "13.0",
         "runtime_python": "3.10.16",
         "build_torch": "2.13.0+cu130",
-        "build_cuda": 1301,
+        "build_cuda": 1303,
         "build_python": "3.10.16",
         "extension_loaded": True,
     }
@@ -1742,10 +1889,15 @@ def test_runtime_receipt_validates_its_digest_and_current_build_state(
         provenance=provenance,
         xformers_snapshot=xformers_snapshot,
         installed_inventories=_current_installed_inventories(installed_roots),
+        cuda_toolkit=expected_cuda_toolkit_snapshot(cfg),
     )
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert receipt["payload"]["host_compiler"] == _compatible_host_compiler_snapshot(
         cfg
+    )
+    assert receipt["payload"]["cuda_toolkit"]["version"] == "13.3.73"
+    assert receipt["payload"]["cuda_toolkit"]["inventory_digest"] == (
+        cfg.runtime.cuda_toolchain_inventory_digest
     )
     assert receipt["digest"] == _canonical_digest(
         {
@@ -1770,6 +1922,8 @@ def test_runtime_receipt_validates_its_digest_and_current_build_state(
         "current_abi",
         "runtime_bool_type",
         "host_compiler",
+        "cuda_toolkit_receipt",
+        "cuda_toolkit_current",
         "vllm_postimage",
         "current_vllm_file",
         "vllm_head",
@@ -1822,6 +1976,10 @@ def test_runtime_receipt_or_current_state_drift_is_fatal(
         receipt["payload"]["runtime"]["cuda_available"] = 1
     elif drift == "host_compiler":
         receipt["payload"]["host_compiler"]["cxx_version"] = "16.1.1"
+    elif drift == "cuda_toolkit_receipt":
+        receipt["payload"]["cuda_toolkit"]["version"] = "13.1.115"
+    elif drift == "cuda_toolkit_current":
+        pass
     elif drift == "vllm_postimage":
         receipt["payload"]["vllm_patch"]["postimage_sha256"][
             "target.txt"
@@ -1856,14 +2014,18 @@ def test_runtime_receipt_or_current_state_drift_is_fatal(
 
     with pytest.raises(
         RuntimeError,
-        match="runtime receipt|xFormers|vLLM|FLA|host compiler",
+        match="runtime receipt|xFormers|vLLM|FLA|host compiler|CUDA",
     ):
+        current_cuda = expected_cuda_toolkit_snapshot(cfg)
+        if drift == "cuda_toolkit_current":
+            current_cuda = replace(current_cuda, version="13.1.115")
         validate_runtime_receipt(
             cfg,
             receipt_path,
             provenance=provenance,
             xformers_snapshot=xformers_snapshot,
             installed_inventories=_current_installed_inventories(installed_roots),
+            cuda_toolkit=current_cuda,
         )
 
 

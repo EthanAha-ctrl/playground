@@ -6,7 +6,7 @@
 
 **Architecture:** The student retains Ling KDA/MLA attention, parameterized norms, and shared FFNs while omitting all routers and routed experts. Phase 1 performs two online short-corpus epochs, Phase 2 materializes complete long trajectories plus immutable eval oracles in native BF16 Parquet, and Phase 3 trains teacher-free from those artifacts. Every runtime, tensor, cursor, and publication boundary is validated and errors terminate the run.
 
-**Tech Stack:** Python 3.10.16, PyTorch 2.13.0+cu130, Triton 3.7.1, fla-core 0.5.1, source-built xFormers 0.0.35, vLLM ba1cdcfcf05f581d1f58cc911644fed62317c8c6, FlashInfer 0.6.16.post4, safetensors 0.8.0, PyArrow 24.0.0, TensorBoard 2.20.0, pytest.
+**Tech Stack:** Python 3.10.16, PyTorch 2.13.0+cu130, pinned rootless CUDA toolkit 13.3.73, rootless GCC/G++ 15.3.1, Triton 3.7.1, fla-core 0.5.1, source-built xFormers 0.0.35, vLLM ba1cdcfcf05f581d1f58cc911644fed62317c8c6, FlashInfer 0.6.16.post4, safetensors 0.8.0, PyArrow 24.0.0, TensorBoard 2.20.0, pytest.
 
 ## Global Constraints
 
@@ -29,6 +29,7 @@
 - configs/ling_router_distillation.json: one resolved production contract and tunable resource limits.
 - ling_contract.py: typed configuration, exact constants, provenance hashing, and runtime preflight.
 - install_ling_runtime.py: destructive in-place dependency/runtime installation requested by the user, source-build checks, and vLLM patch application.
+- install_ling_cuda_toolkit.py: exact NVIDIA Fedora 44 key/RPM verification, safe rootless extraction, real nvcc smoke, and atomic CUDA 13.3.73 publication.
 - patches/vllm_bailing_moe_v3_taps.patch: reproducible 13-slot Ling extraction patch against the pinned vLLM source.
 - ling_student.py: FP8 checkpoint reader, dequantizer, KDA/MLA/shared-FFN student, initialization, and frozen vocabulary/final norm.
 - ling_loss.py: masked 13-way FP32 MSE/cosine alignment and metrics.
@@ -66,6 +67,8 @@
 - Produces: build_host_toolchain_inventory(root: Path) -> HostToolchainInventory
 - Produces: bootstrap_host_compiler(config: LingConfig) -> HostCompilerSnapshot
 - Produces: validate_host_compiler(config: LingConfig) -> HostCompilerSnapshot
+- Produces: bootstrap_cuda_toolkit(config: LingConfig) -> CudaToolkitSnapshot
+- Produces: validate_cuda_toolkit(config: LingConfig) -> CudaToolkitSnapshot
 - Produces: validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport
 - Produces: install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
 
@@ -140,16 +143,20 @@ The config carries: two epochs; 8,192 short tokens; 131,072 max context; 131,072
         "safetensors": "0.8.0",
     }
 
-The host compiler bootstrap downloads the two exact Fedora `gcc15-15.3.1-1.fc44` RPMs from pinned Koji HTTPS URLs, checks their SHA256 hashes and full Fedora signing fingerprint with `rpmkeys -Kv`, extracts them with `rpm2cpio` and `cpio` into a temporary root without dnf/sudo, retains the source RPMs, runs an ordinary C++ compile/execute smoke, then atomically publishes `/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1`. Existing installation reuse recomputes the deterministic full-tree inventory and fails on any drift. The inventory digest binds every regular file's relative path, size and SHA256 plus every safe relative symlink's path and target; config and receipts retain its digest/count/total-size/symlink-count summary and both source RPM hashes. The runtime installer passes the rootless `gcc-15`/`g++-15` paths as exact `CC`/`CXX` overrides. Its compiler preflight runs before every download, pip install, or uninstall and rejects inventory, source, executable, version, or supported-major drift. Compiler acceptance alone makes no claim that a separately selected CUDA toolkit compiles against the host OS headers; that remains an independent fatal smoke gate. Presence of either nvcc-recognized injection variable `NVCC_PREPEND_FLAGS` or `NVCC_APPEND_FLAGS` is fatal before mutation, including an empty or apparently harmless value; the installer never unsets or sanitizes them. The compiler snapshot is bound into config provenance and the atomic runtime receipt, and reuse revalidates the same snapshot before mutation. The runtime installer downloads the exact FLA wheel, verifies SHA256 before installation, rebuilds xFormers 0.0.35 from signed release commit 03b91d7 against the active Torch/CUDA, validates the resolved full commit before building, applies the pinned vLLM patch only when the source SHA/anchor matches, and records wheel/source hashes. Any subprocess nonzero exit, compiler drift, hash mismatch, current-wheel ABI mismatch, or dirty unexpected vLLM file raises.
+The host compiler bootstrap downloads the two exact Fedora `gcc15-15.3.1-1.fc44` RPMs from pinned Koji HTTPS URLs, checks their SHA256 hashes and full Fedora signing fingerprint with `rpmkeys -Kv`, extracts them with `rpm2cpio` and `cpio` into a temporary root without dnf/sudo, retains the source RPMs, runs an ordinary C++ compile/execute smoke, then atomically publishes `/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1`. Existing installation reuse recomputes the deterministic full-tree inventory and fails on any drift. The inventory digest binds every regular file's relative path, size and SHA256 plus every safe relative symlink's path and target; config and receipts retain its digest/count/total-size/symlink-count summary and both source RPM hashes.
+
+CUDA 13.1 is rejected because its headers conflict with Fedora 44/glibc 2.43 `rsqrt`/`rsqrtf` declarations during a real nvcc compile. The CUDA bootstrap downloads the exact NVIDIA Fedora 44 `73CD9B30.pub` plus 19 minimal CUDA 13.3.73 RPMs, verifies every SHA256, imports the exact key into an isolated temporary rpmdb, checks the full fingerprint, each RPM signature/digest, and embedded key ID, validates cpio paths, extracts into a staged root, retains every source, requires the canonical full-tree inventory, then compiles/links a C++17 `sm_89` CUDA kernel with the pinned `g++-15` before atomic publication at `/mnt/s8t/scratch-up-llm/playground/cache/toolchains/cuda-13.3.73`. Existing CUDA roots are read-only exact-reuse candidates; drift is fatal and never triggers repair or fallback.
+
+The runtime installer rejects `NVCC_PREPEND_FLAGS`/`NVCC_APPEND_FLAGS`, validates the full GCC and CUDA snapshots, and runs the same real CUDA header/kernel compile+link before every download, pip install, uninstall, or temporary vLLM mutation. xFormers receives exact `CUDA_HOME`, CUDA-bin-prefixed `PATH`, `CC`, and `CXX`; header hacks, `-U_GNU_SOURCE`, and unsupported-compiler flags are forbidden. Torch keeps runtime snapshot `cu130`/`13.0`, the build toolkit is 13.3, and the same-major xFormers ABI receipt is exactly `build_cuda=1303`. Both toolchain snapshots and all source hashes are bound into config provenance, the atomic runtime receipt, and reuse validation. The runtime installer downloads the exact FLA wheel, verifies SHA256 before installation, rebuilds xFormers 0.0.35 from signed release commit 03b91d7 against the active Torch/CUDA, validates the resolved full commit before building, applies the pinned vLLM patch only when the source SHA/anchor matches, and records wheel/source hashes. Any subprocess nonzero exit, toolchain drift, hash mismatch, current-wheel ABI mismatch, or dirty unexpected vLLM file raises.
 
 - [ ] **Step 5: Run contract/installer tests**
 
-    Run: .venv/bin/python -m pytest tests/test_ling_contract.py tests/test_install_ling_host_compiler.py tests/test_install_ling_runtime.py -q
+    Run: .venv/bin/python -m pytest tests/test_ling_contract.py tests/test_install_ling_host_compiler.py tests/test_install_ling_cuda_toolkit.py tests/test_install_ling_runtime.py -q
     Expected: PASS
 
 - [ ] **Step 6: Commit**
 
-    git add ling_contract.py install_ling_host_compiler.py install_ling_runtime.py configs/ling_router_distillation.json pyproject.toml tests/test_ling_contract.py tests/test_install_ling_host_compiler.py tests/test_install_ling_runtime.py
+    git add ling_contract.py install_ling_host_compiler.py install_ling_cuda_toolkit.py install_ling_runtime.py configs/ling_router_distillation.json pyproject.toml tests/test_ling_contract.py tests/test_install_ling_host_compiler.py tests/test_install_ling_cuda_toolkit.py tests/test_install_ling_runtime.py
     git commit -m "feat: define strict Ling runtime contract"
 
 ---

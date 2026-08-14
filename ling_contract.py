@@ -100,7 +100,15 @@ class RuntimeContract:
     torch: str
     torch_cuda: str
     cuda_toolkit_version: str
+    cuda_nvcc_version: str
+    cuda_toolchain_root: Path
     cuda_toolkit_home: Path
+    cuda_toolchain_inventory_digest: str
+    cuda_toolchain_file_count: int
+    cuda_toolchain_total_size: int
+    cuda_toolchain_symlink_count: int
+    cuda_toolchain_signing_key: Mapping[str, str]
+    cuda_toolchain_rpms: Mapping[str, Mapping[str, str]]
     host_toolchain_root: Path
     host_c_compiler: Path
     host_cxx_compiler: Path
@@ -243,6 +251,25 @@ class HostCompilerSnapshot:
 
 
 @dataclass(frozen=True)
+class CudaToolkitSnapshot:
+    toolchain_root: Path
+    cuda_toolkit_home: Path
+    nvcc_path: Path
+    release: str
+    version: str
+    inventory_digest: str
+    inventory_file_count: int
+    inventory_total_size: int
+    inventory_symlink_count: int
+    signing_key_sha256: str
+    signing_fingerprint: str
+    source_rpm_sha256: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "source_rpm_sha256", _freeze(self.source_rpm_sha256))
+
+
+@dataclass(frozen=True)
 class HostToolchainFile:
     path: str
     size: int
@@ -317,6 +344,40 @@ _TEACHER_SHARDS = tuple(
 _TEACHER_FILES = frozenset((*_TEACHER_METADATA_FILES, *_TEACHER_SHARDS))
 
 
+_CUDA_REPOSITORY_BASE = (
+    "https://developer.download.nvidia.com/compute/cuda/repos/fedora44/x86_64/"
+)
+_CUDA_RPM_SPECS = (
+    ("cccl-13-3", "cccl-13-3-13.3.3.4.1-1.x86_64.rpm", "0df9394fb732843df3591da2ff5dd63f2a55ebc2894166d01d6be06c5ccfb362"),
+    ("cuda-compiler-13-3", "cuda-compiler-13-3-13.3.1-1.x86_64.rpm", "1be93af1bbb6f21bc276ba7c559e9036fd5eeb302742c9684cf67cf01e776407"),
+    ("cuda-crt-13-3", "cuda-crt-13-3-13.3.73-1.x86_64.rpm", "1952c8f88e3db2637f026821fee509d154f521e190375062b4b9a436fd45081b"),
+    ("cuda-ctadvisor-13-3", "cuda-ctadvisor-13-3-13.3.33-1.x86_64.rpm", "195fa1d54fc28654afd517c336943b2c85a4eb017005e7006415f49a13c3f478"),
+    ("cuda-cudart-13-3", "cuda-cudart-13-3-13.3.29-1.x86_64.rpm", "97f82e2dc23f0d302f165d5dd3cca9344caa0ba4dbb8ecf26a58dfefdfe02fbb"),
+    ("cuda-cudart-devel-13-3", "cuda-cudart-devel-13-3-13.3.29-1.x86_64.rpm", "5c2b5db3ed1eb67488b670233b64cd1828e52670b92d9180ed7186066f5b07d8"),
+    ("cuda-culibos-devel-13-3", "cuda-culibos-devel-13-3-13.3.33-1.x86_64.rpm", "5346a47139021abfc41df7dc972efe25ae15b7046166bc5c6e9dabb58ee67cea"),
+    ("cuda-cuobjdump-13-3", "cuda-cuobjdump-13-3-13.3.73-1.x86_64.rpm", "f9afb3fdbd1a181fb51e1c229bb66c6d993d51c71609b2f10d2c36c994d0286f"),
+    ("cuda-cuxxfilt-13-3", "cuda-cuxxfilt-13-3-13.3.29-1.x86_64.rpm", "f729bd7b13d12afec9b0b99c3c93b11661ef49f12f377e035df35946520caf7a"),
+    ("cuda-minimal-build-13-3", "cuda-minimal-build-13-3-13.3.1-1.x86_64.rpm", "35f1f1fc70dce2e36e72f7cd3da9e3eccae9d2454159fdd806da0759d1572bfb"),
+    ("cuda-nvcc-13-3", "cuda-nvcc-13-3-13.3.73-1.x86_64.rpm", "7ed9896f0d92b0f7bf1c2ab5838e67642f0e8031e46a4b618b5007b43d38446e"),
+    ("cuda-nvprune-13-3", "cuda-nvprune-13-3-13.3.29-1.x86_64.rpm", "dc7764ab99bde14cba2cfdd443020f21ede76739ce17b7c960171d5bee647a3f"),
+    ("cuda-profiler-api-13-3", "cuda-profiler-api-13-3-13.3.27-1.x86_64.rpm", "aa5fe4f55ff4df24707de206b4235b29ae9a862f29ee8f57abf67e9bb51deba6"),
+    ("cuda-tileiras-13-3", "cuda-tileiras-13-3-13.3.36-1.x86_64.rpm", "618c2170859f0ec6917e046039e0cd5d876be1e0522a822223cfebbac66a7c1c"),
+    ("cuda-toolkit-13-3-config-common", "cuda-toolkit-13-3-config-common-13.3.29-1.noarch.rpm", "04322651f65094352d3097e93d065319c215e086252a8a4522fcb356e1f04e75"),
+    ("cuda-toolkit-13-config-common", "cuda-toolkit-13-config-common-13.3.29-1.noarch.rpm", "082ab83410b172d2ded20f6be12783ccc0cad13e9e3dc80f075f52fd3e74ab58"),
+    ("cuda-toolkit-config-common", "cuda-toolkit-config-common-13.3.29-1.noarch.rpm", "dd5dcba8554d72d65fe9f7099bd2d5fe966e5d1ab6c30d7022bd0ce8a74c56b9"),
+    ("libnvptxcompiler-13-3", "libnvptxcompiler-13-3-13.3.73-1.x86_64.rpm", "e545a14ae9b65450cb2936957907236d968d42a89f61a95b774f013848c0641a"),
+    ("libnvvm-13-3", "libnvvm-13-3-13.3.73-1.x86_64.rpm", "da0c1cb9ffabf37ceb476ea7b1d004c23c6c6fcd241226c1c35a63307f84c183"),
+)
+_CUDA_TOOLCHAIN_RPMS = {
+    key: {
+        "filename": filename,
+        "url": _CUDA_REPOSITORY_BASE + filename,
+        "sha256": sha256,
+    }
+    for key, filename, sha256 in _CUDA_RPM_SPECS
+}
+
+
 _CANONICAL_PAYLOAD: dict[str, object] = {
     "teacher": {
         "path": "/mnt/s8t/lm_studio/models/Ling-3.0-tiny-fp8",
@@ -383,8 +444,22 @@ _CANONICAL_PAYLOAD: dict[str, object] = {
         "python": "3.10.16",
         "torch": "2.13.0+cu130",
         "torch_cuda": "13.0",
-        "cuda_toolkit_version": "13.1",
-        "cuda_toolkit_home": "/usr/local/cuda-13.1",
+        "cuda_toolkit_version": "13.3",
+        "cuda_nvcc_version": "13.3.73",
+        "cuda_toolchain_root": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/cuda-13.3.73",
+        "cuda_toolkit_home": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/cuda-13.3.73/usr/local/cuda-13.3",
+        "cuda_toolchain_inventory_digest": "0d19581c67cc4f299db155f9304e46cad40690a362a17e0581a0cc7dbeb6c36d",
+        "cuda_toolchain_file_count": 2195,
+        "cuda_toolchain_total_size": 653163382,
+        "cuda_toolchain_symlink_count": 6,
+        "cuda_toolchain_signing_key": {
+            "filename": "73CD9B30.pub",
+            "url": _CUDA_REPOSITORY_BASE + "73CD9B30.pub",
+            "sha256": "9221458f62030a18d5a28eecf44496016ff9c11548492ac2ce428f75c7513cab",
+            "fingerprint": "129994480ec63d2789bc98e490dfed2f73cd9b30",
+            "rpm_key_id": "90dfed2f73cd9b30",
+        },
+        "cuda_toolchain_rpms": _CUDA_TOOLCHAIN_RPMS,
         "host_toolchain_root": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1",
         "host_c_compiler": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1/usr/bin/gcc-15",
         "host_cxx_compiler": "/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1/usr/bin/g++-15",
@@ -586,7 +661,17 @@ def load_config(path: Path) -> LingConfig:
         runtime=RuntimeContract(
             **{
                 **runtime,
+                "cuda_toolchain_root": Path(runtime["cuda_toolchain_root"]),
                 "cuda_toolkit_home": Path(runtime["cuda_toolkit_home"]),
+                "cuda_toolchain_signing_key": MappingProxyType(
+                    dict(runtime["cuda_toolchain_signing_key"])
+                ),
+                "cuda_toolchain_rpms": MappingProxyType(
+                    {
+                        str(name): MappingProxyType(dict(rpm))
+                        for name, rpm in runtime["cuda_toolchain_rpms"].items()
+                    }
+                ),
                 "host_toolchain_root": Path(runtime["host_toolchain_root"]),
                 "host_c_compiler": Path(runtime["host_c_compiler"]),
                 "host_cxx_compiler": Path(runtime["host_cxx_compiler"]),
@@ -659,11 +744,15 @@ def _required_file_sha256(path: Path, label: str) -> str:
     return digest.hexdigest()
 
 
-def build_host_toolchain_inventory(root: Path) -> HostToolchainInventory:
+def build_toolchain_inventory(
+    root: Path,
+    *,
+    label: str,
+) -> HostToolchainInventory:
     if not root.is_absolute():
-        raise RuntimeError(f"host toolchain root must be absolute: {root}")
+        raise RuntimeError(f"{label} root must be absolute: {root}")
     if root.is_symlink() or not root.is_dir():
-        raise RuntimeError(f"host toolchain root is missing or unsafe: {root}")
+        raise RuntimeError(f"{label} root is missing or unsafe: {root}")
     resolved_root = root.resolve(strict=True)
     files: list[HostToolchainFile] = []
     symlinks: list[HostToolchainSymlink] = []
@@ -673,7 +762,7 @@ def build_host_toolchain_inventory(root: Path) -> HostToolchainInventory:
             entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
         except OSError as error:
             raise RuntimeError(
-                f"failed to enumerate host toolchain directory {directory}: {error}"
+                f"failed to enumerate {label} directory {directory}: {error}"
             ) from error
         for entry in entries:
             candidate = Path(entry.path)
@@ -682,25 +771,25 @@ def build_host_toolchain_inventory(root: Path) -> HostToolchainInventory:
                 mode = entry.stat(follow_symlinks=False).st_mode
             except OSError as error:
                 raise RuntimeError(
-                    f"failed to inspect host toolchain entry {candidate}: {error}"
+                    f"failed to inspect {label} entry {candidate}: {error}"
                 ) from error
             if stat.S_ISLNK(mode):
                 try:
                     target = os.readlink(candidate)
                 except OSError as error:
                     raise RuntimeError(
-                        f"failed to read host toolchain symlink {candidate}: {error}"
+                        f"failed to read {label} symlink {candidate}: {error}"
                     ) from error
                 if not target or Path(target).is_absolute():
                     raise RuntimeError(
-                        f"host toolchain symlink target is unsafe: {relative} -> {target!r}"
+                        f"{label} symlink target is unsafe: {relative} -> {target!r}"
                     )
                 try:
                     resolved_target = candidate.resolve(strict=True)
                     resolved_target.relative_to(resolved_root)
                 except (OSError, RuntimeError, ValueError) as error:
                     raise RuntimeError(
-                        f"host toolchain symlink is broken or escaping: "
+                        f"{label} symlink is broken or escaping: "
                         f"{relative} -> {target!r}"
                     ) from error
                 symlinks.append(HostToolchainSymlink(path=relative, target=target))
@@ -710,14 +799,14 @@ def build_host_toolchain_inventory(root: Path) -> HostToolchainInventory:
                 continue
             if not stat.S_ISREG(mode):
                 raise RuntimeError(
-                    f"host toolchain contains unsupported file type: {candidate}"
+                    f"{label} contains unsupported file type: {candidate}"
                 )
             size = entry.stat(follow_symlinks=False).st_size
             files.append(
                 HostToolchainFile(
                     path=relative,
                     size=size,
-                    sha256=_required_file_sha256(candidate, "host toolchain file"),
+                    sha256=_required_file_sha256(candidate, f"{label} file"),
                 )
             )
 
@@ -725,7 +814,7 @@ def build_host_toolchain_inventory(root: Path) -> HostToolchainInventory:
     files.sort(key=lambda record: record.path)
     symlinks.sort(key=lambda record: record.path)
     if not files:
-        raise RuntimeError(f"host toolchain has no regular files: {root}")
+        raise RuntimeError(f"{label} has no regular files: {root}")
     payload = {
         "files": [
             {"path": record.path, "size": record.size, "sha256": record.sha256}
@@ -743,6 +832,14 @@ def build_host_toolchain_inventory(root: Path) -> HostToolchainInventory:
         total_size=sum(record.size for record in files),
         symlink_count=len(symlinks),
     )
+
+
+def build_host_toolchain_inventory(root: Path) -> HostToolchainInventory:
+    return build_toolchain_inventory(root, label="host toolchain")
+
+
+def build_cuda_toolchain_inventory(root: Path) -> HostToolchainInventory:
+    return build_toolchain_inventory(root, label="CUDA toolchain")
 
 
 def build_installed_distribution_inventory(
@@ -937,6 +1034,9 @@ def build_provenance(config: LingConfig) -> Provenance:
         "host_compiler_snapshot": _jsonable(
             expected_host_compiler_snapshot(config)
         ),
+        "cuda_toolkit_snapshot": _jsonable(
+            expected_cuda_toolkit_snapshot(config)
+        ),
     }
     return Provenance(payload=payload, digest=_canonical_digest(payload))
 
@@ -958,6 +1058,27 @@ def expected_host_compiler_snapshot(config: LingConfig) -> HostCompilerSnapshot:
         inventory_total_size=config.runtime.host_toolchain_total_size,
         inventory_symlink_count=config.runtime.host_toolchain_symlink_count,
         source_rpm_sha256=source_rpm_sha256,
+    )
+
+
+def expected_cuda_toolkit_snapshot(config: LingConfig) -> CudaToolkitSnapshot:
+    key = config.runtime.cuda_toolchain_signing_key
+    return CudaToolkitSnapshot(
+        toolchain_root=config.runtime.cuda_toolchain_root,
+        cuda_toolkit_home=config.runtime.cuda_toolkit_home,
+        nvcc_path=config.runtime.cuda_toolkit_home / "bin/nvcc",
+        release=config.runtime.cuda_toolkit_version,
+        version=config.runtime.cuda_nvcc_version,
+        inventory_digest=config.runtime.cuda_toolchain_inventory_digest,
+        inventory_file_count=config.runtime.cuda_toolchain_file_count,
+        inventory_total_size=config.runtime.cuda_toolchain_total_size,
+        inventory_symlink_count=config.runtime.cuda_toolchain_symlink_count,
+        signing_key_sha256=key["sha256"],
+        signing_fingerprint=key["fingerprint"],
+        source_rpm_sha256={
+            rpm["filename"]: rpm["sha256"]
+            for rpm in config.runtime.cuda_toolchain_rpms.values()
+        },
     )
 
 
@@ -1072,6 +1193,138 @@ def validate_host_compiler(config: LingConfig) -> HostCompilerSnapshot:
         inventory_total_size=inventory.total_size,
         inventory_symlink_count=inventory.symlink_count,
         source_rpm_sha256=actual_source_hashes,
+    )
+
+
+def validate_cuda_toolkit(config: LingConfig) -> CudaToolkitSnapshot:
+    expected = expected_cuda_toolkit_snapshot(config)
+    root = expected.toolchain_root
+    home = expected.cuda_toolkit_home
+    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        raise RuntimeError(f"pinned CUDA toolchain root is missing or unsafe: {root}")
+    expected_home = root / "usr/local" / f"cuda-{expected.release}"
+    if home != expected_home or home.is_symlink() or not home.is_dir():
+        raise RuntimeError(
+            "CUDA toolkit home must be the pinned directory beneath the toolchain root: "
+            f"expected {expected_home}, got {home}"
+        )
+    inventory = build_cuda_toolchain_inventory(root)
+    actual_inventory = (
+        inventory.digest,
+        inventory.file_count,
+        inventory.total_size,
+        inventory.symlink_count,
+    )
+    expected_inventory = (
+        expected.inventory_digest,
+        expected.inventory_file_count,
+        expected.inventory_total_size,
+        expected.inventory_symlink_count,
+    )
+    if actual_inventory != expected_inventory:
+        raise RuntimeError(
+            "CUDA toolchain inventory drift: "
+            f"expected {expected_inventory!r}, got {actual_inventory!r}"
+        )
+
+    key = config.runtime.cuda_toolchain_signing_key
+    if set(key) != {"filename", "url", "sha256", "fingerprint", "rpm_key_id"}:
+        raise RuntimeError("CUDA signing key contract schema drift")
+    if len(config.runtime.cuda_toolchain_rpms) != 19:
+        raise RuntimeError(
+            "CUDA toolchain RPM contract count drift: "
+            f"expected 19, got {len(config.runtime.cuda_toolchain_rpms)}"
+        )
+    source_records = (key, *config.runtime.cuda_toolchain_rpms.values())
+    source_names: list[str] = []
+    source_hashes: dict[str, str] = {}
+    for record in source_records:
+        required = {"filename", "url", "sha256"}
+        if record is key:
+            required |= {"fingerprint", "rpm_key_id"}
+        if set(record) != required or any(
+            type(value) is not str for value in record.values()
+        ):
+            raise RuntimeError("CUDA toolchain source record schema drift")
+        filename = record["filename"]
+        pure = PurePosixPath(filename)
+        if pure.is_absolute() or len(pure.parts) != 1 or pure.name != filename:
+            raise RuntimeError(f"CUDA toolchain source filename is unsafe: {filename!r}")
+        if filename in source_hashes:
+            raise RuntimeError(f"duplicate CUDA toolchain source filename: {filename}")
+        if re.fullmatch(r"[0-9a-f]{64}", record["sha256"]) is None:
+            raise RuntimeError(f"CUDA toolchain source SHA256 is malformed: {filename}")
+        source = root / "sources" / filename
+        if source.is_symlink() or not source.is_file():
+            raise RuntimeError(f"CUDA toolchain source is missing or unsafe: {source}")
+        actual_sha256 = _required_file_sha256(source, "CUDA toolchain source")
+        if actual_sha256 != record["sha256"]:
+            raise RuntimeError(
+                f"CUDA toolchain source SHA256 drift for {filename}: "
+                f"expected {record['sha256']}, got {actual_sha256}"
+            )
+        source_names.append(filename)
+        source_hashes[filename] = actual_sha256
+    sources_directory = root / "sources"
+    try:
+        actual_source_names = {entry.name for entry in sources_directory.iterdir()}
+    except OSError as error:
+        raise RuntimeError(
+            f"failed to enumerate CUDA toolchain sources: {sources_directory}"
+        ) from error
+    if actual_source_names != set(source_names):
+        raise RuntimeError(
+            "CUDA toolchain source file-set drift: "
+            f"expected {sorted(source_names)!r}, got {sorted(actual_source_names)!r}"
+        )
+
+    nvcc = expected.nvcc_path
+    if nvcc != home / "bin/nvcc" or nvcc.is_symlink() or not nvcc.is_file() or (
+        not os.access(nvcc, os.X_OK)
+    ):
+        raise RuntimeError(
+            f"CUDA toolkit nvcc is not a regular non-symlink executable: {nvcc}"
+        )
+    try:
+        result = subprocess.run(
+            [str(nvcc), "--version"],
+            cwd=home,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(f"failed to execute pinned CUDA nvcc: {nvcc}") from error
+    release_matches = re.findall(r"\brelease\s+([0-9]+\.[0-9]+)\s*,", result.stdout)
+    version_matches = re.findall(r"\bV([0-9]+\.[0-9]+\.[0-9]+)\b", result.stdout)
+    if len(release_matches) != 1 or len(version_matches) != 1:
+        raise RuntimeError(
+            f"CUDA toolkit nvcc version output is malformed: {result.stdout!r}"
+        )
+    release = release_matches[0]
+    version = version_matches[0]
+    if release != expected.release or version != expected.version:
+        raise RuntimeError(
+            "CUDA toolkit version drift: "
+            f"expected release {expected.release}, V{expected.version}; "
+            f"got release {release}, V{version}"
+        )
+    return CudaToolkitSnapshot(
+        toolchain_root=root,
+        cuda_toolkit_home=home,
+        nvcc_path=nvcc,
+        release=release,
+        version=version,
+        inventory_digest=inventory.digest,
+        inventory_file_count=inventory.file_count,
+        inventory_total_size=inventory.total_size,
+        inventory_symlink_count=inventory.symlink_count,
+        signing_key_sha256=source_hashes[key["filename"]],
+        signing_fingerprint=key["fingerprint"],
+        source_rpm_sha256={
+            record["filename"]: source_hashes[record["filename"]]
+            for record in config.runtime.cuda_toolchain_rpms.values()
+        },
     )
 
 
@@ -1258,6 +1511,7 @@ def _validate_runtime_receipt_payload(
     provenance: Provenance,
     xformers_snapshot: Mapping[str, object],
     installed_inventories: Mapping[str, InstalledDistributionInventory],
+    cuda_toolkit: Mapping[str, object] | CudaToolkitSnapshot,
 ) -> None:
     _require_receipt_keys(
         payload,
@@ -1267,6 +1521,7 @@ def _validate_runtime_receipt_payload(
             "xformers",
             "xformers_abi",
             "host_compiler",
+            "cuda_toolkit",
             "vllm_patch",
             "runtime",
         },
@@ -1319,6 +1574,23 @@ def _validate_runtime_receipt_payload(
         payload["host_compiler"],
         _jsonable(expected_host_compiler_snapshot(config)),
         "host compiler runtime receipt",
+    )
+    expected_cuda = _jsonable(expected_cuda_toolkit_snapshot(config))
+    current_cuda = _jsonable(cuda_toolkit)
+    _require_runtime_receipt_exact(
+        current_cuda,
+        expected_cuda,
+        "current CUDA toolchain snapshot",
+    )
+    _require_runtime_receipt_exact(
+        payload["cuda_toolkit"],
+        expected_cuda,
+        "CUDA toolchain runtime receipt",
+    )
+    _require_runtime_receipt_exact(
+        payload["cuda_toolkit"],
+        current_cuda,
+        "CUDA current snapshot versus atomic runtime receipt",
     )
 
     vllm_patch = payload["vllm_patch"]
@@ -1425,6 +1697,7 @@ def build_runtime_receipt(
     xformers: Mapping[str, object],
     xformers_abi: Mapping[str, object],
     host_compiler: Mapping[str, object] | HostCompilerSnapshot,
+    cuda_toolkit: Mapping[str, object] | CudaToolkitSnapshot,
     vllm_patch: Mapping[str, object],
     runtime: Mapping[str, object],
 ) -> dict[str, object]:
@@ -1440,6 +1713,7 @@ def build_runtime_receipt(
         "xformers": _jsonable(xformers),
         "xformers_abi": _jsonable(xformers_abi),
         "host_compiler": _jsonable(host_compiler),
+        "cuda_toolkit": _jsonable(cuda_toolkit),
         "vllm_patch": _jsonable(vllm_patch),
         "runtime": _jsonable(runtime),
     }
@@ -1457,6 +1731,7 @@ def build_runtime_receipt(
         provenance=provenance,
         xformers_snapshot=xformers_abi,
         installed_inventories=current_inventories,
+        cuda_toolkit=cuda_toolkit,
     )
     vllm_payload = payload["vllm_patch"]
     if not isinstance(vllm_payload, dict):
@@ -1476,6 +1751,7 @@ def validate_runtime_receipt(
     provenance: Provenance,
     xformers_snapshot: Mapping[str, object],
     installed_inventories: Mapping[str, InstalledDistributionInventory],
+    cuda_toolkit: Mapping[str, object] | CudaToolkitSnapshot,
 ) -> None:
     try:
         envelope = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -1516,6 +1792,7 @@ def validate_runtime_receipt(
         provenance=provenance,
         xformers_snapshot=xformers_snapshot,
         installed_inventories=installed_inventories,
+        cuda_toolkit=cuda_toolkit,
     )
     vllm_patch = payload["vllm_patch"]
     if not isinstance(vllm_patch, dict):
@@ -1589,6 +1866,7 @@ def validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport
                 f"required atomic runtime receipt is missing: {receipt_path}"
             )
         validate_host_compiler(config)
+        cuda_toolkit = validate_cuda_toolkit(config)
         provenance = build_provenance(config)
         xformers_snapshot = _current_xformers_snapshot()
         installed_inventories = {
@@ -1601,6 +1879,7 @@ def validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport
             provenance=provenance,
             xformers_snapshot=xformers_snapshot,
             installed_inventories=installed_inventories,
+            cuda_toolkit=cuda_toolkit,
         )
 
     device_name = torch.cuda.get_device_name(0) if cuda_available else None

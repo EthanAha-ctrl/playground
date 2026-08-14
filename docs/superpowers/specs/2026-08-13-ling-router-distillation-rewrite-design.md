@@ -39,7 +39,9 @@ revision: 94219734724fb6be94c2d5574333b499cf8cb632
 
 ```text
 Torch:       2.13.0+cu130
-CUDA toolkit: 13.1
+CUDA toolkit root: /mnt/s8t/scratch-up-llm/playground/cache/toolchains/cuda-13.3.73
+CUDA home:   <CUDA toolkit root>/usr/local/cuda-13.3
+nvcc:        exact release 13.3, V13.3.73
 host root:   /mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1
 host C:      <host root>/usr/bin/gcc-15, exact 15.3.1
 host C++:    <host root>/usr/bin/g++-15, exact 15.3.1
@@ -63,14 +65,34 @@ summary 固定为 digest `f3af3fa4194d942e7d95ac05517297ff50c0c44015832bc8b7bf9a
 1118 regular files、352652585 bytes、30 symlinks。Host compiler preflight 必须在任何 runtime
 download、pip install 或 uninstall 前重算并 exact compare inventory summary 与 source RPM hashes，
 且验证两个绝对、非 symlink executable 和一致的 `15.3.1` version；xFormers build 固定使用上述
-rootless `CC`/`CXX`。这个 compiler contract 不推导当前 CUDA toolkit 对 host OS headers 的可用性；
-toolkit compile smoke 仍是独立 fatal gate。
+rootless `CC`/`CXX`。
+
+系统 `/usr/local/cuda-13.1` 的 `nvcc V13.1.115` 在 Fedora 44/glibc 2.43 上会稳定触发
+`rsqrt`/`rsqrtf` exception specification 冲突：CUDA `crt/math_functions.h` 与 glibc
+`bits/mathcalls.h` 对同名函数的声明不兼容。该失败发生在真实 CUDA header compile 阶段，host
+compiler version check 无法发现。设计不采用 header patch、`-U_GNU_SOURCE`、
+`-allow-unsupported-compiler` 或其他注入 flag。
+
+CUDA 编译工具链改为 NVIDIA 官方 Fedora 44 repository 的 rootless、pinned CUDA 13.3.73 最小
+source set。Bootstrap 固定 `73CD9B30.pub` 和 19 个 RPM 的 HTTPS URL、SHA256、完整 signing
+fingerprint `129994480ec63d2789bc98e490dfed2f73cd9b30` 与 embedded RPM key ID
+`90dfed2f73cd9b30`。它使用隔离 temporary rpmdb import key，逐个验证 signature/digests/key ID，
+安全检查 cpio members 后解包，保留 `sources/`，验证完整 staged tree inventory，再用 pinned
+`g++-15` 执行包含 CUDA kernel/header 的 C++17 `sm_89` compile+link 和 CPU main，最后原子发布。
+已有 root 仅允许 read-only exact validation 后复用。Canonical CUDA tree summary 为 digest
+`0d19581c67cc4f299db155f9304e46cad40690a362a17e0581a0cc7dbeb6c36d`、2195 regular files、
+653163382 bytes、6 symlinks。
+
+Torch `2.13.0+cu130` 继续提供 CUDA 13.0 runtime ABI；xFormers 使用 CUDA 13.3 build toolkit。
+二者保持 CUDA major 13，xFormers receipt 的 `build_cuda` 必须精确为 `1303`，runtime Torch CUDA
+snapshot 仍精确为 `13.0`。Host compiler、CUDA toolchain、真实 nvcc compile/link smoke 必须依次在
+任何 runtime download、pip install、uninstall 或 temporary vLLM mutation 之前通过。
 
 nvcc 官方支持的 `NVCC_PREPEND_FLAGS` 或
 `NVCC_APPEND_FLAGS` 只要存在就必须在 mutation 前 fatal，包括空值或看似无害的值；禁止 unset、
-sanitize 以及任何 `-allow-unsupported-compiler` 注入路径。Compiler snapshot 同时进入 provenance
-和 atomic runtime receipt，包含完整 inventory summary 与两个 source RPM hashes；reuse 也必须在
-mutation 前复验。
+sanitize 以及任何 `-allow-unsupported-compiler` 注入路径。Host compiler 与 CUDA toolchain
+snapshots 同时进入 provenance 和 atomic runtime receipt；两者都包含完整 inventory summary 与
+source hashes，reuse 也必须在 mutation 前复验。
 
 Teacher identity、model revision、raw config、tokenizer files、safetensors index、shard set、
 runtime commit 和 dependency versions 都进入 provenance。FP8 weights 与 BF16 activations 是

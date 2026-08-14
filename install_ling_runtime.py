@@ -13,17 +13,18 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
-from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Mapping, Sequence
 
 from ling_contract import (
+    CudaToolkitSnapshot,
     HostCompilerSnapshot,
     LingConfig,
     build_installed_distribution_inventory,
     build_provenance,
     build_runtime_receipt,
     load_config,
+    validate_cuda_toolkit,
     validate_host_compiler,
     validate_runtime_receipt,
     validate_xformers_snapshot,
@@ -50,14 +51,6 @@ NVCC_FLAG_ENVIRONMENT_VARIABLES = (
     "NVCC_PREPEND_FLAGS",
     "NVCC_APPEND_FLAGS",
 )
-
-
-@dataclass(frozen=True)
-class CudaToolkitSnapshot:
-    cuda_toolkit_home: Path
-    nvcc_path: Path
-    release: str
-    version: str
 
 
 def run(
@@ -90,56 +83,6 @@ def run(
         raise
 
 
-def validate_cuda_toolkit(config: LingConfig) -> CudaToolkitSnapshot:
-    toolkit_home = config.runtime.cuda_toolkit_home
-    if not toolkit_home.is_absolute():
-        raise RuntimeError(
-            f"CUDA toolkit home must be absolute: {toolkit_home}"
-        )
-    if toolkit_home.is_symlink() or not toolkit_home.is_dir():
-        raise RuntimeError(
-            f"CUDA toolkit home is missing or unsafe: {toolkit_home}"
-        )
-    binary_directory = toolkit_home / "bin"
-    if binary_directory.is_symlink() or not binary_directory.is_dir():
-        raise RuntimeError(
-            f"CUDA toolkit bin directory is missing or unsafe: {binary_directory}"
-        )
-    nvcc = binary_directory / "nvcc"
-    if nvcc.is_symlink() or not nvcc.is_file() or not os.access(nvcc, os.X_OK):
-        raise RuntimeError(
-            f"CUDA toolkit nvcc is not a regular non-symlink executable: {nvcc}"
-        )
-    result = run([str(nvcc), "--version"], cwd=toolkit_home, capture=True)
-    release_matches = re.findall(
-        r"\brelease\s+([0-9]+\.[0-9]+)\s*,",
-        result.stdout,
-    )
-    version_matches = re.findall(
-        r"\bV([0-9]+\.[0-9]+\.[0-9]+)\b",
-        result.stdout,
-    )
-    if len(release_matches) != 1 or len(version_matches) != 1:
-        raise RuntimeError(
-            f"CUDA toolkit nvcc version output is malformed: {result.stdout!r}"
-        )
-    release = release_matches[0]
-    version = version_matches[0]
-    version_release = version.rsplit(".", 1)[0]
-    expected = config.runtime.cuda_toolkit_version
-    if release != expected or version_release != expected:
-        raise RuntimeError(
-            "CUDA toolkit version drift: "
-            f"expected {expected}, got release {release}, V{version}"
-        )
-    return CudaToolkitSnapshot(
-        cuda_toolkit_home=toolkit_home,
-        nvcc_path=nvcc,
-        release=release,
-        version=version,
-    )
-
-
 def validate_nvcc_build_environment(
     environment: Mapping[str, str] | None = None,
 ) -> None:
@@ -154,6 +97,44 @@ def validate_nvcc_build_environment(
             "inherited nvcc flag injection is forbidden: "
             + ", ".join(injected)
         )
+
+
+def _nvcc_compile_link_smoke(
+    toolchain: CudaToolkitSnapshot,
+    host_compiler: HostCompilerSnapshot,
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="ling-runtime-cuda133-smoke-") as name:
+        work = Path(name)
+        source = work / "runtime-cuda-13.3-smoke.cu"
+        executable = work / "runtime-cuda-13.3-smoke"
+        source.write_text(
+            "#include <cuda_runtime.h>\n"
+            "__global__ void ling_runtime_cuda133_kernel() {}\n"
+            "int main() { return 0; }\n",
+            encoding="utf-8",
+        )
+        run(
+            [
+                str(toolchain.nvcc_path),
+                "-std=c++17",
+                "-ccbin",
+                str(host_compiler.cxx_compiler),
+                "-arch=sm_89",
+                str(source),
+                "-o",
+                str(executable),
+            ],
+            cwd=work,
+        )
+        if executable.is_symlink() or not executable.is_file() or not os.access(
+            executable, os.X_OK
+        ):
+            raise RuntimeError("runtime CUDA 13.3 smoke did not produce an executable")
+        result = run([str(executable)], cwd=work, capture=True)
+        if result.stdout != "ling-runtime-cuda133-ok\n":
+            raise RuntimeError(
+                f"runtime CUDA 13.3 smoke output drift: {result.stdout!r}"
+            )
 
 
 def _sha256(path: Path) -> str:
@@ -724,6 +705,12 @@ def _build_xformers(
     build_env.update(
         {
             "CUDA_HOME": str(toolchain.cuda_toolkit_home),
+            "PATH": str(toolchain.cuda_toolkit_home / "bin")
+            + (
+                os.pathsep + build_env["PATH"]
+                if build_env.get("PATH")
+                else ""
+            ),
             "CC": str(host_compiler.c_compiler),
             "CXX": str(host_compiler.cxx_compiler),
             "TORCH_CUDA_ARCH_LIST": config.runtime.xformers_cuda_arch_list,
@@ -775,6 +762,7 @@ def _load_existing_xformers_receipt(
     python: Path,
     config: LingConfig,
     host_compiler: HostCompilerSnapshot,
+    cuda_toolkit: CudaToolkitSnapshot,
 ) -> dict[str, object]:
     receipt_path = venv / config.runtime.runtime_receipt
     try:
@@ -814,6 +802,9 @@ def _load_existing_xformers_receipt(
     expected_host_compiler = _inventory_payload(host_compiler)
     if payload.get("host_compiler") != expected_host_compiler:
         raise RuntimeError("prior Ling runtime receipt host compiler drift")
+    expected_cuda_toolkit = _inventory_payload(cuda_toolkit)
+    if payload.get("cuda_toolkit") != expected_cuda_toolkit:
+        raise RuntimeError("prior Ling runtime receipt CUDA toolchain drift")
     xformers = payload.get("xformers")
     if not isinstance(xformers, dict):
         raise RuntimeError("prior Ling runtime receipt has no xFormers provenance")
@@ -876,9 +867,10 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
             f"expected {config.runtime.vllm_source}, got {source}"
         )
 
-    toolchain = validate_cuda_toolkit(config)
-    host_compiler = validate_host_compiler(config)
     validate_nvcc_build_environment()
+    host_compiler = validate_host_compiler(config)
+    toolchain = validate_cuda_toolkit(config)
+    _nvcc_compile_link_smoke(toolchain, host_compiler)
 
     _patch_preflight(
         source,
@@ -907,6 +899,7 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
             python,
             config,
             host_compiler,
+            toolchain,
         )
 
     with tempfile.TemporaryDirectory(prefix="ling-runtime-") as temporary_name:
@@ -984,6 +977,7 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
         },
         xformers_abi=xformers_snapshot,
         host_compiler=host_compiler,
+        cuda_toolkit=toolchain,
         vllm_patch=patch_receipt,
         runtime=final_runtime,
     )
@@ -995,6 +989,7 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
         provenance=provenance,
         xformers_snapshot=xformers_snapshot,
         installed_inventories=installed_inventories,
+        cuda_toolkit=toolchain,
     )
 
 
