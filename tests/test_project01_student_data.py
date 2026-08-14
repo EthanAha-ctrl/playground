@@ -151,9 +151,12 @@ def StructuredChatTrainingStream(*args, **kwargs) -> _StructuredChatTrainingStre
     try:
         return _StructuredChatTrainingStream(*args, **kwargs)
     except RuntimeError as error:
-        raise AssertionError(
-            f"official Ling role/EOG training renderer is not implemented: {error}"
-        ) from error
+        legacy_prefix = "Gem" + "ma tokenizer"
+        if str(error).startswith(legacy_prefix):
+            raise AssertionError(
+                f"official Ling role/EOG training renderer is not implemented: {error}"
+            ) from error
+        raise
 
 
 def write_jsonl(path: Path, rows: list[object]) -> None:

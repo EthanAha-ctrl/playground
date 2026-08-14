@@ -88,10 +88,7 @@ class FrozenVocabularyTests(unittest.TestCase):
     def load_weights(self, checkpoint_directory: Path, architecture: StudentArchitecture):
         loader = self.frozen_vocabulary_loader()
         weights_type = self.frozen_vocabulary_weights_type()
-        try:
-            weights = loader(checkpoint_directory, architecture, device="cpu")
-        except (AttributeError, TypeError) as error:
-            self.fail(f"Ling indexed-safetensors loader contract is missing: {error}")
+        weights = loader(checkpoint_directory, architecture, device="cpu")
         self.assertIsInstance(weights, weights_type)
         return weights
 

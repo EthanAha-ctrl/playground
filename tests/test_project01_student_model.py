@@ -108,7 +108,11 @@ def project01_student(
             frozen_lm_head=frozen_lm_head,
         )
     except TypeError as error:
-        raise AssertionError(f"real Ling KDA/MLA student interface is missing: {error}") from error
+        if "frozen_lm_head" in str(error):
+            raise AssertionError(
+                f"real Ling KDA/MLA student interface is missing: {error}"
+            ) from error
+        raise
 
 
 def build_ling_student(
@@ -128,7 +132,9 @@ def build_ling_student(
             device=device,
         )
     except TypeError as error:
-        raise AssertionError(f"real Ling build_student interface is missing: {error}") from error
+        if "frozen_lm_head" in str(error):
+            raise AssertionError(f"real Ling build_student interface is missing: {error}") from error
+        raise
 
 
 def metadata(tokens: int) -> VarlenAttentionMetadata:

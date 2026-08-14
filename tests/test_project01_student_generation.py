@@ -270,6 +270,8 @@ class StudentGenerationTests(unittest.TestCase):
         tokenizer = FakeLingTokenizer()
         paris_ids = tokenizer.encode("Paris", out_type=int, add_bos=False, add_eos=False)
         token_ids = [
+            tokenizer._PIECE_TO_ID[SYSTEM_ROLE],
+            tokenizer._PIECE_TO_ID[HUMAN_ROLE],
             tokenizer._PIECE_TO_ID[ASSISTANT_ROLE],
             *paris_ids,
             EOG_TOKEN_ID,
