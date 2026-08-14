@@ -237,6 +237,10 @@ def test_loader_returns_the_exact_canonical_contract() -> None:
         "/mnt/s8t/scratch-up-llm/playground/runs/ling-router-distill"
     )
     assert cfg.runtime.torch == "2.13.0+cu130"
+    assert cfg.runtime.torch_cuda == "13.0"
+    assert cfg.runtime.cuda_toolkit_version == "13.1"
+    assert cfg.runtime.cuda_toolkit_home == Path("/usr/local/cuda-13.1")
+    assert cfg.runtime.xformers_cuda_arch_list == "8.9"
     assert cfg.runtime.transformers == "5.15.0"
     assert cfg.runtime.triton == "3.7.1"
     assert cfg.runtime.fla_core == "0.5.2"
@@ -295,6 +299,12 @@ def test_loader_returns_the_exact_canonical_contract() -> None:
                 {"vllm/model_executor/models/bailing_moe_v3.py": "0" * 64}
             ),
             "patch preimage",
+        ),
+        (
+            lambda payload: payload["runtime"].update(
+                {"cuda_toolkit_version": "13.0"}
+            ),
+            "cuda_toolkit_version",
         ),
     ],
 )

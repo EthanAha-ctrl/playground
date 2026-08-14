@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
 import pytest
@@ -163,7 +164,7 @@ def _compatible_xformers_snapshot() -> dict[str, object]:
         "runtime_cuda": "13.0",
         "runtime_python": "3.10.16",
         "build_torch": "2.13.0+cu130",
-        "build_cuda": 1300,
+        "build_cuda": 1301,
         "build_python": "3.10.16",
         "extension_loaded": True,
     }
@@ -462,6 +463,237 @@ def test_nonzero_subprocess_is_never_silenced(tmp_path: Path) -> None:
         )
 
 
+def test_run_propagates_an_explicit_private_environment_without_global_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LING_RUN_ENV_FIXTURE", raising=False)
+    explicit_env = {"LING_RUN_ENV_FIXTURE": "visible-to-child"}
+
+    result = run(
+        [
+            sys.executable,
+            "-c",
+            "import os; print(os.environ['LING_RUN_ENV_FIXTURE'])",
+        ],
+        cwd=tmp_path,
+        capture=True,
+        env=explicit_env,
+    )
+
+    assert result.stdout.strip() == "visible-to-child"
+    assert explicit_env == {"LING_RUN_ENV_FIXTURE": "visible-to-child"}
+    assert "LING_RUN_ENV_FIXTURE" not in os.environ
+
+
+def _cuda_toolkit_fixture(
+    tmp_path: Path,
+    *,
+    output: str = "Cuda compilation tools, release 13.1, V13.1.115\n",
+) -> tuple[Path, Path]:
+    toolkit = tmp_path / "cuda-13.1"
+    binary_directory = toolkit / "bin"
+    binary_directory.mkdir(parents=True)
+    nvcc = binary_directory / "nvcc"
+    nvcc.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' " + json.dumps(output.rstrip("\n")) + "\n",
+        encoding="utf-8",
+    )
+    nvcc.chmod(0o755)
+    return toolkit, nvcc
+
+
+def _config_with_cuda_toolkit(
+    toolkit: Path,
+    *,
+    version: str = "13.1",
+):
+    cfg = load_config(CONFIG_PATH)
+    return replace(
+        cfg,
+        runtime=replace(
+            cfg.runtime,
+            cuda_toolkit_version=version,
+            cuda_toolkit_home=toolkit,
+            xformers_cuda_arch_list="8.9",
+        ),
+    )
+
+
+def test_cuda_toolkit_preflight_executes_the_pinned_nvcc_and_records_snapshot(
+    tmp_path: Path,
+) -> None:
+    toolkit, nvcc = _cuda_toolkit_fixture(tmp_path)
+    cfg = _config_with_cuda_toolkit(toolkit)
+
+    snapshot = installer.validate_cuda_toolkit(cfg)
+
+    assert snapshot == installer.CudaToolkitSnapshot(
+        cuda_toolkit_home=toolkit,
+        nvcc_path=nvcc,
+        release="13.1",
+        version="13.1.115",
+    )
+    with pytest.raises(FrozenInstanceError):
+        snapshot.release = "13.0"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("output", "message"),
+    (
+        ("Cuda compilation tools, release 13.0, V13.0.115\n", "version drift"),
+        ("Cuda compilation tools, release 13.1, V13.2.115\n", "version drift"),
+        ("nvcc fixture without version metadata\n", "malformed"),
+    ),
+)
+def test_cuda_toolkit_preflight_rejects_version_drift_and_malformed_output(
+    tmp_path: Path,
+    output: str,
+    message: str,
+) -> None:
+    toolkit, _ = _cuda_toolkit_fixture(tmp_path, output=output)
+    cfg = _config_with_cuda_toolkit(toolkit)
+
+    with pytest.raises(RuntimeError, match=message):
+        installer.validate_cuda_toolkit(cfg)
+
+
+@pytest.mark.parametrize(
+    "unsafe_kind",
+    ("relative_home", "home_symlink", "missing_home", "nvcc_symlink", "non_executable"),
+)
+def test_cuda_toolkit_preflight_rejects_unsafe_pinned_paths(
+    tmp_path: Path,
+    unsafe_kind: str,
+) -> None:
+    toolkit, nvcc = _cuda_toolkit_fixture(tmp_path)
+    configured_home = toolkit
+    if unsafe_kind == "relative_home":
+        configured_home = Path("relative/cuda-13.1")
+    elif unsafe_kind == "home_symlink":
+        configured_home = tmp_path / "cuda-link"
+        configured_home.symlink_to(toolkit, target_is_directory=True)
+    elif unsafe_kind == "missing_home":
+        configured_home = tmp_path / "missing-cuda"
+    elif unsafe_kind == "nvcc_symlink":
+        real_nvcc = tmp_path / "real-nvcc"
+        nvcc.replace(real_nvcc)
+        nvcc.symlink_to(real_nvcc)
+    elif unsafe_kind == "non_executable":
+        nvcc.chmod(0o644)
+    else:
+        raise AssertionError(f"unknown unsafe kind: {unsafe_kind}")
+    cfg = _config_with_cuda_toolkit(configured_home)
+
+    with pytest.raises(RuntimeError, match="CUDA toolkit|nvcc"):
+        installer.validate_cuda_toolkit(cfg)
+
+
+def test_install_preflights_cuda_toolkit_before_download_or_pip_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = load_config(CONFIG_PATH)
+    source = tmp_path / "vllm-source"
+    source.mkdir()
+    patch = tmp_path / "vllm.patch"
+    patch.write_text("fixture patch\n", encoding="utf-8")
+    venv = tmp_path / "venv"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("fixture python\n", encoding="utf-8")
+    cfg = replace(
+        cfg,
+        runtime=replace(
+            cfg.runtime,
+            cuda_toolkit_home=tmp_path / "missing-cuda",
+            vllm_source=source,
+            vllm_patch=patch,
+        ),
+    )
+    monkeypatch.setattr(installer, "load_config", lambda _: cfg)
+    monkeypatch.setattr(installer, "_patch_preflight", lambda *a, **k: {})
+    monkeypatch.setattr(
+        installer,
+        "active_torch_snapshot",
+        lambda _: {
+            "python": "3.10.16",
+            "torch": "2.13.0+cu130",
+            "torch_cuda": "13.0",
+        },
+    )
+    mutations: list[str] = []
+
+    def unexpected_download(*args: object, **kwargs: object) -> object:
+        mutations.append("download")
+        pytest.fail("download occurred before CUDA toolkit preflight")
+
+    def unexpected_run(*args: object, **kwargs: object) -> object:
+        mutations.append("pip")
+        pytest.fail("pip mutation occurred before CUDA toolkit preflight")
+
+    monkeypatch.setattr(installer, "download_verified", unexpected_download)
+    monkeypatch.setattr(installer, "run", unexpected_run)
+
+    with pytest.raises(RuntimeError, match="CUDA toolkit"):
+        install_runtime(venv, source, rebuild_xformers=True)
+
+    assert mutations == []
+
+
+def test_xformers_source_build_receives_only_the_pinned_toolchain_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    toolkit, _ = _cuda_toolkit_fixture(tmp_path)
+    cfg = _config_with_cuda_toolkit(toolkit)
+    snapshot = installer.validate_cuda_toolkit(cfg)
+    calls: list[tuple[tuple[str, ...], dict[str, str] | None]] = []
+
+    def fake_run(
+        command: object,
+        *,
+        cwd: Path,
+        capture: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del cwd, capture
+        calls.append((tuple(str(part) for part in command), env))  # type: ignore[union-attr]
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(installer, "run", fake_run)
+    monkeypatch.setattr(installer, "_git", lambda *a, **k: "")
+    monkeypatch.setattr(
+        installer,
+        "validate_xformers_source",
+        lambda *a, **k: {
+            "commit": cfg.runtime.xformers_commit,
+            "source_sha256": cfg.runtime.xformers_source_sha256,
+            "submodules": dict(cfg.runtime.xformers_submodules),
+        },
+    )
+    inherited = os.environ.copy()
+
+    installer._build_xformers(
+        Path("/venv/bin/python"),
+        tmp_path,
+        cfg,
+        snapshot,
+    )
+
+    build_command, build_env = calls[-1]
+    assert build_command[:3] == ("uv", "pip", "install")
+    assert build_env == {
+        **inherited,
+        "CUDA_HOME": str(toolkit),
+        "TORCH_CUDA_ARCH_LIST": "8.9",
+        "XFORMERS_BUILD_TYPE": "Release",
+    }
+    assert os.environ == inherited
+    assert all(env is None for _, env in calls[:-1])
+
+
 def test_install_preflight_only_requires_the_active_torch_cuda_stack() -> None:
     snapshot = active_torch_snapshot(SHARED_PYTHON)
 
@@ -558,7 +790,7 @@ def test_xformers_abi_snapshot_accepts_an_active_runtime_build() -> None:
         "runtime_cuda": "13.0",
         "runtime_python": "3.10.16",
         "build_torch": "2.13.0+cu130",
-        "build_cuda": 1300,
+        "build_cuda": 1301,
         "build_python": "3.10.16",
         "extension_loaded": True,
     }

@@ -97,6 +97,9 @@ class RuntimeContract:
     python: str
     torch: str
     torch_cuda: str
+    cuda_toolkit_version: str
+    cuda_toolkit_home: Path
+    xformers_cuda_arch_list: str
     transformers: str
     triton: str
     fla_core: str
@@ -326,6 +329,9 @@ _CANONICAL_PAYLOAD: dict[str, object] = {
         "python": "3.10.16",
         "torch": "2.13.0+cu130",
         "torch_cuda": "13.0",
+        "cuda_toolkit_version": "13.1",
+        "cuda_toolkit_home": "/usr/local/cuda-13.1",
+        "xformers_cuda_arch_list": "8.9",
         "transformers": "5.15.0",
         "triton": "3.7.1",
         "fla_core": "0.5.2",
@@ -504,6 +510,7 @@ def load_config(path: Path) -> LingConfig:
         runtime=RuntimeContract(
             **{
                 **runtime,
+                "cuda_toolkit_home": Path(runtime["cuda_toolkit_home"]),
                 "vllm_source": Path(runtime["vllm_source"]),
                 "runtime_receipt": Path(runtime["runtime_receipt"]),
                 "vllm_patch": Path(runtime["vllm_patch"]),
@@ -761,10 +768,14 @@ def build_provenance(config: LingConfig) -> Provenance:
 
 
 def _expected_xformers_abi(config: LingConfig) -> dict[str, object]:
-    cuda_match = re.fullmatch(r"([0-9]+)\.([0-9]+)", config.runtime.torch_cuda)
+    cuda_match = re.fullmatch(
+        r"([0-9]+)\.([0-9]+)",
+        config.runtime.cuda_toolkit_version,
+    )
     if cuda_match is None:
         raise RuntimeError(
-            f"invalid configured CUDA version: {config.runtime.torch_cuda!r}"
+            "invalid configured CUDA toolkit version: "
+            f"{config.runtime.cuda_toolkit_version!r}"
         )
     cuda_build = int(cuda_match.group(1)) * 100 + int(cuda_match.group(2))
     return {

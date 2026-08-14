@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Mapping, Sequence
 
@@ -45,11 +46,20 @@ VLLM_COMMIT = "ba1cdcfcf05f581d1f58cc911644fed62317c8c6"
 RUNTIME_RECEIPT = "ling-runtime.json"
 
 
+@dataclass(frozen=True)
+class CudaToolkitSnapshot:
+    cuda_toolkit_home: Path
+    nvcc_path: Path
+    release: str
+    version: str
+
+
 def run(
     command: Sequence[str],
     *,
     cwd: Path,
     capture: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     rendered = shlex.join([str(part) for part in command])
     print(f"+ {rendered}", flush=True)
@@ -60,6 +70,7 @@ def run(
             check=True,
             capture_output=capture,
             text=True,
+            env=None if env is None else dict(env),
         )
     except subprocess.CalledProcessError as error:
         if error.stdout:
@@ -71,6 +82,56 @@ def run(
             file=sys.stderr,
         )
         raise
+
+
+def validate_cuda_toolkit(config: LingConfig) -> CudaToolkitSnapshot:
+    toolkit_home = config.runtime.cuda_toolkit_home
+    if not toolkit_home.is_absolute():
+        raise RuntimeError(
+            f"CUDA toolkit home must be absolute: {toolkit_home}"
+        )
+    if toolkit_home.is_symlink() or not toolkit_home.is_dir():
+        raise RuntimeError(
+            f"CUDA toolkit home is missing or unsafe: {toolkit_home}"
+        )
+    binary_directory = toolkit_home / "bin"
+    if binary_directory.is_symlink() or not binary_directory.is_dir():
+        raise RuntimeError(
+            f"CUDA toolkit bin directory is missing or unsafe: {binary_directory}"
+        )
+    nvcc = binary_directory / "nvcc"
+    if nvcc.is_symlink() or not nvcc.is_file() or not os.access(nvcc, os.X_OK):
+        raise RuntimeError(
+            f"CUDA toolkit nvcc is not a regular non-symlink executable: {nvcc}"
+        )
+    result = run([str(nvcc), "--version"], cwd=toolkit_home, capture=True)
+    release_matches = re.findall(
+        r"\brelease\s+([0-9]+\.[0-9]+)\s*,",
+        result.stdout,
+    )
+    version_matches = re.findall(
+        r"\bV([0-9]+\.[0-9]+\.[0-9]+)\b",
+        result.stdout,
+    )
+    if len(release_matches) != 1 or len(version_matches) != 1:
+        raise RuntimeError(
+            f"CUDA toolkit nvcc version output is malformed: {result.stdout!r}"
+        )
+    release = release_matches[0]
+    version = version_matches[0]
+    version_release = version.rsplit(".", 1)[0]
+    expected = config.runtime.cuda_toolkit_version
+    if release != expected or version_release != expected:
+        raise RuntimeError(
+            "CUDA toolkit version drift: "
+            f"expected {expected}, got release {release}, V{version}"
+        )
+    return CudaToolkitSnapshot(
+        cuda_toolkit_home=toolkit_home,
+        nvcc_path=nvcc,
+        release=release,
+        version=version,
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -513,6 +574,7 @@ def _build_xformers(
     python: Path,
     temporary_root: Path,
     config: LingConfig,
+    toolchain: CudaToolkitSnapshot,
 ) -> dict[str, object]:
     source = temporary_root / "xformers"
     run(
@@ -531,6 +593,14 @@ def _build_xformers(
     _git(source, "submodule", "update", "--init", "--recursive")
     source_receipt = validate_xformers_source(source, config)
     run(["uv", "pip", "uninstall", "--python", str(python), "xformers"], cwd=REPO_ROOT)
+    build_env = os.environ.copy()
+    build_env.update(
+        {
+            "CUDA_HOME": str(toolchain.cuda_toolkit_home),
+            "TORCH_CUDA_ARCH_LIST": config.runtime.xformers_cuda_arch_list,
+            "XFORMERS_BUILD_TYPE": "Release",
+        }
+    )
     run(
         [
             "uv",
@@ -543,6 +613,7 @@ def _build_xformers(
             str(source),
         ],
         cwd=REPO_ROOT,
+        env=build_env,
     )
     return source_receipt
 
@@ -657,6 +728,8 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
             f"expected {config.runtime.vllm_source}, got {source}"
         )
 
+    toolchain = validate_cuda_toolkit(config)
+
     _patch_preflight(
         source,
         patch,
@@ -711,7 +784,12 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
             cwd=REPO_ROOT,
         )
         if rebuild_xformers:
-            xformers_receipt = _build_xformers(python, temporary_root, config)
+            xformers_receipt = _build_xformers(
+                python,
+                temporary_root,
+                config,
+                toolchain,
+            )
         else:
             xformers_receipt = _load_existing_xformers_receipt(venv, python, config)
 
