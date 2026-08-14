@@ -82,7 +82,9 @@ SHARED_EXPERT_SUFFIXES: tuple[str, ...] = (
 )
 
 _INDEX_FILENAME = "model.safetensors.index.json"
-_SHARD_PATTERN = re.compile(r"model-(\d{5})-of-(\d{5})\.safetensors")
+_SHARD_PATTERN = re.compile(
+    r"model-([0-9]{5})-of-([0-9]{5})\.safetensors", flags=re.ASCII
+)
 _FROZEN_DESTINATIONS = frozenset(
     {"embedding.weight", "final_norm.weight", "lm_head.weight"}
 )
@@ -307,6 +309,14 @@ class IndexedSafetensorReader:
             shard_coordinates.setdefault(
                 shard_name, _validate_shard_name(shard_name, index_path)
             )
+        coordinate_owners: dict[tuple[int, int], str] = {}
+        for shard_name, coordinate in shard_coordinates.items():
+            previous = coordinate_owners.setdefault(coordinate, shard_name)
+            if previous != shard_name:
+                raise RuntimeError(
+                    f"duplicate shard coordinate {coordinate!r} in {index_path}: "
+                    f"{previous!r} and {shard_name!r}"
+                )
         referenced = set(shard_coordinates)
         disk_shards = {path.name for path in self.model_dir.glob("model-*.safetensors")}
         missing = sorted(referenced - disk_shards)
@@ -326,6 +336,11 @@ class IndexedSafetensorReader:
                 f"shard inventory count mismatch in {index_path}: {sorted(shard_counts)!r}"
             )
         declared_count = next(iter(shard_counts))
+        if len(referenced) != declared_count:
+            raise RuntimeError(
+                f"shard inventory file count mismatch in {index_path}: expected "
+                f"{declared_count}, got {len(referenced)}"
+            )
         actual_indices = {index for index, _ in shard_coordinates.values()}
         expected_indices = set(range(declared_count))
         if actual_indices != expected_indices:

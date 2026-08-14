@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -259,9 +260,64 @@ def _teacher_fixture_tensors(student: nn.Module) -> dict[str, torch.Tensor]:
     return tensors
 
 
-def _write_teacher_fixture(root: Path, student: nn.Module) -> IndexedSafetensorReader:
+def _canonical_requested_teacher_keys() -> tuple[str, ...]:
+    keys = ["model.word_embeddings.weight"]
+    for kind, attention_source, post_source in zip(
+        EXPECTED_KINDS, EXPECTED_ATTENTION_SOURCES, EXPECTED_POST_ATTENTION_SOURCES
+    ):
+        attention_layer = attention_source - 1
+        post_layer = post_source - 1
+        keys.append(f"model.layers.{attention_layer}.input_layernorm.weight")
+        suffixes = KDA_SUFFIXES if kind == "KDA" else MLA_SUFFIXES
+        fp8_suffixes = KDA_FP8_SUFFIXES if kind == "KDA" else MLA_FP8_SUFFIXES
+        for suffix in suffixes:
+            source_key = f"model.layers.{attention_layer}.attention.{suffix}"
+            keys.append(source_key)
+            if suffix in fp8_suffixes:
+                keys.append(source_key + "_scale_inv")
+        keys.append(f"model.layers.{post_layer}.post_attention_layernorm.weight")
+        for suffix in SHARED_SUFFIXES:
+            source_key = f"model.layers.{post_layer}.mlp.shared_experts.{suffix}"
+            keys.extend((source_key, source_key + "_scale_inv"))
+    keys.extend(("model.norm.weight", "lm_head.weight"))
+    return tuple(keys)
+
+
+def _fixture_shard_number(key: str, shard_count: int) -> int:
+    base_key = key.removesuffix("_scale_inv")
+    match = re.match(r"model\.layers\.([0-9]+)\.", base_key)
+    if match is not None:
+        return int(match.group(1)) % shard_count
+    return {
+        "model.word_embeddings.weight": 0,
+        "model.norm.weight": shard_count - 2,
+        "lm_head.weight": shard_count - 1,
+    }[base_key]
+
+
+def _canonical_consumed_teacher_keys(shard_count: int) -> tuple[str, ...]:
+    requested = _canonical_requested_teacher_keys()
+    return tuple(
+        key
+        for shard_number in range(shard_count)
+        for key in requested
+        if _fixture_shard_number(key, shard_count) == shard_number
+    )
+
+
+def _write_teacher_fixture(
+    root: Path, student: nn.Module, *, shard_count: int = 1
+) -> IndexedSafetensorReader:
     tensors = _teacher_fixture_tensors(student)
-    _write_index(root, {"model-00000-of-00001.safetensors": tensors})
+    tensors_by_shard = {
+        f"model-{shard_number:05d}-of-{shard_count:05d}.safetensors": {
+            key: tensor
+            for key, tensor in tensors.items()
+            if _fixture_shard_number(key, shard_count) == shard_number
+        }
+        for shard_number in range(shard_count)
+    }
+    _write_index(root, tensors_by_shard)
     return IndexedSafetensorReader(root)
 
 
@@ -513,6 +569,40 @@ def test_reader_rejects_symlink_and_wrong_shard_inventory(tmp_path: Path) -> Non
         IndexedSafetensorReader(noncontiguous)
 
 
+@pytest.mark.parametrize(
+    "shard_name",
+    (
+        "model-٠٠٠٠٠-of-٠٠٠٠١.safetensors",
+        "model-0٠0٠0-of-00001.safetensors",
+    ),
+)
+def test_reader_rejects_unicode_and_mixed_digit_shard_names(
+    tmp_path: Path, shard_name: str
+) -> None:
+    _write_index(tmp_path, {shard_name: {"key": torch.tensor([1.0])}})
+
+    with pytest.raises(RuntimeError, match="unsafe shard name"):
+        IndexedSafetensorReader(tmp_path)
+
+
+def test_reader_rejects_distinct_filenames_with_duplicate_shard_coordinates(
+    tmp_path: Path,
+) -> None:
+    _write_index(
+        tmp_path,
+        {
+            "model-00000-of-00002.safetensors": {"ascii-zero": torch.tensor([1.0])},
+            "model-٠٠٠٠٠-of-٠٠٠٠٢.safetensors": {
+                "unicode-zero": torch.tensor([2.0])
+            },
+            "model-00001-of-00002.safetensors": {"ascii-one": torch.tensor([3.0])},
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="unsafe shard name|duplicate shard coordinate"):
+        IndexedSafetensorReader(tmp_path)
+
+
 def test_reader_rejects_index_key_absent_from_mapped_shard(tmp_path: Path) -> None:
     shard = "model-00000-of-00001.safetensors"
     _write_index(
@@ -558,9 +648,15 @@ def test_loader_uses_canonical_mappings_and_freezes_only_global_weights(
     tmp_path: Path,
 ) -> None:
     student = _TinyStudent()
-    reader = _write_teacher_fixture(tmp_path, student)
+    shard_count = 4
+    reader = _write_teacher_fixture(tmp_path, student, shard_count=shard_count)
     report = load_student_weights(student, reader)
     parameters = dict(student.named_parameters())
+    expected_consumed_keys = _canonical_consumed_teacher_keys(shard_count)
+    expected_inventory_bytes = json.dumps(
+        expected_consumed_keys, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    expected_inventory_digest = hashlib.sha256(expected_inventory_bytes).hexdigest()
 
     assert ATTENTION_SOURCES == EXPECTED_ATTENTION_SOURCES
     assert POST_ATTENTION_SOURCES == EXPECTED_POST_ATTENTION_SOURCES
@@ -570,8 +666,9 @@ def test_loader_uses_canonical_mappings_and_freezes_only_global_weights(
     assert report.direct_copy_count == 111
     assert report.dequantized_matrix_count == 93
     assert report.consumed_source_tensor_count == 297
-    assert len(report.consumed_teacher_keys) == 297
-    assert re.fullmatch(r"[0-9a-f]{64}", report.consumed_teacher_key_digest)
+    assert len(expected_consumed_keys) == 297
+    assert report.consumed_teacher_keys == expected_consumed_keys
+    assert report.consumed_teacher_key_digest == expected_inventory_digest
 
     for student_index, (attention_source, post_source) in enumerate(
         zip(EXPECTED_ATTENTION_SOURCES, EXPECTED_POST_ATTENTION_SOURCES)
