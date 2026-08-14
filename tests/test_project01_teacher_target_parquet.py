@@ -44,15 +44,19 @@ EXPECTED_MANIFEST_JSON_KEYS = {
     "schema_version",
     *EXPECTED_MANIFEST_FIELDS,
 }
-EXPECTED_MANIFEST_LOADER_PARAMETERS = {
-    "path",
-    "target_dir",
-    "expected_profile_name",
-    "expected_teacher_model_revision",
-    "expected_runtime_commit",
-    "require_complete",
-    "verification_workers",
-}
+EXPECTED_MANIFEST_LOADER_SIGNATURE = (
+    ("path", inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.empty),
+    ("target_dir", inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.empty),
+    ("expected_profile_name", inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.empty),
+    (
+        "expected_teacher_model_revision",
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.empty,
+    ),
+    ("expected_runtime_commit", inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.empty),
+    ("require_complete", inspect.Parameter.KEYWORD_ONLY, False),
+    ("verification_workers", inspect.Parameter.KEYWORD_ONLY, 1),
+)
 EXPECTED_PARQUET_COLUMNS = (
     "schema_version",
     "codec",
@@ -75,6 +79,15 @@ EXPECTED_PARQUET_COLUMNS = (
 )
 
 
+def manifest_loader_signature_contract() -> tuple[tuple[str, object, object], ...]:
+    return tuple(
+        (parameter.name, parameter.kind, parameter.default)
+        for parameter in inspect.signature(
+            load_teacher_target_manifest_strict
+        ).parameters.values()
+    )
+
+
 def require_ling_target_schema() -> None:
     mismatches: list[str] = []
     if tuple(target_parquet.ROUTER_TEACHER_LAYERS) != EXPECTED_ROUTER_TEACHER_LAYERS:
@@ -91,13 +104,11 @@ def require_ling_target_schema() -> None:
             f"manifest fields are {manifest_fields!r}, expected "
             f"{EXPECTED_MANIFEST_FIELDS!r}"
         )
-    loader_parameters = set(
-        inspect.signature(load_teacher_target_manifest_strict).parameters
-    )
-    if loader_parameters != EXPECTED_MANIFEST_LOADER_PARAMETERS:
+    loader_signature = manifest_loader_signature_contract()
+    if loader_signature != EXPECTED_MANIFEST_LOADER_SIGNATURE:
         mismatches.append(
-            f"manifest loader parameters are {sorted(loader_parameters)!r}, expected "
-            f"{sorted(EXPECTED_MANIFEST_LOADER_PARAMETERS)!r}"
+            f"manifest loader signature is {loader_signature!r}, expected "
+            f"{EXPECTED_MANIFEST_LOADER_SIGNATURE!r}"
         )
     if mismatches:
         raise AssertionError("Ling target schema mismatch: " + "; ".join(mismatches))
@@ -136,10 +147,13 @@ class TeacherTargetParquetTests(unittest.TestCase):
         )
 
     def test_manifest_loader_only_accepts_ling_provenance_parameters(self) -> None:
-        parameters = set(
-            inspect.signature(load_teacher_target_manifest_strict).parameters
+        loader_signature = manifest_loader_signature_contract()
+        self.assertEqual(
+            loader_signature,
+            EXPECTED_MANIFEST_LOADER_SIGNATURE,
+            f"manifest loader signature is {loader_signature!r}, expected "
+            f"{EXPECTED_MANIFEST_LOADER_SIGNATURE!r}",
         )
-        self.assertEqual(parameters, EXPECTED_MANIFEST_LOADER_PARAMETERS)
 
     def test_record_offload_owns_detached_cpu_tensor_copies(self) -> None:
         source = fixture_record()
