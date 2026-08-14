@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import builtins
+import copy
 import inspect
 from pathlib import Path
 import runpy
@@ -101,12 +102,26 @@ def valid_fp8_config() -> dict[str, object]:
         "hidden_size": HIDDEN_SIZE,
         "num_hidden_layers": 24,
         "vocab_size": 157_184,
+        "max_position_embeddings": 131_072,
         "tie_word_embeddings": False,
-        "layer_types": ["KDA", "KDA", "KDA", "MLA"] * 6,
+        "layer_group_size": 4,
         "num_experts": 128,
         "num_experts_per_tok": 8,
         "num_shared_experts": 1,
-        "dtype": "bfloat16",
+        "torch_dtype": "bfloat16",
+        "short_conv_kernel_size": 4,
+        "head_dim": 128,
+        "num_attention_heads": 16,
+        "no_kda_lora": True,
+        "kda_safe_gate": True,
+        "kda_lower_bound": -5,
+        "q_lora_rank": 256,
+        "kv_lora_rank": 512,
+        "qk_nope_head_dim": 128,
+        "qk_rope_head_dim": 64,
+        "qk_head_dim": 192,
+        "v_head_dim": 128,
+        "gated_attention_proj_granularity_type": "head_wise",
         "quantization_config": {
             "quant_method": "fp8",
             "fmt": "e4m3",
@@ -135,6 +150,18 @@ class LingFp8MetadataValidationTests(unittest.TestCase):
             build_engine_kwargs(MODEL_ID, MODEL_REVISION),
         )
 
+        self.assertEqual(
+            set(kwargs),
+            {
+                "model",
+                "revision",
+                "dtype",
+                "quantization",
+                "trust_remote_code",
+                "cpu_offload_gb",
+            },
+            "engine kwargs must expose no eager/offload/load-format/fallback path",
+        )
         self.assertEqual(kwargs["model"], MODEL_ID)
         self.assertEqual(kwargs["revision"], MODEL_REVISION)
         self.assertEqual(kwargs["dtype"], "bfloat16")
@@ -170,42 +197,56 @@ class LingFp8MetadataValidationTests(unittest.TestCase):
                 f"{type(error).__name__}: {error}"
             )
 
-    def test_rejects_non_fp8_quantization_and_wrong_model_metadata(self) -> None:
+    def test_negative_mutates_every_load_bearing_raw_config_field(self) -> None:
         validate_fp8_config = require_helper("validate_fp8_config")
-        invalid_cases: list[tuple[dict[str, object], str]] = []
-
-        bf16 = valid_fp8_config()
-        bf16["quantization_config"] = None
-        invalid_cases.append((bf16, "BF16"))
-
-        int4 = valid_fp8_config()
-        cast(dict[str, object], int4["quantization_config"])["quant_method"] = "int4"
-        invalid_cases.append((int4, "INT4"))
-
-        gguf = valid_fp8_config()
-        cast(dict[str, object], gguf["quantization_config"])["quant_method"] = "gguf"
-        invalid_cases.append((gguf, "GGUF"))
-
-        wrong_config_class = valid_fp8_config()
-        cast(dict[str, object], wrong_config_class["auto_map"])["AutoConfig"] = (
-            "configuration_auto.AutoConfig"
+        mutations: tuple[tuple[tuple[str, ...], object], ...] = (
+            (("_name_or_path",), "inclusionAI/other"),
+            (("_commit_hash",), "0" * 40),
+            (("model_type",), "other"),
+            (("auto_map", "AutoConfig"), "configuration_auto.AutoConfig"),
+            (("auto_map", "AutoModelForCausalLM"), "modeling_auto.AutoModelForCausalLM"),
+            (("architectures",), ["AutoModelForCausalLM"]),
+            (("hidden_size",), 1_535),
+            (("num_hidden_layers",), 23),
+            (("vocab_size",), 157_183),
+            (("max_position_embeddings",), 131_071),
+            (("tie_word_embeddings",), True),
+            (("layer_group_size",), 3),
+            (("num_experts",), 127),
+            (("num_experts_per_tok",), 7),
+            (("num_shared_experts",), 0),
+            (("torch_dtype",), "float16"),
+            (("short_conv_kernel_size",), 3),
+            (("head_dim",), 127),
+            (("num_attention_heads",), 15),
+            (("no_kda_lora",), False),
+            (("kda_safe_gate",), False),
+            (("kda_lower_bound",), -4),
+            (("q_lora_rank",), 255),
+            (("kv_lora_rank",), 511),
+            (("qk_nope_head_dim",), 127),
+            (("qk_rope_head_dim",), 63),
+            (("qk_head_dim",), 191),
+            (("v_head_dim",), 127),
+            (("gated_attention_proj_granularity_type",), "token_wise"),
+            (("quantization_config",), None),
+            (("quantization_config", "quant_method"), "int4"),
+            (("quantization_config", "fmt"), "e5m2"),
+            (("quantization_config", "scale_fmt"), "fp32"),
+            (("quantization_config", "activation_scheme"), "static"),
+            (("quantization_config", "weight_block_size"), [64, 128]),
         )
-        invalid_cases.append((wrong_config_class, "BailingMoeV3Config"))
-
-        wrong_model_class = valid_fp8_config()
-        wrong_model_class["architectures"] = ["AutoModelForCausalLM"]
-        invalid_cases.append((wrong_model_class, "BailingMoeV3ForCausalLM"))
-
-        wrong_revision = valid_fp8_config()
-        wrong_revision["_commit_hash"] = "0" * 40
-        invalid_cases.append((wrong_revision, "revision"))
-
-        for config, message in invalid_cases:
-            with self.subTest(message=message):
+        for path, value in mutations:
+            with self.subTest(field=".".join(path)):
+                config = copy.deepcopy(valid_fp8_config())
+                target = config
+                for key in path[:-1]:
+                    target = cast(dict[str, object], target[key])
+                target[path[-1]] = value
                 assert_runtime_error(
                     self,
                     validate_fp8_config,
-                    message,
+                    "model|revision|config|architecture|hidden|layer|vocab|context|embedding|group|expert|dtype|KDA|MLA|FP8|quant|precision",
                     config,
                 )
 

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
+from project01_student_data import StructuredChatTrainingStream
 from project01_student_generation import (
     MAX_CONTEXT_TOKENS,
     build_out_of_box_prompt_ids,
@@ -14,66 +17,89 @@ from project01_student_generation import (
 from run_project01_student_out_of_box import CHECKPOINT_PATH, MAX_NEW_TOKENS
 
 
+EOG_TOKEN = "<|role_end|>"
+EOG_TOKEN_ID = 156_895
+SYSTEM_ROLE = "<role>SYSTEM</role>"
+HUMAN_ROLE = "<role>HUMAN</role>"
+ASSISTANT_ROLE = "<role>ASSISTANT</role>"
+THINK_PREFIX = "\n<think></think>"
+
 LING_CHAT_TEMPLATE = (
-    "{{ bos_token }}<|system|>\nYou are Ling.\n"
+    "{{ bos_token }}"
     "{% for message in messages %}"
-    "<|{{ message.role }}|><|turn>"
-    "{% if message.role == 'assistant' %}model{% else %}user{% endif %}\n"
-    "{{ message.content }}<turn|>\n"
+    "{% if message.role == 'system' %}<role>SYSTEM</role>"
+    "{% elif message.role == 'user' %}<role>HUMAN</role>"
+    "{% elif message.role == 'assistant' %}<role>ASSISTANT</role>"
+    "{% else %}{{ raise_exception('unsupported role') }}{% endif %}"
+    "\n{% if message.role == 'assistant' %}<think></think>{% endif %}"
+    "{{ message.content }}<|role_end|>\n"
     "{% endfor %}"
+    "{% if add_generation_prompt %}<role>ASSISTANT</role>\n<think></think>{% endif %}"
 )
 
 
 class FakeLingTokenizer:
     bos_token_id = 1
-    eos_token_id = 3
-    eog_token_id = 4
-    system_token_id = 5
-    user_token_id = 6
-    assistant_token_id = 7
-    turn_start_token_id = 8
+    eos_token_id = EOG_TOKEN_ID
+    eog_token_id = EOG_TOKEN_ID
     ling_template_only_token_id = 42
 
     _PIECE_TO_ID = {
         "<bos>": bos_token_id,
-        "<eos>": eos_token_id,
-        "<turn|>": eog_token_id,
-        "<|system|>": system_token_id,
-        "<|user|>": user_token_id,
-        "<|assistant|>": assistant_token_id,
-        "<|turn>": turn_start_token_id,
+        EOG_TOKEN: eog_token_id,
+        SYSTEM_ROLE: 5,
+        HUMAN_ROLE: 6,
+        ASSISTANT_ROLE: 7,
+        "<think>": 8,
+        "</think>": 9,
     }
     _ID_TO_PIECE = {token_id: piece for piece, token_id in _PIECE_TO_ID.items()}
     special_token_ids = frozenset(_ID_TO_PIECE)
 
     def __init__(self) -> None:
-        self.apply_chat_template_calls: list[tuple[tuple[tuple[str, str], ...], bool, bool]] = []
+        self.apply_chat_template_calls: list[
+            tuple[tuple[tuple[str, str], ...], bool, bool, bool]
+        ] = []
+
+    def _render(
+        self,
+        messages: tuple[tuple[str, str], ...],
+        *,
+        add_generation_prompt: bool,
+    ) -> str:
+        rendered = "<bos>"
+        roles = {
+            "system": SYSTEM_ROLE,
+            "user": HUMAN_ROLE,
+            "assistant": ASSISTANT_ROLE,
+        }
+        for role, content in messages:
+            if role not in roles:
+                raise ValueError(f"unsupported fake Ling role: {role}")
+            rendered += roles[role] + "\n"
+            if role == "assistant":
+                rendered += "<think></think>"
+            rendered += content + EOG_TOKEN + "\n"
+        if add_generation_prompt:
+            rendered += ASSISTANT_ROLE + THINK_PREFIX
+        return rendered
 
     def apply_chat_template(
         self,
         messages: list[dict[str, str]],
         tokenize: bool,
         add_generation_prompt: bool,
+        enable_thinking: bool,
     ) -> list[int] | str:
         normalized = tuple((message["role"], message["content"]) for message in messages)
         self.apply_chat_template_calls.append(
-            (normalized, bool(tokenize), bool(add_generation_prompt))
+            (normalized, bool(tokenize), bool(add_generation_prompt), bool(enable_thinking))
         )
-        rendered = "<bos><|system|>\nYou are Ling.\n"
-        for role, content in normalized:
-            role_label = "model" if role == "assistant" else "user"
-            rendered += f"<|{role}|><|turn>{role_label}\n{content}<turn|>\n"
-        if add_generation_prompt:
-            rendered += "<|assistant|><|turn>model\n"
+        if enable_thinking:
+            raise AssertionError("Ling non-thinking fixture requires enable_thinking=False")
+        rendered = self._render(normalized, add_generation_prompt=add_generation_prompt)
         if tokenize:
-            return [
-                self.bos_token_id,
-                self.system_token_id,
-                self.user_token_id,
-                self.eog_token_id,
-                self.assistant_token_id,
-                self.ling_template_only_token_id,
-            ]
+            return self.encode(rendered, out_type=int, add_bos=False, add_eos=False)
         return rendered
 
     def encode(
@@ -85,7 +111,7 @@ class FakeLingTokenizer:
         add_eos: bool,
     ) -> list[int]:
         if (out_type, add_bos, add_eos) != (int, False, False):
-            raise AssertionError("Ling fixture encoding must be explicit and identity-like")
+            raise AssertionError("Ling fixture encoding must disable implicit BOS/EOS")
         token_ids: list[int] = []
         cursor = 0
         pieces = sorted(self._PIECE_TO_ID, key=len, reverse=True)
@@ -121,64 +147,83 @@ class FakeLingTokenizer:
         return self._ID_TO_PIECE.get(token_id, f"piece-{token_id}")
 
     def piece_to_id(self, piece: str) -> int:
-        return self._PIECE_TO_ID.get(piece, 0)
+        return self._PIECE_TO_ID.get(piece, -1)
 
 
 class StudentGenerationTests(unittest.TestCase):
-    def test_ling_prompt_matches_structured_training_template_tokens(self) -> None:
+    def test_training_stream_and_oob_share_official_renderer_tokens(self) -> None:
         tokenizer = FakeLingTokenizer()
         prompt = "What is the capital of France?"
-        messages = [{"role": "user", "content": prompt}]
-        expected_call = ((("user", prompt),), True, True)
-        expected_ids = tokenizer.apply_chat_template(
-            messages,
-            tokenize=True,
-            add_generation_prompt=True,
-        )
-        self.assertIsInstance(expected_ids, list)
-        self.assertTrue(
-            {
-                tokenizer.system_token_id,
-                tokenizer.user_token_id,
-                tokenizer.assistant_token_id,
-            }.issubset(expected_ids)
-        )
+        answer = "Paris."
+        row = {
+            "conversations": [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": answer},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "sft_t2t.jsonl"
+            path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            try:
+                training = next(
+                    iter(
+                        StructuredChatTrainingStream(
+                            path,
+                            tokenizer,
+                            LING_CHAT_TEMPLATE,
+                            required_eligible_positions=1,
+                        )
+                    )
+                )
+            except (AttributeError, RuntimeError, TypeError) as error:
+                self.fail(f"Ling training renderer contract is missing: {error}")
+            try:
+                prompt_ids = build_out_of_box_prompt_ids(
+                    tokenizer,
+                    prompt,
+                    chat_template_source=LING_CHAT_TEMPLATE,
+                )
+            except (AttributeError, RuntimeError, TypeError) as error:
+                self.fail(f"Ling OOB renderer contract is missing: {error}")
 
-        try:
-            prompt_ids = build_out_of_box_prompt_ids(
-                tokenizer,
-                prompt,
-                chat_template_source=LING_CHAT_TEMPLATE,
-            )
-        except (AttributeError, RuntimeError, TypeError) as error:
-            self.fail(f"Ling OOB chat-template contract is missing: {error}")
-
+        expected_training_call = (
+            (("user", prompt), ("assistant", answer)),
+            True,
+            False,
+            False,
+        )
+        expected_oob_call = ((("user", prompt),), True, True, False)
         self.assertEqual(
             tokenizer.apply_chat_template_calls,
-            [expected_call, expected_call],
-            "training and OOB must call Ling apply_chat_template with identical arguments",
+            [expected_training_call, expected_oob_call],
+            "training and OOB must both call the official renderer with non-thinking mode",
         )
         self.assertEqual(
-            prompt_ids,
-            expected_ids,
-            "OOB must use the token IDs returned by Ling apply_chat_template",
+            training.teacher_ids[: len(prompt_ids)],
+            tuple(prompt_ids),
+            "OOB generation suffix must be the exact prefix of an assistant training turn",
         )
+        self.assertEqual(prompt_ids[-4:], tokenizer.encode(
+            ASSISTANT_ROLE + THINK_PREFIX,
+            out_type=int,
+            add_bos=False,
+            add_eos=False,
+        ))
 
-    def test_generation_stops_on_eog(self) -> None:
+    def test_generation_stops_on_official_eog(self) -> None:
         calls: list[tuple[int, ...]] = []
 
         def next_token(token_ids: tuple[int, ...]) -> int:
             calls.append(tuple(token_ids))
-            return FakeLingTokenizer.eog_token_id
+            return EOG_TOKEN_ID
 
         result = run_autoregressive_loop(
             (1, 2, 3),
             next_token=next_token,
-            eog_ids=frozenset({FakeLingTokenizer.eog_token_id}),
+            eog_ids=frozenset({EOG_TOKEN_ID}),
             max_context_tokens=MAX_CONTEXT_TOKENS,
         )
-
-        self.assertEqual(result.generated_ids, (FakeLingTokenizer.eog_token_id,))
+        self.assertEqual(result.generated_ids, (EOG_TOKEN_ID,))
         self.assertEqual(result.stop_reason, "eog")
         self.assertEqual(calls, [(1, 2, 3)])
 
@@ -195,10 +240,9 @@ class StudentGenerationTests(unittest.TestCase):
         result = run_autoregressive_loop(
             prompt_ids,
             next_token=next_token,
-            eog_ids=frozenset({FakeLingTokenizer.eog_token_id}),
+            eog_ids=frozenset({EOG_TOKEN_ID}),
             max_context_tokens=MAX_CONTEXT_TOKENS,
         )
-
         self.assertEqual(MAX_CONTEXT_TOKENS, 131_072)
         self.assertEqual(result.generated_ids, (2,))
         self.assertEqual(result.stop_reason, "context_exhausted")
@@ -208,11 +252,10 @@ class StudentGenerationTests(unittest.TestCase):
         result = run_autoregressive_loop(
             (1, 2, 3),
             next_token=lambda _token_ids: 9,
-            eog_ids=frozenset({FakeLingTokenizer.eog_token_id}),
+            eog_ids=frozenset({EOG_TOKEN_ID}),
             max_context_tokens=MAX_CONTEXT_TOKENS,
             max_new_tokens=MAX_NEW_TOKENS,
         )
-
         self.assertEqual(MAX_NEW_TOKENS, 16)
         self.assertEqual(result.generated_ids, (9,) * 16)
         self.assertEqual(result.stop_reason, "max_new_tokens")
@@ -223,21 +266,14 @@ class StudentGenerationTests(unittest.TestCase):
             Path("artifacts/project01/run/checkpoints/phase1-rolling.pt"),
         )
 
-    def test_visible_decode_removes_special_tokens(self) -> None:
+    def test_visible_decode_removes_official_role_and_eog_tokens(self) -> None:
         tokenizer = FakeLingTokenizer()
-        paris_ids = tokenizer.encode(
-            "Paris",
-            out_type=int,
-            add_bos=False,
-            add_eos=False,
-        )
+        paris_ids = tokenizer.encode("Paris", out_type=int, add_bos=False, add_eos=False)
         token_ids = [
-            tokenizer.system_token_id,
+            tokenizer._PIECE_TO_ID[ASSISTANT_ROLE],
             *paris_ids,
-            tokenizer.eos_token_id,
-            tokenizer.eog_token_id,
+            EOG_TOKEN_ID,
         ]
-
         self.assertEqual(
             decode_visible_tokens(tokenizer, token_ids, tokenizer.special_token_ids),
             "Paris",

@@ -225,7 +225,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
             manifest_path = root / "targets.json"
             expected = TeacherTargetManifest(
                 status="complete",
-                profile_name="local_100m",
+                profile_name="ling_phase1",
                 teacher_model_revision=TEACHER_MODEL_REVISION,
                 runtime_commit=RUNTIME_COMMIT,
                 shards=shards,
@@ -247,7 +247,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
                 actual = load_teacher_target_manifest_strict(
                     manifest_path,
                     target_dir=root,
-                    expected_profile_name="local_100m",
+                    expected_profile_name="ling_phase1",
                     expected_teacher_model_revision=TEACHER_MODEL_REVISION,
                     expected_runtime_commit=RUNTIME_COMMIT,
                     require_complete=True,
@@ -272,7 +272,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
         )
         manifest = TeacherTargetManifest(
             status="complete",
-            profile_name="local_100m",
+            profile_name="ling_phase1",
             teacher_model_revision=TEACHER_MODEL_REVISION,
             runtime_commit=RUNTIME_COMMIT,
             shards=shards,
@@ -391,7 +391,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
                 self.assertEqual(column.compression, "UNCOMPRESSED")
                 self.assertNotIn("RLE_DICTIONARY", column.encodings)
 
-    def test_manifest_json_has_exact_v5_schema_and_provenance(self) -> None:
+    def test_manifest_json_has_exact_v7_schema_and_provenance(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             shard = write_teacher_target_shard_atomic(
@@ -400,7 +400,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
             manifest_path = root / "targets.json"
             manifest = TeacherTargetManifest(
                 status="complete",
-                profile_name="local_100m",
+                profile_name="ling_phase1",
                 teacher_model_revision=TEACHER_MODEL_REVISION,
                 runtime_commit=RUNTIME_COMMIT,
                 shards=(shard,),
@@ -409,9 +409,9 @@ class TeacherTargetParquetTests(unittest.TestCase):
 
             payload = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(set(payload), EXPECTED_MANIFEST_JSON_KEYS)
-            self.assertEqual(payload["schema_version"], 5)
+            self.assertEqual(payload["schema_version"], 7)
             self.assertEqual(payload["status"], "complete")
-            self.assertEqual(payload["profile_name"], "local_100m")
+            self.assertEqual(payload["profile_name"], "ling_phase1")
             self.assertEqual(
                 payload["teacher_model_revision"],
                 TEACHER_MODEL_REVISION,
@@ -445,7 +445,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
             manifest_path = root / "targets.json"
             expected = TeacherTargetManifest(
                 status="complete",
-                profile_name="local_100m",
+                profile_name="ling_phase1",
                 teacher_model_revision=TEACHER_MODEL_REVISION,
                 runtime_commit=RUNTIME_COMMIT,
                 shards=(first, second),
@@ -454,7 +454,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
             actual = load_teacher_target_manifest_strict(
                 manifest_path,
                 target_dir=root,
-                expected_profile_name="local_100m",
+                expected_profile_name="ling_phase1",
                 expected_teacher_model_revision=TEACHER_MODEL_REVISION,
                 expected_runtime_commit=RUNTIME_COMMIT,
                 require_complete=True,
@@ -468,7 +468,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
                 load_teacher_target_manifest_strict(
                     manifest_path,
                     target_dir=root,
-                    expected_profile_name="local_100m",
+                    expected_profile_name="ling_phase1",
                     expected_teacher_model_revision=TEACHER_MODEL_REVISION,
                     expected_runtime_commit=RUNTIME_COMMIT,
                 )
@@ -482,7 +482,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
             manifest_path = root / "targets.json"
             manifest = TeacherTargetManifest(
                 status="in_progress",
-                profile_name="local_100m",
+                profile_name="ling_phase1",
                 teacher_model_revision=TEACHER_MODEL_REVISION,
                 runtime_commit=RUNTIME_COMMIT,
                 shards=(listed,),
@@ -496,7 +496,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
                 load_teacher_target_manifest_strict(
                     manifest_path,
                     target_dir=root,
-                    expected_profile_name="local_100m",
+                    expected_profile_name="ling_phase1",
                     expected_teacher_model_revision=TEACHER_MODEL_REVISION,
                     expected_runtime_commit=RUNTIME_COMMIT,
                 )
@@ -507,7 +507,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
                 load_teacher_target_manifest_strict(
                     manifest_path,
                     target_dir=root,
-                    expected_profile_name="local_100m",
+                    expected_profile_name="ling_phase1",
                     expected_teacher_model_revision=TEACHER_MODEL_REVISION,
                     expected_runtime_commit=RUNTIME_COMMIT,
                 )
@@ -521,7 +521,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
             manifest_path = root / "targets.json"
             manifest = TeacherTargetManifest(
                 status="complete",
-                profile_name="local_100m",
+                profile_name="ling_phase1",
                 teacher_model_revision=TEACHER_MODEL_REVISION,
                 runtime_commit=RUNTIME_COMMIT,
                 shards=(listed,),
@@ -536,7 +536,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
                     load_teacher_target_manifest_strict(
                         manifest_path,
                         target_dir=root,
-                        expected_profile_name="local_100m",
+                        expected_profile_name="ling_phase1",
                         expected_teacher_model_revision=expected_teacher_revision,
                         expected_runtime_commit=expected_runtime_commit,
                     )
@@ -550,7 +550,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "physical rows"):
                 TeacherTargetManifest(
                     status="complete",
-                    profile_name="local_100m",
+                    profile_name="ling_phase1",
                     teacher_model_revision=TEACHER_MODEL_REVISION,
                     runtime_commit=RUNTIME_COMMIT,
                     shards=(first, earlier),
@@ -563,7 +563,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
                     manifest_path,
                     TeacherTargetManifest(
                         status="in_progress",
-                        profile_name="local_100m",
+                        profile_name="ling_phase1",
                         teacher_model_revision=TEACHER_MODEL_REVISION,
                         runtime_commit=RUNTIME_COMMIT,
                         shards=(first,),

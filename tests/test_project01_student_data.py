@@ -14,7 +14,7 @@ import numpy as np
 from project01_student_data import (
     LogicalSequence,
     STATIC_BUCKET_TOKENS,
-    StructuredChatTrainingStream,
+    StructuredChatTrainingStream as _StructuredChatTrainingStream,
     _ordered_bounded_map,
     pack_student_batch,
     pack_static_student_bucket,
@@ -24,18 +24,72 @@ from project01_student_data import (
 
 class FakeLingTokenizer:
     BOS = "<bos>"
-    TURN_START = "<|turn>"
-    TURN_END = "<turn|>"
+    EOG = "<|role_end|>"
+    EOG_ID = 156_895
+    SYSTEM_ROLE = "<role>SYSTEM</role>"
+    HUMAN_ROLE = "<role>HUMAN</role>"
+    ASSISTANT_ROLE = "<role>ASSISTANT</role>"
+
+    def __init__(self) -> None:
+        self.apply_chat_template_calls: list[
+            tuple[tuple[tuple[str, str], ...], bool, bool, bool]
+        ] = []
 
     def bos_id(self) -> int:
         return 2
 
     def id_to_piece(self, token_id: int) -> str:
-        pieces = {2: self.BOS, 3: self.TURN_START, 4: self.TURN_END}
+        pieces = {
+            2: self.BOS,
+            self.EOG_ID: self.EOG,
+            3: self.SYSTEM_ROLE,
+            4: self.HUMAN_ROLE,
+            5: self.ASSISTANT_ROLE,
+            6: "<think>",
+            7: "</think>",
+        }
         return pieces.get(token_id, f"piece-{token_id}")
 
     def piece_to_id(self, piece: str) -> int:
-        return {self.BOS: 2, self.TURN_START: 3, self.TURN_END: 4}.get(piece, 0)
+        return {
+            self.BOS: 2,
+            self.EOG: self.EOG_ID,
+            self.SYSTEM_ROLE: 3,
+            self.HUMAN_ROLE: 4,
+            self.ASSISTANT_ROLE: 5,
+            "<think>": 6,
+            "</think>": 7,
+        }.get(piece, -1)
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        tokenize: bool,
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+    ) -> list[int] | str:
+        normalized = tuple((message["role"], message["content"]) for message in messages)
+        self.apply_chat_template_calls.append(
+            (normalized, bool(tokenize), bool(add_generation_prompt), bool(enable_thinking))
+        )
+        if enable_thinking:
+            raise AssertionError("Ling training fixture requires enable_thinking=False")
+        roles = {
+            "system": self.SYSTEM_ROLE,
+            "user": self.HUMAN_ROLE,
+            "assistant": self.ASSISTANT_ROLE,
+        }
+        rendered = self.BOS
+        for role, content in normalized:
+            rendered += roles[role] + "\n"
+            if role == "assistant":
+                rendered += "<think></think>"
+            rendered += content + self.EOG + "\n"
+        if add_generation_prompt:
+            rendered += self.ASSISTANT_ROLE + "\n<think></think>"
+        if tokenize:
+            return self.encode(rendered, out_type=int, add_bos=False, add_eos=False)
+        return rendered
 
     def encode(
         self,
@@ -50,15 +104,29 @@ class FakeLingTokenizer:
         ids: list[int] = []
         cursor = 0
         while cursor < len(text):
-            if text.startswith(self.TURN_START, cursor):
-                ids.append(3)
-                cursor += len(self.TURN_START)
-            elif text.startswith(self.TURN_END, cursor):
-                ids.append(4)
-                cursor += len(self.TURN_END)
-            else:
+            pieces = sorted(
+                (
+                    self.BOS,
+                    self.EOG,
+                    self.SYSTEM_ROLE,
+                    self.HUMAN_ROLE,
+                    self.ASSISTANT_ROLE,
+                    "<think>",
+                    "</think>",
+                ),
+                key=len,
+                reverse=True,
+            )
+            piece = next(
+                (candidate for candidate in pieces if text.startswith(candidate, cursor)),
+                None,
+            )
+            if piece is None:
                 ids.append(100 + ord(text[cursor]))
                 cursor += 1
+            else:
+                ids.append(self.piece_to_id(piece))
+                cursor += len(piece)
         return ids
 
 
@@ -66,14 +134,26 @@ STRUCTURED_TEMPLATE = (
     "{{ bos_token }}"
     "{% if enable_thinking %}BAD_THINK{% endif %}"
     "{% if tools %}BAD_TOOLS{% endif %}"
-    "{% if add_generation_prompt %}BAD_PROMPT{% endif %}"
-    "{% for message in messages %}<|turn>{{ message.role }}\n"
-    "{{ message.content }}"
+    "{% for message in messages %}"
+    "{% if message.role == 'system' %}<role>SYSTEM</role>"
+    "{% elif message.role == 'user' %}<role>HUMAN</role>"
+    "{% elif message.role == 'assistant' %}<role>ASSISTANT</role>{% endif %}\n"
+    "{% if message.role == 'assistant' %}<think></think>{% endif %}{{ message.content }}"
     "{% if message.reasoning is defined %}BAD_REASONING={{ message.reasoning }}{% endif %}"
     "{% if message.reasoning_content is defined %}"
     "BAD_REASONING_CONTENT={{ message.reasoning_content }}{% endif %}"
-    "<turn|>\n{% endfor %}"
+    "<|role_end|>\n{% endfor %}"
+    "{% if add_generation_prompt %}<role>ASSISTANT</role>\n<think></think>{% endif %}"
 )
+
+
+def StructuredChatTrainingStream(*args, **kwargs) -> _StructuredChatTrainingStream:
+    try:
+        return _StructuredChatTrainingStream(*args, **kwargs)
+    except RuntimeError as error:
+        raise AssertionError(
+            f"official Ling role/EOG training renderer is not implemented: {error}"
+        ) from error
 
 
 def write_jsonl(path: Path, rows: list[object]) -> None:
@@ -226,13 +306,14 @@ class StructuredChatStreamTests(unittest.TestCase):
                 ]
             }
         ]
+        tokenizer = FakeLingTokenizer()
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "sft_t2t.jsonl"
             write_jsonl(path, rows)
             sequences = list(
                 StructuredChatTrainingStream(
                     path,
-                    FakeLingTokenizer(),
+                    tokenizer,
                     STRUCTURED_TEMPLATE,
                     required_eligible_positions=1,
                 )
@@ -243,10 +324,14 @@ class StructuredChatStreamTests(unittest.TestCase):
         self.assertEqual(result.physical_row, 0)
         self.assertEqual(result.student_ids, result.teacher_ids)
         self.assertEqual(result.student_ids[0], 2)
-        self.assertEqual(result.student_ids.count(3), 5)
-        self.assertEqual(result.student_ids.count(4), 5)
+        self.assertEqual(result.student_ids.count(tokenizer.EOG_ID), 5)
+        self.assertEqual(result.student_ids.count(tokenizer.piece_to_id(tokenizer.SYSTEM_ROLE)), 1)
+        self.assertEqual(result.student_ids.count(tokenizer.piece_to_id(tokenizer.HUMAN_ROLE)), 2)
+        self.assertEqual(result.student_ids.count(tokenizer.piece_to_id(tokenizer.ASSISTANT_ROLE)), 2)
         decoded_characters = "".join(
-            chr(token_id - 100) for token_id in result.student_ids[1:] if token_id >= 100
+            chr(token_id - 100)
+            for token_id in result.student_ids[1:]
+            if 100 <= token_id < 1_000
         )
         self.assertNotIn("secret chain", decoded_characters)
         self.assertTrue(all(result.eligible_mask))
@@ -280,14 +365,25 @@ class StructuredChatStreamTests(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(result.teacher_ids[-1], tokenizer.piece_to_id("<turn|>"))
+        self.assertEqual(result.teacher_ids[-1], tokenizer.EOG_ID)
         self.assertNotEqual(result.teacher_ids[-1], newline_id)
         self.assertEqual(
+            result.teacher_ids.count(tokenizer.EOG_ID),
+            4,
+        )
+        assistant_prefix = (
+            tokenizer.piece_to_id(tokenizer.ASSISTANT_ROLE),
+            newline_id,
+            tokenizer.piece_to_id("<think>"),
+            tokenizer.piece_to_id("</think>"),
+        )
+        self.assertEqual(
             sum(
-                result.teacher_ids[index : index + 3] == (4, newline_id, 3)
-                for index in range(len(result.teacher_ids) - 2)
+                result.teacher_ids[index : index + len(assistant_prefix)]
+                == assistant_prefix
+                for index in range(len(result.teacher_ids) - len(assistant_prefix) + 1)
             ),
-            3,
+            2,
         )
 
     def test_unexpected_complete_conversation_suffix_fails_loudly(self) -> None:
@@ -367,15 +463,14 @@ class StructuredChatStreamTests(unittest.TestCase):
             },
         ]
         tokenizer = FakeLingTokenizer()
-        first_rendered = "<bos><|turn>user\nA<turn|>\n<|turn>assistant\nB<turn|>\n"
-        first_length = 1 + len(
-            tokenizer.encode(
-                first_rendered[len(tokenizer.BOS) :],
-                out_type=int,
-                add_bos=False,
-                add_eos=False,
-            )
-        ) - 1
+        first_ids = tokenizer.apply_chat_template(
+            rows[0]["conversations"],
+            tokenize=True,
+            add_generation_prompt=False,
+            enable_thinking=False,
+        )
+        self.assertIsInstance(first_ids, list)
+        first_length = len(first_ids) - 1
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "sft_t2t.jsonl"
             write_jsonl(path, rows)

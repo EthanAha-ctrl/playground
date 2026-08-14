@@ -54,6 +54,8 @@ LING_PROFILE_NAME = "ling_phase1"
 LING_TEACHER_MODEL_REVISION = "94219734724fb6be94c2d5574333b499cf8cb632"
 LING_RUNTIME_COMMIT = "92c1041123ddd8b40ae6faf7eafabac71a4c0b34"
 PHASE1_ELIGIBLE_TOKEN_BUDGET = 1_870_000_000
+LING_SCHEMA_VERSION = 7
+ROLLING_CHECKPOINT_NAME = "phase1-rolling.pt"
 
 
 def phase1_cursor(
@@ -113,7 +115,7 @@ class SchedulerAndMetricTests(unittest.TestCase):
 
     def test_short_resume_metadata_restores_exact_progress(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "short-rolling.pt"
+            path = Path(temporary) / ROLLING_CHECKPOINT_NAME
             provenance = self._resume_checkpoint(path)
             resume = load_short_resume_checkpoint(
                 path,
@@ -130,7 +132,7 @@ class SchedulerAndMetricTests(unittest.TestCase):
 
     def test_epoch_driven_resume_has_no_synthetic_remaining_token_budget(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "short-rolling.pt"
+            path = Path(temporary) / ROLLING_CHECKPOINT_NAME
             provenance = self._resume_checkpoint(path)
 
             resume = load_short_resume_checkpoint(
@@ -145,7 +147,7 @@ class SchedulerAndMetricTests(unittest.TestCase):
 
     def test_phase1_resume_rejects_profile_and_completed_budget(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "short-rolling.pt"
+            path = Path(temporary) / ROLLING_CHECKPOINT_NAME
             provenance = self._resume_checkpoint(path)
             with self.assertRaisesRegex(RuntimeError, "profile"):
                 load_short_resume_checkpoint(
@@ -421,8 +423,8 @@ class TeacherTargetBoundaryTests(unittest.TestCase):
                 self.prefinal_outputs[hidden_layer_numbers[0]] = final_output
                 self.final_output = final_output
                 yield 0, tokens.numel(), SimpleNamespace(
-                    hidden_states={hidden_layer_numbers[0]: final_output},
                     router_inputs=router_inputs,
+                    final_output=final_output,
                 )
 
         batch = SimpleNamespace(
@@ -460,7 +462,13 @@ class TeacherTargetBoundaryTests(unittest.TestCase):
             "train_project01_student.torch.ones",
             side_effect=cpu_ones,
         ):
-            targets = collect_teacher_targets(teacher, batch, chunk_size=2)
+            try:
+                targets = collect_teacher_targets(teacher, batch, chunk_size=2)
+            except (AttributeError, TypeError, RuntimeError) as error:
+                self.fail(
+                    "collector must consume only router_inputs + final_output payloads: "
+                    f"{error}"
+                )
 
         problems: list[str] = []
         if FINAL_OUTPUT_TEACHER_LAYER != 24:
@@ -611,33 +619,6 @@ class OptimizerTests(unittest.TestCase):
                 optimizer=optimizer,
                 scheduler=Schedule(),
             )
-
-    @staticmethod
-    def _tail_student() -> Project01Student:
-        architecture = StudentArchitecture(
-            layers=12,
-            hidden_size=8,
-            q_heads=2,
-            local_kv_heads=1,
-            full_kv_heads=1,
-            local_head_dim=4,
-            full_head_dim=4,
-            intermediate_size=12,
-            vocab_size=16,
-            max_physical_tokens=32,
-            short_max_sequence_tokens=16,
-            sliding_window=8,
-        )
-
-        def unused_attention(*_args):
-            raise AssertionError("optimizer construction must not run attention")
-
-        return Project01Student(
-            architecture,
-            frozen_embedding=torch.zeros(16, 8, dtype=torch.bfloat16),
-            sliding_attention_impl=unused_attention,
-            full_attention_impl=unused_attention,
-        )
 
     def test_token_weighted_accumulation_normalizes_once(self) -> None:
         parameter = torch.nn.Parameter(torch.tensor([1.0], dtype=torch.bfloat16))

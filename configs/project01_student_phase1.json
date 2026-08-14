@@ -1,12 +1,66 @@
 {
+  "schema_version": 7,
+  "profile_name": "ling_phase1",
   "teacher": {
     "model": "inclusionAI/Ling-3.0-tiny-fp8",
     "revision": "94219734724fb6be94c2d5574333b499cf8cb632",
-    "model_class": "BailingMoeV3ForCausalLM",
+    "model_type": "bailing_hybrid",
+    "config_class": "BailingMoeV3Config",
+    "architecture": "BailingMoeV3ForCausalLM",
     "runtime_repository": "https://github.com/inclusionAI/vllm-ling-v3.git",
     "runtime_branch": "ling_3_0",
     "runtime_commit": "92c1041123ddd8b40ae6faf7eafabac71a4c0b34",
-    "weight_precision": "fp8"
+    "weight_precision": "fp8",
+    "compute_dtype": "bfloat16"
+  },
+  "teacher_runtime": {
+    "hidden_size": 1536,
+    "num_hidden_layers": 24,
+    "vocab_size": 157184,
+    "max_position_embeddings": 131072,
+    "tie_word_embeddings": false,
+    "layer_group_size": 4,
+    "attention_pattern": ["KDA", "KDA", "KDA", "MLA"],
+    "num_experts": 128,
+    "num_experts_per_tok": 8,
+    "num_shared_experts": 1,
+    "torch_dtype": "bfloat16",
+    "quantization": {
+      "quant_method": "fp8",
+      "fmt": "e4m3",
+      "scale_fmt": "ue8m0",
+      "activation_scheme": "dynamic",
+      "weight_block_size": [128, 128]
+    },
+    "kda": {
+      "short_conv_kernel_size": 4,
+      "head_dim": 128,
+      "num_attention_heads": 16,
+      "no_kda_lora": true,
+      "kda_safe_gate": true,
+      "kda_lower_bound": -5,
+      "state": ["q_proj", "k_proj", "v_proj", "q_conv1d", "k_conv1d", "v_conv1d", "A_log", "f_proj", "dt_bias", "b_proj", "g_proj", "o_norm", "o_proj"]
+    },
+    "mla": {
+      "q_lora_rank": 256,
+      "kv_lora_rank": 512,
+      "qk_nope_head_dim": 128,
+      "qk_rope_head_dim": 64,
+      "qk_head_dim": 192,
+      "v_head_dim": 128,
+      "gated_attention_proj_granularity_type": "head_wise",
+      "state": ["q_a_proj", "q_a_layernorm", "q_b_proj", "kv_a_proj_with_mqa", "kv_a_layernorm", "kv_b_proj", "g_proj", "dense"]
+    }
+  },
+  "tokenizer": {
+    "eog_token": "<|role_end|>",
+    "eog_token_id": 156895,
+    "system_role": "<role>SYSTEM</role>",
+    "human_role": "<role>HUMAN</role>",
+    "assistant_role": "<role>ASSISTANT</role>",
+    "enable_thinking": false,
+    "generation_suffix": "<role>ASSISTANT</role>\n<think></think>",
+    "assistant_training_prefix": "\n<think></think>"
   },
   "architecture": {
     "layers": 12,
@@ -15,6 +69,7 @@
     "max_context_tokens": 131072,
     "attention_pattern": ["KDA", "KDA", "KDA", "MLA"],
     "attention_groups": 3,
+    "layer_group_size": 4,
     "tie_word_embeddings": false
   },
   "supervision": {
@@ -25,8 +80,11 @@
     "final_output_capture": "pre_final_normalization"
   },
   "vocabulary": {
-    "input_embedding": "teacher_checkpoint",
-    "lm_head": "teacher_checkpoint",
+    "checkpoint_format": "indexed_safetensors",
+    "index_file": "model.safetensors.index.json",
+    "input_embedding_key": "model.word_embeddings.weight",
+    "lm_head_key": "lm_head.weight",
+    "final_norm_key": "model.norm.weight",
     "tables_independent": true,
     "frozen": true
   },
@@ -51,6 +109,11 @@
     "rolling_checkpoint_tokens": 10000000,
     "warmup_fraction": 0.02,
     "final_lr_fraction": 0.1
+  },
+  "checkpoint": {
+    "schema_version": 7,
+    "profile_name": "ling_phase1",
+    "rolling_filename": "phase1-rolling.pt"
   },
   "paths": {
     "structured_corpus": "/mnt/s8t/dataset-corpus/jingyaogong/minimind_dataset/sft_t2t.jsonl"

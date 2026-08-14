@@ -32,6 +32,8 @@ from project01_student_checkpoint import (
 
 LING_ROUTER_TEACHER_LAYERS = tuple(range(2, 25, 2))
 LING_PROFILE_NAME = "ling_phase1"
+LING_SCHEMA_VERSION = 7
+ROLLING_CHECKPOINT_NAME = "phase1-rolling.pt"
 KNOWN_RETIRED_PHASES = frozenset(
     {
         "short_structured",
@@ -43,7 +45,6 @@ KNOWN_RETIRED_PHASES = frozenset(
 KNOWN_RETIRED_PROFILES = frozenset(
     {
         "unified_phase1",
-        "local_100m",
         "server_350m",
         "full_10b",
     }
@@ -159,7 +160,7 @@ def validate_ling_periodic_metrics(
     missing = set(LING_PERIODIC_EVAL_FIELDS) - set(row)
     if missing:
         raise ValueError("periodic metrics must use the exact Ling 12-router schema")
-    if row["schema_version"] != 1 or row["objective"] != HIDDEN_OBJECTIVE:
+    if row["schema_version"] != 7 or row["objective"] != HIDDEN_OBJECTIVE:
         raise ValueError("periodic metrics have invalid Ling metadata")
     for field in ("global_eligible_tokens", "prompt_count"):
         if type(row[field]) is not int or row[field] <= 0:
@@ -341,7 +342,7 @@ def production_cursor_for_phase(phase: str) -> TrainingCursor:
 
 class CheckpointTests(unittest.TestCase):
     def test_checkpoint_schema_is_strict_ling_phase1_generation(self) -> None:
-        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, 6)
+        self.assertEqual(CHECKPOINT_SCHEMA_VERSION, LING_SCHEMA_VERSION)
         self.assertEqual(
             tuple(field.name for field in dataclasses.fields(TrainingCursor)),
             (
@@ -480,7 +481,7 @@ class CheckpointTests(unittest.TestCase):
 
     def test_short_rolling_checkpoint_atomically_replaces_older_progress(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "short-rolling.pt"
+            path = Path(temporary) / ROLLING_CHECKPOINT_NAME
             first = fixture_state()
             second = CheckpointState(
                 **{
@@ -517,7 +518,7 @@ class CheckpointTests(unittest.TestCase):
 
     def test_short_rolling_checkpoint_rejects_complete_phase1_budget(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "short-rolling.pt"
+            path = Path(temporary) / ROLLING_CHECKPOINT_NAME
             state = fixture_state()
             complete_budget = CheckpointState(
                 **{
@@ -731,7 +732,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
         from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
         metrics = {
-            "schema_version": 1,
+            "schema_version": LING_SCHEMA_VERSION,
             "objective": HIDDEN_OBJECTIVE,
             "global_eligible_tokens": 10_000_000,
             "prompt_count": 10,
@@ -799,7 +800,7 @@ class UpdateAndMetricsTests(unittest.TestCase):
             **alignment_metric_fields(),
         }
         periodic = {
-            "schema_version": 1,
+            "schema_version": LING_SCHEMA_VERSION,
             "objective": HIDDEN_OBJECTIVE,
             "global_eligible_tokens": step,
             "prompt_count": 10,

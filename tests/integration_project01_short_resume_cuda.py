@@ -22,6 +22,8 @@ from train_project01_student import reconcile_short_resume_metrics
 
 
 LING_PROFILE_NAME = "ling_phase1"
+LING_SCHEMA_VERSION = 7
+ROLLING_CHECKPOINT_NAME = "phase1-rolling.pt"
 LING_TEACHER_MODEL_REVISION = "94219734724fb6be94c2d5574333b499cf8cb632"
 LING_RUNTIME_COMMIT = "92c1041123ddd8b40ae6faf7eafabac71a4c0b34"
 
@@ -76,7 +78,7 @@ def run_gate(workspace: Path) -> dict[str, object]:
         raise RuntimeError("CUDA resume gate requires CUDA")
     workspace = Path(workspace)
     workspace.mkdir(parents=True, exist_ok=False)
-    checkpoint_path = workspace / "short-rolling.pt"
+    checkpoint_path = workspace / ROLLING_CHECKPOINT_NAME
     metrics_path = workspace / "metrics.jsonl"
     provenance = {
         "gate": "project01-phase1-resume-cuda-v1",
@@ -186,7 +188,7 @@ def run_gate(workspace: Path) -> dict[str, object]:
     if metric_rows != [{"step": 1, "global_eligible_tokens": 32}]:
         raise RuntimeError("CUDA resume gate did not trim speculative metrics")
     return {
-        "schema_version": 1,
+        "schema_version": LING_SCHEMA_VERSION,
         "status": "passed",
         "first_loss": first_loss,
         "second_loss": second_loss,

@@ -36,7 +36,7 @@ def fake_records() -> list[dict[str, object]]:
             "stop_reason": "eog" if index % 2 == 0 else "context_exhausted",
             "generated_token_ids": [2, 3, 4],
             "generated_text": "answer",
-            "markers": ["<turn|>"],
+            "markers": ["<|role_end|>"],
             "non_finite_count": 0,
         }
         for index in range(1, 4)

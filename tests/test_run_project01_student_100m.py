@@ -15,9 +15,27 @@ from run_project01_student_100m import (
 
 
 PHASE1_TRAINING_STAGE = "short-distill"
+ROLLING_CHECKPOINT_NAME = "phase1-rolling.pt"
 
 
 class ControllerTests(unittest.TestCase):
+    def test_production_entrypoints_share_one_rolling_checkpoint_filename(self) -> None:
+        production_sources = (
+            Path("train_project01_student.py"),
+            Path("run_project01_student_100m.py"),
+            Path("run_project01_student_out_of_box.py"),
+        )
+        problems: list[str] = []
+        retired_name = "short-" + "rolling.pt"
+        for path in production_sources:
+            source = path.read_text(encoding="utf-8")
+            if ROLLING_CHECKPOINT_NAME not in source:
+                problems.append(f"{path} does not name {ROLLING_CHECKPOINT_NAME}")
+            if retired_name in source:
+                problems.append(f"{path} still names the retired rolling checkpoint")
+        if problems:
+            self.fail("production rolling path mismatch: " + "; ".join(problems))
+
     def test_controller_defaults_to_canonical_phase1_profile(self) -> None:
         parsed = parse_cli(
             [
@@ -31,7 +49,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(parsed.profile, Path("configs/project01_student_phase1.json"))
 
     def test_resume_checkpoint_is_forwarded_to_the_only_phase1_command(self) -> None:
-        checkpoint = Path("artifacts/project01/run/checkpoints/short-rolling.pt")
+        checkpoint = Path("artifacts/project01/run/checkpoints") / ROLLING_CHECKPOINT_NAME
         commands = build_stage_commands(
             profile=Path("configs/project01_student_phase1.json"),
             gate_report=Path("reports/gate.json"),
@@ -52,7 +70,7 @@ class ControllerTests(unittest.TestCase):
     def test_controller_resume_accepts_existing_directory_and_interrupted_child(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             output_dir = Path(temporary) / "run"
-            checkpoint = output_dir / "checkpoints" / "short-rolling.pt"
+            checkpoint = output_dir / "checkpoints" / ROLLING_CHECKPOINT_NAME
             checkpoint.parent.mkdir(parents=True)
             checkpoint.write_bytes(b"checkpoint")
             (output_dir / "metrics.jsonl").write_text("{}\n", encoding="utf-8")

@@ -75,8 +75,8 @@ def validate_ling_periodic_payload(metrics: Mapping[str, object]) -> dict[str, o
         )
     if row["objective"] != HIDDEN_OBJECTIVE:
         raise ValueError("publication payload has the wrong objective")
-    if row["schema_version"] != 1:
-        raise ValueError("publication payload schema_version must be 1")
+    if row["schema_version"] != 7:
+        raise ValueError("publication payload schema_version must be 7")
     for field in ("global_eligible_tokens", "prompt_count"):
         value = row[field]
         if type(value) is not int or value <= 0:
@@ -112,7 +112,7 @@ def validate_ling_periodic_payload(metrics: Mapping[str, object]) -> dict[str, o
 
 def ling_periodic_metrics_payload(global_tokens: int) -> dict[str, object]:
     metrics: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 7,
         "objective": HIDDEN_OBJECTIVE,
         "global_eligible_tokens": global_tokens,
         "prompt_count": 10,
