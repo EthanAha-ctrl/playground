@@ -94,6 +94,43 @@ def _patch_fixture(
     return repository, patch, head, preimages, allowed_dirty
 
 
+def _two_target_patch_fixture(
+    tmp_path: Path,
+) -> tuple[Path, Path, str, dict[str, str], dict[str, str]]:
+    repository = tmp_path / "source"
+    repository.mkdir()
+    _git(repository, "init", "-q")
+    _git(repository, "config", "user.name", "Ling Test")
+    _git(repository, "config", "user.email", "ling-test@example.invalid")
+    targets = {
+        "first.txt": ("first before\n", "first after\n"),
+        "second.txt": ("second before\n", "second after\n"),
+    }
+    allowed = repository / "allowed.txt"
+    for relative, (before, _) in targets.items():
+        (repository / relative).write_text(before, encoding="utf-8")
+    allowed.write_text("clean\n", encoding="utf-8")
+    _git(repository, "add", *targets, "allowed.txt")
+    _git(repository, "commit", "-q", "-m", "fixture")
+    head = _git(repository, "rev-parse", "HEAD")
+    preimages = {
+        relative: _sha256(repository / relative) for relative in targets
+    }
+
+    for relative, (_, after) in targets.items():
+        (repository / relative).write_text(after, encoding="utf-8")
+    patch = tmp_path / "change.patch"
+    patch.write_text(
+        _git(repository, "diff", "--", *targets) + "\n",
+        encoding="utf-8",
+    )
+    _git(repository, "restore", *targets)
+
+    allowed.write_text("approved local change\n", encoding="utf-8")
+    allowed_dirty = {"allowed.txt": _sha256(allowed)}
+    return repository, patch, head, preimages, allowed_dirty
+
+
 def _xformers_source_fixture(tmp_path: Path):
     child_repositories: dict[str, Path] = {}
     for name in ("composable_kernel_tiled", "cutlass"):
@@ -212,7 +249,8 @@ def _runtime_receipt_fixture(tmp_path: Path):
         digest=_canonical_digest(provenance_payload),
     )
     installed_roots: dict[str, dict[str, Path]] = {}
-    for distribution, root_name in (("xformers", "xformers"), ("fla-core", "fla")):
+    distributions = (("xformers", "xformers"), ("fla-core", "fla"))
+    for distribution, root_name in distributions:
         root = tmp_path / "installed" / root_name
         root.mkdir(parents=True)
         (root / "__init__.py").write_text(
@@ -399,6 +437,68 @@ def test_patch_installer_checks_then_applies_and_records_hashes(
         "target.txt": _sha256(repository / "target.txt")
     }
     assert receipt["allowed_dirty_sha256"] == allowed_dirty
+
+
+def test_patch_installer_accepts_exact_postimage_without_reapplying(
+    tmp_path: Path,
+) -> None:
+    repository, patch, head, preimages, allowed_dirty = _patch_fixture(tmp_path)
+
+    first_receipt = apply_verified_patch(
+        repository,
+        patch,
+        expected_head=head,
+        preimage_hashes=preimages,
+        allowed_dirty_files=allowed_dirty,
+    )
+    second_receipt = apply_verified_patch(
+        repository,
+        patch,
+        expected_head=head,
+        preimage_hashes=preimages,
+        allowed_dirty_files=allowed_dirty,
+    )
+
+    assert (repository / "target.txt").read_text(encoding="utf-8") == "after\n"
+    assert second_receipt == first_receipt
+
+
+@pytest.mark.parametrize("state", ("mixed", "drift"))
+def test_patch_installer_rejects_mixed_or_drifted_target_state(
+    tmp_path: Path,
+    state: str,
+) -> None:
+    repository, patch, head, preimages, allowed_dirty = (
+        _two_target_patch_fixture(tmp_path)
+    )
+    apply_verified_patch(
+        repository,
+        patch,
+        expected_head=head,
+        preimage_hashes=preimages,
+        allowed_dirty_files=allowed_dirty,
+    )
+    if state == "mixed":
+        (repository / "first.txt").write_text(
+            "first before\n",
+            encoding="utf-8",
+        )
+    elif state == "drift":
+        (repository / "first.txt").write_text(
+            "unrecognized drift\n",
+            encoding="utf-8",
+        )
+    else:
+        raise AssertionError(f"unknown patch lifecycle fixture state: {state}")
+
+    with pytest.raises(RuntimeError, match="patch target state drift"):
+        apply_verified_patch(
+            repository,
+            patch,
+            expected_head=head,
+            preimage_hashes=preimages,
+            allowed_dirty_files=allowed_dirty,
+        )
 
 
 @pytest.mark.parametrize(
@@ -590,6 +690,121 @@ def _reuse_install_fixture(
         installed_inventories,
         events,
     )
+
+
+def _idempotent_install_fixture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    repository, patch, head, preimages, allowed_dirty = _patch_fixture(tmp_path)
+    cfg = load_config(CONFIG_PATH)
+    cfg = replace(
+        cfg,
+        runtime=replace(
+            cfg.runtime,
+            vllm_source=repository,
+            vllm_commit=head,
+            runtime_receipt=Path("ling-runtime.json"),
+            vllm_patch=patch,
+            vllm_patch_preimages=preimages,
+            allowed_dirty_files=allowed_dirty,
+        ),
+    )
+    provenance_payload = {"fixture": "idempotent-runtime-install"}
+    provenance = Provenance(
+        payload=provenance_payload,
+        digest=_canonical_digest(provenance_payload),
+    )
+    venv = tmp_path / "venv"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("fixture python\n", encoding="utf-8")
+    installed_inventories = {}
+    for distribution, root_name in (("xformers", "xformers"), ("fla-core", "fla")):
+        root = tmp_path / "installed" / root_name
+        root.mkdir(parents=True)
+        (root / "__init__.py").write_text(
+            f"# {distribution} fixture\n",
+            encoding="utf-8",
+        )
+        installed_inventories[distribution] = (
+            build_installed_distribution_inventory(
+                distribution,
+                roots={root_name: root},
+            )
+        )
+    xformers_snapshot = _compatible_xformers_snapshot()
+    source_apply_calls: list[tuple[str, ...]] = []
+    original_git = installer._git
+    original_run = installer.run
+
+    def observed_git(git_repository: Path, *arguments: str) -> str:
+        if git_repository == repository and arguments == (
+            "apply",
+            str(patch),
+        ):
+            source_apply_calls.append(arguments)
+        return original_git(git_repository, *arguments)
+
+    def fake_run(
+        command: object,
+        *,
+        cwd: Path,
+        capture: bool = False,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        rendered = tuple(str(part) for part in command)  # type: ignore[union-attr]
+        if rendered[0] == "git":
+            return original_run(rendered, cwd=cwd, capture=capture, env=env)
+        return subprocess.CompletedProcess(rendered, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(installer, "load_config", lambda _: cfg)
+    monkeypatch.setattr(installer, "validate_cuda_toolkit", lambda _: object())
+    monkeypatch.setattr(
+        installer,
+        "active_torch_snapshot",
+        lambda _: {
+            "python": cfg.runtime.python,
+            "torch": cfg.runtime.torch,
+            "torch_cuda": cfg.runtime.torch_cuda,
+        },
+    )
+    monkeypatch.setattr(
+        installer,
+        "download_verified",
+        lambda *a, **k: {
+            "path": str(tmp_path / cfg.runtime.fla_core_wheel),
+            "sha256": cfg.runtime.fla_core_sha256,
+        },
+    )
+    monkeypatch.setattr(
+        installer,
+        "_build_xformers",
+        lambda *a, **k: {
+            "commit": cfg.runtime.xformers_commit,
+            "source_sha256": cfg.runtime.xformers_source_sha256,
+            "submodules": dict(cfg.runtime.xformers_submodules),
+        },
+    )
+    monkeypatch.setattr(
+        installer,
+        "_xformers_snapshot",
+        lambda _: xformers_snapshot,
+    )
+    monkeypatch.setattr(
+        installer,
+        "_installed_inventory",
+        lambda _, distribution: installed_inventories[distribution],
+    )
+    monkeypatch.setattr(
+        installer,
+        "_runtime_snapshot",
+        lambda _: _runtime_snapshot(),
+    )
+    monkeypatch.setattr(installer, "build_provenance", lambda _: provenance)
+    monkeypatch.setattr(installer, "_git", observed_git)
+    monkeypatch.setattr(installer, "run", fake_run)
+    return cfg, repository, patch, venv, source_apply_calls
 
 
 def test_cuda_toolkit_preflight_executes_the_pinned_nvcc_and_records_snapshot(
@@ -866,6 +1081,86 @@ def test_valid_reused_xformers_is_preflighted_once_and_never_rebuilt(
     assert all("xformers" not in command for command in commands)
     updated_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert updated_receipt["payload"]["xformers_abi"]["build_cuda"] == 1301
+
+
+def test_install_runtime_real_second_invocation_does_not_reapply_patch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, repository, _, venv, source_apply_calls = _idempotent_install_fixture(
+        tmp_path,
+        monkeypatch,
+    )
+
+    install_runtime(venv, repository, rebuild_xformers=True)
+    first_receipt = (venv / cfg.runtime.runtime_receipt).read_bytes()
+    install_runtime(venv, repository, rebuild_xformers=True)
+
+    assert (repository / "target.txt").read_text(encoding="utf-8") == "after\n"
+    assert (venv / cfg.runtime.runtime_receipt).read_bytes() == first_receipt
+    assert len(source_apply_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    ("final_runtime", "receipt_publication"),
+)
+def test_install_retry_recovers_after_patch_before_receipt_exists(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_stage: str,
+) -> None:
+    cfg, repository, _, venv, source_apply_calls = _idempotent_install_fixture(
+        tmp_path,
+        monkeypatch,
+    )
+    receipt_path = venv / cfg.runtime.runtime_receipt
+    if failure_stage == "final_runtime":
+        runtime_calls = 0
+
+        def fail_first_runtime(_: Path) -> dict[str, object]:
+            nonlocal runtime_calls
+            runtime_calls += 1
+            if runtime_calls == 1:
+                raise RuntimeError("fixture final runtime failure")
+            return _runtime_snapshot()
+
+        monkeypatch.setattr(installer, "_runtime_snapshot", fail_first_runtime)
+        message = "final runtime failure"
+    elif failure_stage == "receipt_publication":
+        publication_calls = 0
+        write_json_atomic = installer._write_json_atomic
+
+        def fail_first_publication(
+            path: Path,
+            payload: dict[str, object],
+        ) -> None:
+            nonlocal publication_calls
+            publication_calls += 1
+            if publication_calls == 1:
+                raise RuntimeError("fixture receipt publication failure")
+            write_json_atomic(path, payload)
+
+        monkeypatch.setattr(
+            installer,
+            "_write_json_atomic",
+            fail_first_publication,
+        )
+        message = "receipt publication failure"
+    else:
+        raise AssertionError(f"unknown failure stage: {failure_stage}")
+
+    with pytest.raises(RuntimeError, match=message):
+        install_runtime(venv, repository, rebuild_xformers=True)
+
+    assert (repository / "target.txt").read_text(encoding="utf-8") == "after\n"
+    assert not receipt_path.exists()
+    assert len(source_apply_calls) == 1
+
+    install_runtime(venv, repository, rebuild_xformers=True)
+
+    assert receipt_path.is_file()
+    assert len(source_apply_calls) == 1
 
 
 def test_xformers_source_build_receives_only_the_pinned_toolchain_overrides(

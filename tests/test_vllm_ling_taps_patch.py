@@ -4,7 +4,6 @@ import fcntl
 import hashlib
 import importlib.util
 import os
-import shutil
 import subprocess
 import sys
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -19,7 +18,11 @@ from safetensors.torch import save_file
 
 
 VLLM_SOURCE = Path("/mnt/s8t/scratch-up-llm/playground/cache/vllm-ling-v3")
-PATCH = Path("patches/vllm_bailing_moe_v3_taps.patch")
+VLLM_COMMIT = "ba1cdcfcf05f581d1f58cc911644fed62317c8c6"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SHARED_PYTHON = Path("/mnt/s8t/scratch-up-llm/playground/.venv/bin/python")
+PATCH = REPO_ROOT / "patches/vllm_bailing_moe_v3_taps.patch"
+CONFIG_PATH = REPO_ROOT / "configs/ling_router_distillation.json"
 MODEL_PATH = Path("vllm/model_executor/models/bailing_moe_v3.py")
 CONNECTOR_PATH = Path(
     "vllm/distributed/kv_transfer/kv_connector/v1/"
@@ -35,15 +38,70 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _pinned_commit_object_bytes(
+    repository: Path,
+    commit: str,
+    relative: Path,
+) -> bytes:
+    return subprocess.run(
+        ["git", "show", f"{commit}:{relative.as_posix()}"],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+    ).stdout
+
+
+def test_pinned_preimage_reader_ignores_mutable_worktree(
+    tmp_path: Path,
+) -> None:
+    repository = tmp_path / "source"
+    repository.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repository, check=True)
+    subprocess.run(
+        ["git", "config", "user.name", "Ling Test"],
+        cwd=repository,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.email", "ling-test@example.invalid"],
+        cwd=repository,
+        check=True,
+    )
+    target = repository / "target.py"
+    target.write_bytes(b"pinned commit bytes\n")
+    subprocess.run(["git", "add", "target.py"], cwd=repository, check=True)
+    subprocess.run(
+        ["git", "commit", "-q", "-m", "fixture"],
+        cwd=repository,
+        check=True,
+    )
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    target.write_bytes(b"mutable working tree bytes\n")
+
+    contents = _pinned_commit_object_bytes(repository, commit, Path("target.py"))
+
+    assert contents == b"pinned commit bytes\n"
+
+
 @pytest.fixture(scope="session")
 def patched_vllm_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
     tree = tmp_path_factory.mktemp("patched-vllm")
     for relative, expected_hash in PREIMAGES.items():
-        source = VLLM_SOURCE / relative
-        assert _sha256(source) == expected_hash
+        contents = _pinned_commit_object_bytes(
+            VLLM_SOURCE,
+            VLLM_COMMIT,
+            relative,
+        )
+        assert hashlib.sha256(contents).hexdigest() == expected_hash
         destination = tree / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, destination)
+        destination.write_bytes(contents)
 
     assert PATCH.is_file(), f"required vLLM patch is missing: {PATCH}"
     subprocess.run(
@@ -635,7 +693,7 @@ def test_request_id_cannot_escape_strict_storage_directory(connector_module) -> 
         )
 
 
-def test_patch_applies_to_only_exact_preimages_and_shared_checkout_is_unchanged(
+def test_patch_targets_and_shared_checkout_have_one_strict_lifecycle_state(
     patched_vllm_tree: Path,
 ) -> None:
     target_lines = subprocess.run(
@@ -645,28 +703,67 @@ def test_patch_applies_to_only_exact_preimages_and_shared_checkout_is_unchanged(
         capture_output=True,
         text=True,
     ).stdout.splitlines()
-    assert {Path(line.split("\t", 2)[2]) for line in target_lines} == set(PREIMAGES)
-    for relative, expected_hash in PREIMAGES.items():
-        assert _sha256(VLLM_SOURCE / relative) == expected_hash
-        assert (patched_vllm_tree / relative).is_file()
-    assert (
-        _sha256(VLLM_SOURCE / "requirements/cuda.txt")
-        == "b9e6be351509b7a05a0411338f25763a23315d3fef821c9476766b14e386f732"
-    )
-    assert (
-        subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=VLLM_SOURCE,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-        == "ba1cdcfcf05f581d1f58cc911644fed62317c8c6"
-    )
-    assert subprocess.run(
-        ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+    patch_targets = {Path(line.split("\t", 2)[2]) for line in target_lines}
+    assert patch_targets == set(PREIMAGES)
+    current_head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
         cwd=VLLM_SOURCE,
         check=True,
         capture_output=True,
         text=True,
-    ).stdout.splitlines() == [" M requirements/cuda.txt"]
+    ).stdout.strip()
+    assert current_head == VLLM_COMMIT
+    allowed_dirty_hash = (
+        "b9e6be351509b7a05a0411338f25763a23315d3fef821c9476766b14e386f732"
+    )
+    assert _sha256(VLLM_SOURCE / "requirements/cuda.txt") == allowed_dirty_hash
+
+    current_hashes = {
+        relative: _sha256(VLLM_SOURCE / relative) for relative in PREIMAGES
+    }
+    postimages = {
+        relative: _sha256(patched_vllm_tree / relative) for relative in PREIMAGES
+    }
+    if current_hashes == PREIMAGES:
+        expected_dirty = {" M requirements/cuda.txt"}
+    elif current_hashes == postimages:
+        expected_dirty = {
+            " M requirements/cuda.txt",
+            *(f" M {relative.as_posix()}" for relative in PREIMAGES),
+        }
+        validation = subprocess.run(
+            [
+                str(SHARED_PYTHON),
+                "-c",
+                (
+                    "from ling_contract import load_config, validate_runtime; "
+                    "from pathlib import Path; "
+                    f"config = load_config(Path({str(CONFIG_PATH)!r})); "
+                    "validate_runtime(config, "
+                    "require_cuda=True)"
+                ),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        assert validation.returncode == 0, (
+            "postinstall vLLM state requires a valid runtime receipt:\n"
+            f"stdout:\n{validation.stdout}\nstderr:\n{validation.stderr}"
+        )
+    else:
+        pytest.fail(
+            "shared vLLM patch target state drift: expected all exact "
+            f"preimages or all exact postimages, got {current_hashes!r}"
+        )
+
+    actual_dirty = set(
+        subprocess.run(
+            ["git", "status", "--porcelain=v1", "--untracked-files=all"],
+            cwd=VLLM_SOURCE,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+    )
+    assert actual_dirty == expected_dirty

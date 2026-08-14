@@ -235,6 +235,143 @@ def _patch_targets(repository: Path, patch: Path) -> set[str]:
     return targets
 
 
+def _commit_object_bytes(repository: Path, commit: str, relative: str) -> bytes:
+    try:
+        result = subprocess.run(
+            ["git", "show", f"{commit}:{relative}"],
+            cwd=repository,
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(
+            f"failed to read pinned vLLM commit object {commit}:{relative}"
+        ) from error
+    return result.stdout
+
+
+def _expected_patch_postimages(
+    repository: Path,
+    patch: Path,
+    *,
+    expected_head: str,
+    preimage_hashes: Mapping[str, str],
+) -> dict[str, str]:
+    with tempfile.TemporaryDirectory(
+        prefix="ling-vllm-patch-preimages-"
+    ) as temporary_name:
+        tree = Path(temporary_name)
+        for relative, expected_sha256 in sorted(preimage_hashes.items()):
+            contents = _commit_object_bytes(repository, expected_head, relative)
+            actual_sha256 = hashlib.sha256(contents).hexdigest()
+            if actual_sha256 != expected_sha256:
+                raise RuntimeError(
+                    "pinned vLLM commit-object preimage SHA256 mismatch for "
+                    f"{relative}: expected {expected_sha256}, got {actual_sha256}"
+                )
+            destination = _safe_repository_path(tree, relative)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                destination.write_bytes(contents)
+            except OSError as error:
+                raise RuntimeError(
+                    f"failed to materialize pinned vLLM preimage {relative}"
+                ) from error
+        _git(tree, "apply", "--check", str(patch))
+        _git(tree, "apply", str(patch))
+        return {
+            relative: _sha256(_safe_repository_path(tree, relative))
+            for relative in sorted(preimage_hashes)
+        }
+
+
+def _verified_patch_state(
+    repository: Path,
+    patch: Path,
+    *,
+    expected_head: str,
+    preimage_hashes: Mapping[str, str],
+    allowed_dirty_files: Mapping[str, str],
+) -> tuple[str, dict[str, object]]:
+    if not patch.is_file():
+        raise RuntimeError(f"required vLLM patch file is missing: {patch}")
+    if not repository.is_dir():
+        raise RuntimeError(
+            f"required vLLM source directory is missing: {repository}"
+        )
+    actual_head = _git(repository, "rev-parse", "HEAD")
+    if actual_head != expected_head:
+        raise RuntimeError(
+            f"vLLM HEAD drift: expected {expected_head}, got {actual_head}"
+        )
+
+    patch_targets = _patch_targets(repository, patch)
+    expected_targets = set(preimage_hashes)
+    if patch_targets != expected_targets:
+        raise RuntimeError(
+            "vLLM patch target drift: "
+            f"expected {sorted(expected_targets)!r}, got {sorted(patch_targets)!r}"
+        )
+    postimage_hashes = _expected_patch_postimages(
+        repository,
+        patch,
+        expected_head=expected_head,
+        preimage_hashes=preimage_hashes,
+    )
+    current_hashes = {
+        relative: _sha256(_safe_repository_path(repository, relative))
+        for relative in sorted(preimage_hashes)
+    }
+    exact_preimages = dict(preimage_hashes)
+    if current_hashes == exact_preimages:
+        state = "preimage"
+        expected_dirty = set(allowed_dirty_files)
+        apply_check = ("apply", "--check", str(patch))
+    elif current_hashes == postimage_hashes:
+        state = "postimage"
+        expected_dirty = set(allowed_dirty_files) | expected_targets
+        apply_check = ("apply", "--reverse", "--check", str(patch))
+    else:
+        classifications = {
+            relative: (
+                "preimage"
+                if current_hashes[relative] == exact_preimages[relative]
+                else "postimage"
+                if current_hashes[relative] == postimage_hashes[relative]
+                else f"drift:{current_hashes[relative]}"
+            )
+            for relative in sorted(current_hashes)
+        }
+        raise RuntimeError(
+            "vLLM patch target state drift: expected all exact preimages or "
+            f"all exact postimages, got {classifications!r}"
+        )
+
+    dirty = _dirty_paths(repository)
+    if set(dirty) != expected_dirty:
+        raise RuntimeError(
+            f"vLLM dirty path drift in {state} state: "
+            f"expected {sorted(expected_dirty)!r}, got {sorted(dirty)!r}"
+        )
+    actual_allowed: dict[str, str] = {}
+    for relative, expected_sha256 in sorted(allowed_dirty_files.items()):
+        path = _safe_repository_path(repository, relative)
+        actual_allowed[relative] = _require_hash(
+            path,
+            expected_sha256,
+            "allowed dirty vLLM file",
+        )
+    _git(repository, *apply_check)
+    receipt = {
+        "repository_head": actual_head,
+        "patch_sha256": _sha256(patch),
+        "preimage_sha256": exact_preimages,
+        "postimage_sha256": postimage_hashes,
+        "allowed_dirty_sha256": actual_allowed,
+    }
+    return state, receipt
+
+
 def _patch_preflight(
     repository: Path,
     patch: Path,
@@ -243,54 +380,14 @@ def _patch_preflight(
     preimage_hashes: Mapping[str, str],
     allowed_dirty_files: Mapping[str, str],
 ) -> dict[str, object]:
-    if not patch.is_file():
-        raise RuntimeError(f"required vLLM patch file is missing: {patch}")
-    if not repository.is_dir():
-        raise RuntimeError(f"required vLLM source directory is missing: {repository}")
-    actual_head = _git(repository, "rev-parse", "HEAD")
-    if actual_head != expected_head:
-        raise RuntimeError(
-            f"vLLM HEAD drift: expected {expected_head}, got {actual_head}"
-        )
-
-    dirty = _dirty_paths(repository)
-    if set(dirty) != set(allowed_dirty_files):
-        raise RuntimeError(
-            "vLLM dirty path drift before patching: "
-            f"expected {sorted(allowed_dirty_files)!r}, got {sorted(dirty)!r}"
-        )
-    actual_allowed: dict[str, str] = {}
-    for relative in sorted(dirty):
-        expected = allowed_dirty_files[relative]
-        path = _safe_repository_path(repository, relative)
-        actual_allowed[relative] = _require_hash(
-            path,
-            expected,
-            "allowed dirty vLLM file",
-        )
-
-    actual_preimages: dict[str, str] = {}
-    for relative, expected in sorted(preimage_hashes.items()):
-        path = _safe_repository_path(repository, relative)
-        actual_preimages[relative] = _require_hash(
-            path,
-            expected,
-            "vLLM patch preimage",
-        )
-    patch_targets = _patch_targets(repository, patch)
-    expected_targets = set(preimage_hashes)
-    if patch_targets != expected_targets:
-        raise RuntimeError(
-            "vLLM patch target drift: "
-            f"expected {sorted(expected_targets)!r}, got {sorted(patch_targets)!r}"
-        )
-    _git(repository, "apply", "--check", str(patch))
-    return {
-        "repository_head": actual_head,
-        "patch_sha256": _sha256(patch),
-        "preimage_sha256": actual_preimages,
-        "allowed_dirty_sha256": actual_allowed,
-    }
+    _, receipt = _verified_patch_state(
+        repository,
+        patch,
+        expected_head=expected_head,
+        preimage_hashes=preimage_hashes,
+        allowed_dirty_files=allowed_dirty_files,
+    )
+    return receipt
 
 
 def apply_verified_patch(
@@ -301,19 +398,26 @@ def apply_verified_patch(
     preimage_hashes: Mapping[str, str],
     allowed_dirty_files: Mapping[str, str],
 ) -> dict[str, object]:
-    receipt = _patch_preflight(
+    state, receipt = _verified_patch_state(
         repository,
         patch,
         expected_head=expected_head,
         preimage_hashes=preimage_hashes,
         allowed_dirty_files=allowed_dirty_files,
     )
-    _git(repository, "apply", str(patch))
-    postimages = {
+    if state == "preimage":
+        _git(repository, "apply", str(patch))
+    actual_postimages = {
         relative: _sha256(_safe_repository_path(repository, relative))
         for relative in sorted(preimage_hashes)
     }
-    return {**receipt, "postimage_sha256": postimages}
+    expected_postimages = receipt["postimage_sha256"]
+    if actual_postimages != expected_postimages:
+        raise RuntimeError(
+            "vLLM patch postimage SHA256 drift after lifecycle transition: "
+            f"expected {expected_postimages!r}, got {actual_postimages!r}"
+        )
+    return receipt
 
 
 def resolve_commit(repository: Path, revision: str) -> str:
