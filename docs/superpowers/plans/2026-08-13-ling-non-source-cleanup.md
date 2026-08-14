@@ -452,7 +452,7 @@ git commit -m "test: retain Ling phase1 checkpoint and training contracts"
 
 在 `tests/test_smoke_vllm_fp8_hidden.py` 中：
 
-- `valid_fp8_config()` 改为 hidden 1536、24 layers、model type `bailing_moe_v3`、architectures `["BailingMoeV3ForCausalLM"]`、vocab 157184、untied embeddings、6 组 KDA/KDA/KDA/MLA、128 routed experts、top-8、1 shared expert 与 FP8 quantization。
+- `valid_fp8_config()` 改为 hidden 1536、24 layers、model type `bailing_hybrid`、config class `BailingMoeV3Config`、architectures `["BailingMoeV3ForCausalLM"]`、vocab 157184、untied embeddings、6 组 KDA/KDA/KDA/MLA、128 routed experts、top-8、1 shared expert，以及官方 FP8 quantization（`quant_method="fp8"`、`fmt="e4m3"`、`scale_fmt="ue8m0"`、`activation_scheme="dynamic"`、`weight_block_size=[128, 128]`）。
 - engine kwargs 必须包含 pinned model/revision、`dtype="bfloat16"`、`quantization="fp8"`、`trust_remote_code=True`，且 `cpu_offload_gb=0`。
 - 删除 upstream v0.26 API 与旧 896-width compressed-tensors W8A8 kernel 名断言。
 - 新增 BF16/INT4/GGUF/错误 model class/错误 revision 均 fatal 的 cases。
