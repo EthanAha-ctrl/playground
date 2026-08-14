@@ -273,6 +273,7 @@ def _runtime_receipt_fixture(tmp_path: Path):
         allowed_dirty_files=allowed_dirty,
     )
     xformers_snapshot = _compatible_xformers_snapshot()
+    host_compiler_snapshot = _compatible_host_compiler_snapshot(cfg)
     receipt = build_runtime_receipt(
         cfg,
         provenance,
@@ -288,6 +289,7 @@ def _runtime_receipt_fixture(tmp_path: Path):
             "installed_files": installed_inventories["xformers"],
         },
         xformers_abi=xformers_snapshot,
+        host_compiler=host_compiler_snapshot,
         vllm_patch=patch_receipt,
         runtime=_runtime_snapshot(),
     )
@@ -613,6 +615,31 @@ def _cuda_toolkit_fixture(
     return toolkit, nvcc
 
 
+def _host_compiler_fixture(
+    tmp_path: Path,
+    *,
+    c_version: str = "15.3.1",
+    cxx_version: str = "15.3.1",
+) -> tuple[Path, Path]:
+    binary_directory = tmp_path / "bin"
+    binary_directory.mkdir(parents=True)
+    c_compiler = binary_directory / "gcc-15"
+    cxx_compiler = binary_directory / "g++-15"
+    for compiler, version in (
+        (c_compiler, c_version),
+        (cxx_compiler, cxx_version),
+    ):
+        compiler.write_text(
+            "#!/bin/sh\n"
+            "test \"$1\" = '-dumpfullversion'\n"
+            "test \"$2\" = '-dumpversion'\n"
+            "printf '%s\\n' " + json.dumps(version) + "\n",
+            encoding="utf-8",
+        )
+        compiler.chmod(0o755)
+    return c_compiler, cxx_compiler
+
+
 def _config_with_cuda_toolkit(
     toolkit: Path,
     *,
@@ -628,6 +655,37 @@ def _config_with_cuda_toolkit(
             xformers_cuda_arch_list="8.9",
         ),
     )
+
+
+def _config_with_host_compiler(
+    c_compiler: Path,
+    cxx_compiler: Path,
+    *,
+    version: str = "15.3.1",
+    maximum_major: int = 15,
+):
+    cfg = load_config(CONFIG_PATH)
+    return replace(
+        cfg,
+        runtime=replace(
+            cfg.runtime,
+            host_c_compiler=c_compiler,
+            host_cxx_compiler=cxx_compiler,
+            host_compiler_version=version,
+            cuda_max_host_compiler_major=maximum_major,
+        ),
+    )
+
+
+def _compatible_host_compiler_snapshot(cfg: object) -> dict[str, object]:
+    runtime = cfg.runtime  # type: ignore[attr-defined]
+    return {
+        "c_compiler": str(runtime.host_c_compiler),
+        "c_version": runtime.host_compiler_version,
+        "cuda_max_supported_major": runtime.cuda_max_host_compiler_major,
+        "cxx_compiler": str(runtime.host_cxx_compiler),
+        "cxx_version": runtime.host_compiler_version,
+    }
 
 
 def _reuse_install_fixture(
@@ -660,6 +718,17 @@ def _reuse_install_fixture(
         events.append("toolkit")
         return object()
 
+    def host_compiler_preflight(config: object) -> object:
+        assert config is cfg
+        events.append("host_compiler")
+        return installer.HostCompilerSnapshot(
+            c_compiler=cfg.runtime.host_c_compiler,
+            c_version=cfg.runtime.host_compiler_version,
+            cuda_max_supported_major=cfg.runtime.cuda_max_host_compiler_major,
+            cxx_compiler=cfg.runtime.host_cxx_compiler,
+            cxx_version=cfg.runtime.host_compiler_version,
+        )
+
     def patch_preflight(*args: object, **kwargs: object) -> dict[str, object]:
         del args, kwargs
         events.append("patch")
@@ -676,6 +745,7 @@ def _reuse_install_fixture(
 
     monkeypatch.setattr(installer, "load_config", lambda _: cfg)
     monkeypatch.setattr(installer, "validate_cuda_toolkit", toolkit_preflight)
+    monkeypatch.setattr(installer, "validate_host_compiler", host_compiler_preflight)
     monkeypatch.setattr(installer, "_patch_preflight", patch_preflight)
     monkeypatch.setattr(installer, "active_torch_snapshot", torch_preflight)
     monkeypatch.setattr(installer, "build_provenance", lambda _: provenance)
@@ -810,6 +880,17 @@ def _idempotent_install_fixture(
         "_runtime_snapshot",
         lambda _: _runtime_snapshot(),
     )
+    monkeypatch.setattr(
+        installer,
+        "validate_host_compiler",
+        lambda _: installer.HostCompilerSnapshot(
+            c_compiler=cfg.runtime.host_c_compiler,
+            c_version=cfg.runtime.host_compiler_version,
+            cuda_max_supported_major=cfg.runtime.cuda_max_host_compiler_major,
+            cxx_compiler=cfg.runtime.host_cxx_compiler,
+            cxx_version=cfg.runtime.host_compiler_version,
+        ),
+    )
     monkeypatch.setattr(installer, "build_provenance", lambda _: provenance)
     monkeypatch.setattr(installer, "_git", observed_git)
     monkeypatch.setattr(installer, "run", fake_run)
@@ -832,6 +913,85 @@ def test_cuda_toolkit_preflight_executes_the_pinned_nvcc_and_records_snapshot(
     )
     with pytest.raises(FrozenInstanceError):
         snapshot.release = "13.0"  # type: ignore[misc]
+
+
+def test_host_compiler_preflight_executes_both_pins_and_records_snapshot(
+    tmp_path: Path,
+) -> None:
+    c_compiler, cxx_compiler = _host_compiler_fixture(tmp_path)
+    cfg = _config_with_host_compiler(c_compiler, cxx_compiler)
+
+    snapshot = installer.validate_host_compiler(cfg)
+
+    assert snapshot == installer.HostCompilerSnapshot(
+        c_compiler=c_compiler,
+        c_version="15.3.1",
+        cuda_max_supported_major=15,
+        cxx_compiler=cxx_compiler,
+        cxx_version="15.3.1",
+    )
+    with pytest.raises(FrozenInstanceError):
+        snapshot.c_version = "16.1.1"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    ("c_version", "cxx_version", "configured_version", "maximum_major", "message"),
+    (
+        ("16.1.1", "16.1.1", "15.3.1", 15, "version drift"),
+        ("15.3.1", "15.2.1", "15.3.1", 15, "version drift"),
+        ("15.3", "15.3", "15.3.1", 15, "malformed"),
+        ("15.3.1", "15.3.1", "15.3.1", 14, "CUDA-supported maximum"),
+    ),
+)
+def test_host_compiler_preflight_rejects_version_drift_or_unsupported_major(
+    tmp_path: Path,
+    c_version: str,
+    cxx_version: str,
+    configured_version: str,
+    maximum_major: int,
+    message: str,
+) -> None:
+    c_compiler, cxx_compiler = _host_compiler_fixture(
+        tmp_path,
+        c_version=c_version,
+        cxx_version=cxx_version,
+    )
+    cfg = _config_with_host_compiler(
+        c_compiler,
+        cxx_compiler,
+        version=configured_version,
+        maximum_major=maximum_major,
+    )
+
+    with pytest.raises(RuntimeError, match=message):
+        installer.validate_host_compiler(cfg)
+
+
+@pytest.mark.parametrize(
+    "unsafe_kind",
+    ("relative_c", "missing_cxx", "c_symlink", "cxx_non_executable"),
+)
+def test_host_compiler_preflight_rejects_unsafe_pinned_paths(
+    tmp_path: Path,
+    unsafe_kind: str,
+) -> None:
+    c_compiler, cxx_compiler = _host_compiler_fixture(tmp_path)
+    if unsafe_kind == "relative_c":
+        c_compiler = Path("relative/gcc-15")
+    elif unsafe_kind == "missing_cxx":
+        cxx_compiler.unlink()
+    elif unsafe_kind == "c_symlink":
+        real_compiler = tmp_path / "real-gcc-15"
+        c_compiler.replace(real_compiler)
+        c_compiler.symlink_to(real_compiler)
+    elif unsafe_kind == "cxx_non_executable":
+        cxx_compiler.chmod(0o644)
+    else:
+        raise AssertionError(f"unknown unsafe kind: {unsafe_kind}")
+    cfg = _config_with_host_compiler(c_compiler, cxx_compiler)
+
+    with pytest.raises(RuntimeError, match="host compiler"):
+        installer.validate_host_compiler(cfg)
 
 
 @pytest.mark.parametrize(
@@ -937,12 +1097,67 @@ def test_install_preflights_cuda_toolkit_before_download_or_pip_mutation(
     assert mutations == []
 
 
+def test_install_preflights_host_compiler_before_download_or_pip_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = load_config(CONFIG_PATH)
+    source = tmp_path / "vllm-source"
+    source.mkdir()
+    patch = tmp_path / "vllm.patch"
+    patch.write_text("fixture patch\n", encoding="utf-8")
+    venv = tmp_path / "venv"
+    python = venv / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text("fixture python\n", encoding="utf-8")
+    cfg = replace(
+        cfg,
+        runtime=replace(
+            cfg.runtime,
+            host_c_compiler=tmp_path / "missing-gcc-15",
+            host_cxx_compiler=tmp_path / "missing-g++-15",
+            vllm_source=source,
+            vllm_patch=patch,
+        ),
+    )
+    monkeypatch.setattr(installer, "load_config", lambda _: cfg)
+    monkeypatch.setattr(installer, "validate_cuda_toolkit", lambda _: object())
+    monkeypatch.setattr(installer, "_patch_preflight", lambda *a, **k: {})
+    monkeypatch.setattr(
+        installer,
+        "active_torch_snapshot",
+        lambda _: {
+            "python": "3.10.16",
+            "torch": "2.13.0+cu130",
+            "torch_cuda": "13.0",
+        },
+    )
+    mutations: list[str] = []
+
+    def unexpected_download(*args: object, **kwargs: object) -> object:
+        mutations.append("download")
+        pytest.fail("download occurred before host compiler preflight")
+
+    def unexpected_run(*args: object, **kwargs: object) -> object:
+        mutations.append("pip")
+        pytest.fail("pip mutation occurred before host compiler preflight")
+
+    monkeypatch.setattr(installer, "download_verified", unexpected_download)
+    monkeypatch.setattr(installer, "run", unexpected_run)
+
+    with pytest.raises(RuntimeError, match="host compiler"):
+        install_runtime(venv, source, rebuild_xformers=True)
+
+    assert mutations == []
+
+
 @pytest.mark.parametrize(
     ("drift", "message"),
     (
         ("receipt", "prior Ling runtime receipt digest"),
         ("abi", "xFormers ABI"),
         ("provenance", "prior Ling runtime receipt provenance"),
+        ("host_compiler", "host compiler"),
     ),
 )
 def test_invalid_reused_xformers_fails_before_download_or_pip_mutation(
@@ -981,6 +1196,16 @@ def test_invalid_reused_xformers_fails_before_download_or_pip_mutation(
                 digest=_canonical_digest(changed_payload),
             ),
         )
+    elif drift == "host_compiler":
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt["payload"]["host_compiler"]["c_version"] = "15.2.1"
+        receipt["digest"] = _canonical_digest(
+            {
+                "schema_version": receipt["schema_version"],
+                "payload": receipt["payload"],
+            }
+        )
+        receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
     else:
         raise AssertionError(f"unknown reuse drift: {drift}")
 
@@ -1013,7 +1238,13 @@ def test_invalid_reused_xformers_fails_before_download_or_pip_mutation(
     with pytest.raises(RuntimeError, match=message):
         install_runtime(venv, repository, rebuild_xformers=False)
 
-    assert events == ["toolkit", "patch", "active_torch", "reuse_receipt"]
+    assert events == [
+        "toolkit",
+        "host_compiler",
+        "patch",
+        "active_torch",
+        "reuse_receipt",
+    ]
     assert mutations == []
 
 
@@ -1084,7 +1315,13 @@ def test_valid_reused_xformers_is_preflighted_once_and_never_rebuilt(
 
     install_runtime(venv, repository, rebuild_xformers=False)
 
-    assert events[:4] == ["toolkit", "patch", "active_torch", "reuse_receipt"]
+    assert events[:5] == [
+        "toolkit",
+        "host_compiler",
+        "patch",
+        "active_torch",
+        "reuse_receipt",
+    ]
     assert events.count("reuse_receipt") == 1
     assert all("uninstall" not in command for command in commands)
     assert all("xformers" not in command for command in commands)
@@ -1178,7 +1415,17 @@ def test_xformers_source_build_receives_only_the_pinned_toolchain_overrides(
 ) -> None:
     toolkit, _ = _cuda_toolkit_fixture(tmp_path)
     cfg = _config_with_cuda_toolkit(toolkit)
-    snapshot = installer.validate_cuda_toolkit(cfg)
+    c_compiler, cxx_compiler = _host_compiler_fixture(tmp_path / "host")
+    cfg = replace(
+        cfg,
+        runtime=replace(
+            cfg.runtime,
+            host_c_compiler=c_compiler,
+            host_cxx_compiler=cxx_compiler,
+        ),
+    )
+    toolkit_snapshot = installer.validate_cuda_toolkit(cfg)
+    compiler_snapshot = installer.validate_host_compiler(cfg)
     calls: list[tuple[tuple[str, ...], dict[str, str] | None]] = []
 
     def fake_run(
@@ -1203,13 +1450,16 @@ def test_xformers_source_build_receives_only_the_pinned_toolchain_overrides(
             "submodules": dict(cfg.runtime.xformers_submodules),
         },
     )
+    monkeypatch.setenv("CC", "/usr/bin/gcc")
+    monkeypatch.setenv("CXX", "/usr/bin/g++")
     inherited = os.environ.copy()
 
     installer._build_xformers(
         Path("/venv/bin/python"),
         tmp_path,
         cfg,
-        snapshot,
+        toolkit_snapshot,
+        compiler_snapshot,
     )
 
     build_command, build_env = calls[-1]
@@ -1217,9 +1467,17 @@ def test_xformers_source_build_receives_only_the_pinned_toolchain_overrides(
     assert build_env == {
         **inherited,
         "CUDA_HOME": str(toolkit),
+        "CC": str(c_compiler),
+        "CXX": str(cxx_compiler),
         "TORCH_CUDA_ARCH_LIST": "8.9",
         "XFORMERS_BUILD_TYPE": "Release",
     }
+    assert all(
+        "allow-unsupported-compiler" not in argument
+        for argument in build_command
+    )
+    assert "NVCC_PREPEND_FLAGS" not in build_env
+    assert "NVCC_APPEND_FLAGS" not in build_env
     assert os.environ == inherited
     assert all(env is None for _, env in calls[:-1])
 
@@ -1362,6 +1620,9 @@ def test_runtime_receipt_validates_its_digest_and_current_build_state(
         installed_inventories=_current_installed_inventories(installed_roots),
     )
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["payload"]["host_compiler"] == _compatible_host_compiler_snapshot(
+        cfg
+    )
     assert receipt["digest"] == _canonical_digest(
         {
             "schema_version": receipt["schema_version"],
@@ -1384,6 +1645,7 @@ def test_runtime_receipt_validates_its_digest_and_current_build_state(
         "receipt_abi",
         "current_abi",
         "runtime_bool_type",
+        "host_compiler",
         "vllm_postimage",
         "current_vllm_file",
         "vllm_head",
@@ -1434,6 +1696,8 @@ def test_runtime_receipt_or_current_state_drift_is_fatal(
         xformers_snapshot = {**xformers_snapshot, "build_cuda": 1208}
     elif drift == "runtime_bool_type":
         receipt["payload"]["runtime"]["cuda_available"] = 1
+    elif drift == "host_compiler":
+        receipt["payload"]["host_compiler"]["cxx_version"] = "16.1.1"
     elif drift == "vllm_postimage":
         receipt["payload"]["vllm_patch"]["postimage_sha256"][
             "target.txt"
@@ -1466,7 +1730,10 @@ def test_runtime_receipt_or_current_state_drift_is_fatal(
         )
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match="runtime receipt|xFormers|vLLM|FLA"):
+    with pytest.raises(
+        RuntimeError,
+        match="runtime receipt|xFormers|vLLM|FLA|host compiler",
+    ):
         validate_runtime_receipt(
             cfg,
             receipt_path,

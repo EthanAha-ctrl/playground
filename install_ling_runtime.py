@@ -18,11 +18,13 @@ from pathlib import Path, PurePosixPath
 from typing import Mapping, Sequence
 
 from ling_contract import (
+    HostCompilerSnapshot,
     LingConfig,
     build_installed_distribution_inventory,
     build_provenance,
     build_runtime_receipt,
     load_config,
+    validate_host_compiler,
     validate_runtime_receipt,
     validate_xformers_snapshot,
 )
@@ -679,6 +681,7 @@ def _build_xformers(
     temporary_root: Path,
     config: LingConfig,
     toolchain: CudaToolkitSnapshot,
+    host_compiler: HostCompilerSnapshot,
 ) -> dict[str, object]:
     source = temporary_root / "xformers"
     run(
@@ -701,6 +704,8 @@ def _build_xformers(
     build_env.update(
         {
             "CUDA_HOME": str(toolchain.cuda_toolkit_home),
+            "CC": str(host_compiler.c_compiler),
+            "CXX": str(host_compiler.cxx_compiler),
             "TORCH_CUDA_ARCH_LIST": config.runtime.xformers_cuda_arch_list,
             "XFORMERS_BUILD_TYPE": "Release",
         }
@@ -734,6 +739,7 @@ def _load_existing_xformers_receipt(
     venv: Path,
     python: Path,
     config: LingConfig,
+    host_compiler: HostCompilerSnapshot,
 ) -> dict[str, object]:
     receipt_path = venv / config.runtime.runtime_receipt
     try:
@@ -770,6 +776,15 @@ def _load_existing_xformers_receipt(
     provenance = build_provenance(config)
     if payload.get("provenance_digest") != provenance.digest:
         raise RuntimeError("prior Ling runtime receipt provenance drift")
+    expected_host_compiler = {
+        "c_compiler": str(host_compiler.c_compiler),
+        "c_version": host_compiler.c_version,
+        "cuda_max_supported_major": host_compiler.cuda_max_supported_major,
+        "cxx_compiler": str(host_compiler.cxx_compiler),
+        "cxx_version": host_compiler.cxx_version,
+    }
+    if payload.get("host_compiler") != expected_host_compiler:
+        raise RuntimeError("prior Ling runtime receipt host compiler drift")
     xformers = payload.get("xformers")
     if not isinstance(xformers, dict):
         raise RuntimeError("prior Ling runtime receipt has no xFormers provenance")
@@ -833,6 +848,7 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
         )
 
     toolchain = validate_cuda_toolkit(config)
+    host_compiler = validate_host_compiler(config)
 
     _patch_preflight(
         source,
@@ -856,7 +872,12 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
 
     xformers_receipt: dict[str, object] | None = None
     if not rebuild_xformers:
-        xformers_receipt = _load_existing_xformers_receipt(venv, python, config)
+        xformers_receipt = _load_existing_xformers_receipt(
+            venv,
+            python,
+            config,
+            host_compiler,
+        )
 
     with tempfile.TemporaryDirectory(prefix="ling-runtime-") as temporary_name:
         temporary_root = Path(temporary_name)
@@ -897,6 +918,7 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
                 temporary_root,
                 config,
                 toolchain,
+                host_compiler,
             )
 
     if xformers_receipt is None:
@@ -931,6 +953,7 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
             "installed_files": installed_inventories["xformers"],
         },
         xformers_abi=xformers_snapshot,
+        host_compiler=host_compiler,
         vllm_patch=patch_receipt,
         runtime=final_runtime,
     )

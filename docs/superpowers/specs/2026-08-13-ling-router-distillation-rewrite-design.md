@@ -39,12 +39,20 @@ revision: 94219734724fb6be94c2d5574333b499cf8cb632
 
 ```text
 Torch:       2.13.0+cu130
+CUDA toolkit: 13.1
+host C:      /usr/bin/gcc-15, exact 15.3.1
+host C++:    /usr/bin/g++-15, exact 15.3.1
 vLLM commit: ba1cdcfcf05f581d1f58cc911644fed62317c8c6
 FlashInfer:  0.6.16.post4
 weights:     FP8 E4M3 block-quantized
 compute:     BF16
 activations: BF16
 ```
+
+CUDA 13.1 仅支持至 GCC major 15。Host compiler preflight 必须在任何 download、pip install 或
+uninstall 前验证两个绝对、非 symlink executable，且 C/C++ version 完全一致；xFormers build 固定
+`CC=/usr/bin/gcc-15` 和 `CXX=/usr/bin/g++-15`，禁止 `-allow-unsupported-compiler`。Compiler
+snapshot 同时进入 provenance 和 atomic runtime receipt，reuse 也必须在 mutation 前复验。
 
 Teacher identity、model revision、raw config、tokenizer files、safetensors index、shard set、
 runtime commit 和 dependency versions 都进入 provenance。FP8 weights 与 BF16 activations 是

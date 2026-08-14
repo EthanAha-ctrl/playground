@@ -240,6 +240,10 @@ def test_loader_returns_the_exact_canonical_contract() -> None:
     assert cfg.runtime.torch_cuda == "13.0"
     assert cfg.runtime.cuda_toolkit_version == "13.1"
     assert cfg.runtime.cuda_toolkit_home == Path("/usr/local/cuda-13.1")
+    assert cfg.runtime.host_c_compiler == Path("/usr/bin/gcc-15")
+    assert cfg.runtime.host_cxx_compiler == Path("/usr/bin/g++-15")
+    assert cfg.runtime.host_compiler_version == "15.3.1"
+    assert cfg.runtime.cuda_max_host_compiler_major == 15
     assert cfg.runtime.xformers_cuda_arch_list == "8.9"
     assert cfg.runtime.transformers == "5.15.0"
     assert cfg.runtime.triton == "3.7.1"
@@ -406,6 +410,13 @@ def test_build_provenance_is_deterministic_and_binds_the_runtime_contract(
     assert first.payload["teacher_model_revision"] == cfg.teacher.revision
     assert first.payload["tokenizer_revision"] == cfg.tokenizer.revision
     assert first.payload["vllm_commit"] == cfg.runtime.vllm_commit
+    assert first.payload["host_compiler_snapshot"] == {
+        "c_compiler": "/usr/bin/gcc-15",
+        "c_version": "15.3.1",
+        "cuda_max_supported_major": 15,
+        "cxx_compiler": "/usr/bin/g++-15",
+        "cxx_version": "15.3.1",
+    }
     assert first.payload["config_sha256"] != first.digest
 
 

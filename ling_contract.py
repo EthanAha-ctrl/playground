@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 import re
 import subprocess
@@ -99,6 +100,10 @@ class RuntimeContract:
     torch_cuda: str
     cuda_toolkit_version: str
     cuda_toolkit_home: Path
+    host_c_compiler: Path
+    host_cxx_compiler: Path
+    host_compiler_version: str
+    cuda_max_host_compiler_major: int
     xformers_cuda_arch_list: str
     transformers: str
     triton: str
@@ -209,6 +214,15 @@ class RuntimeReport:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "package_versions", _freeze(self.package_versions))
+
+
+@dataclass(frozen=True)
+class HostCompilerSnapshot:
+    c_compiler: Path
+    c_version: str
+    cuda_max_supported_major: int
+    cxx_compiler: Path
+    cxx_version: str
 
 
 @dataclass(frozen=True)
@@ -331,6 +345,10 @@ _CANONICAL_PAYLOAD: dict[str, object] = {
         "torch_cuda": "13.0",
         "cuda_toolkit_version": "13.1",
         "cuda_toolkit_home": "/usr/local/cuda-13.1",
+        "host_c_compiler": "/usr/bin/gcc-15",
+        "host_cxx_compiler": "/usr/bin/g++-15",
+        "host_compiler_version": "15.3.1",
+        "cuda_max_host_compiler_major": 15,
         "xformers_cuda_arch_list": "8.9",
         "transformers": "5.15.0",
         "triton": "3.7.1",
@@ -511,6 +529,8 @@ def load_config(path: Path) -> LingConfig:
             **{
                 **runtime,
                 "cuda_toolkit_home": Path(runtime["cuda_toolkit_home"]),
+                "host_c_compiler": Path(runtime["host_c_compiler"]),
+                "host_cxx_compiler": Path(runtime["host_cxx_compiler"]),
                 "vllm_source": Path(runtime["vllm_source"]),
                 "runtime_receipt": Path(runtime["runtime_receipt"]),
                 "vllm_patch": Path(runtime["vllm_patch"]),
@@ -763,8 +783,85 @@ def build_provenance(config: LingConfig) -> Provenance:
         "teacher_artifacts": _jsonable(teacher_artifacts),
         "tokenizer_revision": config.tokenizer.revision,
         "vllm_commit": config.runtime.vllm_commit,
+        "host_compiler_snapshot": _jsonable(
+            expected_host_compiler_snapshot(config)
+        ),
     }
     return Provenance(payload=payload, digest=_canonical_digest(payload))
+
+
+def expected_host_compiler_snapshot(config: LingConfig) -> HostCompilerSnapshot:
+    return HostCompilerSnapshot(
+        c_compiler=config.runtime.host_c_compiler,
+        c_version=config.runtime.host_compiler_version,
+        cuda_max_supported_major=config.runtime.cuda_max_host_compiler_major,
+        cxx_compiler=config.runtime.host_cxx_compiler,
+        cxx_version=config.runtime.host_compiler_version,
+    )
+
+
+def _host_compiler_version(path: Path, label: str) -> str:
+    if not path.is_absolute():
+        raise RuntimeError(f"pinned {label} host compiler path must be absolute: {path}")
+    if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
+        raise RuntimeError(
+            f"pinned {label} host compiler is not a regular non-symlink executable: "
+            f"{path}"
+        )
+    try:
+        result = subprocess.run(
+            [str(path), "-dumpfullversion", "-dumpversion"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(
+            f"failed to execute pinned {label} host compiler: {path}"
+        ) from error
+    version = result.stdout.strip()
+    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
+        raise RuntimeError(
+            f"pinned {label} host compiler version output is malformed: "
+            f"{result.stdout!r}"
+        )
+    return version
+
+
+def validate_host_compiler(config: LingConfig) -> HostCompilerSnapshot:
+    expected = expected_host_compiler_snapshot(config)
+    if type(expected.cuda_max_supported_major) is not int or (
+        expected.cuda_max_supported_major < 1
+    ):
+        raise RuntimeError(
+            "CUDA-supported maximum host compiler major is malformed: "
+            f"{expected.cuda_max_supported_major!r}"
+        )
+    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", expected.c_version) is None:
+        raise RuntimeError(
+            f"configured host compiler version is malformed: {expected.c_version!r}"
+        )
+    c_version = _host_compiler_version(expected.c_compiler, "C")
+    cxx_version = _host_compiler_version(expected.cxx_compiler, "C++")
+    if c_version != expected.c_version or cxx_version != expected.cxx_version:
+        raise RuntimeError(
+            "host compiler version drift: "
+            f"expected C/C++ {expected.c_version}, got C {c_version}, "
+            f"C++ {cxx_version}"
+        )
+    actual_major = int(c_version.split(".", 1)[0])
+    if actual_major > expected.cuda_max_supported_major:
+        raise RuntimeError(
+            "host compiler exceeds CUDA-supported maximum major: "
+            f"compiler {actual_major}, maximum {expected.cuda_max_supported_major}"
+        )
+    return HostCompilerSnapshot(
+        c_compiler=expected.c_compiler,
+        c_version=c_version,
+        cuda_max_supported_major=expected.cuda_max_supported_major,
+        cxx_compiler=expected.cxx_compiler,
+        cxx_version=cxx_version,
+    )
 
 
 def _expected_xformers_abi(config: LingConfig) -> dict[str, object]:
@@ -958,6 +1055,7 @@ def _validate_runtime_receipt_payload(
             "fla_core",
             "xformers",
             "xformers_abi",
+            "host_compiler",
             "vllm_patch",
             "runtime",
         },
@@ -1005,6 +1103,11 @@ def _validate_runtime_receipt_payload(
         receipt_abi,
         dict(xformers_snapshot),
         "xFormers current ABI versus atomic runtime receipt",
+    )
+    _require_runtime_receipt_exact(
+        payload["host_compiler"],
+        _jsonable(expected_host_compiler_snapshot(config)),
+        "host compiler runtime receipt",
     )
 
     vllm_patch = payload["vllm_patch"]
@@ -1110,6 +1213,7 @@ def build_runtime_receipt(
     fla_core: Mapping[str, object],
     xformers: Mapping[str, object],
     xformers_abi: Mapping[str, object],
+    host_compiler: Mapping[str, object] | HostCompilerSnapshot,
     vllm_patch: Mapping[str, object],
     runtime: Mapping[str, object],
 ) -> dict[str, object]:
@@ -1124,6 +1228,7 @@ def build_runtime_receipt(
         "fla_core": _jsonable(fla_core),
         "xformers": _jsonable(xformers),
         "xformers_abi": _jsonable(xformers_abi),
+        "host_compiler": _jsonable(host_compiler),
         "vllm_patch": _jsonable(vllm_patch),
         "runtime": _jsonable(runtime),
     }
@@ -1272,6 +1377,7 @@ def validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport
             raise RuntimeError(
                 f"required atomic runtime receipt is missing: {receipt_path}"
             )
+        validate_host_compiler(config)
         provenance = build_provenance(config)
         xformers_snapshot = _current_xformers_snapshot()
         installed_inventories = {
