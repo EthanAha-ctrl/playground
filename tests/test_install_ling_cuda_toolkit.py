@@ -5,6 +5,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import traceback
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -251,17 +252,43 @@ def test_run_capture_replaces_invalid_diagnostic_bytes_without_echoing_input(
     assert secret_input.decode("ascii") not in message
 
 
-def test_run_capture_distinguishes_process_start_oserror(
+def test_run_capture_oserror_reports_errno_without_missing_executable_path(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail(*_: object, **__: object) -> subprocess.CompletedProcess[bytes]:
-        raise FileNotFoundError(2, "No such file or directory", "/missing/rpm")
+    missing_executable = tmp_path / "private-missing-rpm-executable"
 
-    monkeypatch.setattr(subprocess, "run", fail)
+    with pytest.raises(RuntimeError) as captured:
+        cuda_installer._run_capture((missing_executable, "--initdb"), cwd=tmp_path)
 
-    with pytest.raises(RuntimeError, match="could not start.*missing/rpm"):
-        cuda_installer._run_capture(("/missing/rpm", "--initdb"), cwd=tmp_path)
+    message = str(captured.value)
+    formatted = "".join(
+        traceback.format_exception(captured.type, captured.value, captured.tb)
+    )
+    assert "errno 2" in message.lower()
+    assert "No such file or directory" in message
+    assert str(missing_executable) not in message
+    assert str(missing_executable) not in formatted
+
+
+def test_run_capture_oserror_never_leaks_nonexistent_secret_cwd(
+    tmp_path: Path,
+) -> None:
+    true_name = shutil.which("true")
+    if true_name is None:
+        pytest.fail("real true executable is required for the cwd leak regression")
+    secret_cwd = tmp_path / "private-secret-cwd-must-not-leak"
+
+    with pytest.raises(RuntimeError) as captured:
+        cuda_installer._run_capture((true_name,), cwd=secret_cwd)
+
+    message = str(captured.value)
+    formatted = "".join(
+        traceback.format_exception(captured.type, captured.value, captured.tb)
+    )
+    assert "errno 2" in message.lower()
+    assert "No such file or directory" in message
+    assert str(secret_cwd) not in message
+    assert str(secret_cwd) not in formatted
 
 
 @pytest.mark.parametrize(

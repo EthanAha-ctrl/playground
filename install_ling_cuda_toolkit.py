@@ -222,9 +222,17 @@ def _run_capture(
             f"captured stderr:\n{stderr or '<empty>'}"
         ) from error
     except OSError as error:
+        error_number = error.errno
+        error_text = (
+            os.strerror(error_number)
+            if isinstance(error_number, int)
+            else "unknown operating system error"
+        )
         raise RuntimeError(
-            f"CUDA bootstrap command could not start: {rendered!r}: {error}"
-        ) from error
+            "CUDA bootstrap command could not start: "
+            f"errno {error_number if isinstance(error_number, int) else 'unknown'}: "
+            f"{error_text}"
+        ) from None
 
 
 def _verify_rpm_signatures(
