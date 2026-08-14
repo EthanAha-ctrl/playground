@@ -1,18 +1,15 @@
 # Ling Router 蒸馏设计
 
 日期：2026-08-13
-状态：设计已批准；先迁移非源码部分，再实现源码
+状态：当前 canonical 设计已批准
 
 ## 目标
 
 构建一套可复用的 router 蒸馏系统。初始 expert 可以严格输出零，同时 student 仍能逼近
 teacher。后续研究将利用 router 和 expert 槽位探索 plasticity。
 
-Gemma 4、llama.cpp、GGUF teacher loader、hybrid teacher-tail 实验以及 deferred 三阶段
-pipeline 全部退役。Git 历史是这些设计的唯一存档。
-
-当前顶层 Python 源码仍实现已经退役的系统。在源码迁移完成前，它不符合本文档定义，
-禁止把它当作当前设计运行。
+当前阶段以本文档、canonical config 和保留测试定义 Ling 合同。顶层 Python 源码尚未完成
+全部合同实现；任何不符合项都必须显式失败，禁止通过兼容字段、fallback 或 skip 隐藏。
 
 ## Teacher 合同
 
@@ -28,8 +25,8 @@ precision: 官方 FP8 权重
 ```
 
 runtime 必须通过固定 commit 的 InclusionAI vLLM fork 加载
-`BailingMoeV3ForCausalLM`。加载 BF16、INT4、GGUF、upstream vLLM、Transformers eager、
-CPU offload 或其他模型时立即报错。禁止自动 fallback。
+`BailingMoeV3ForCausalLM`。模型、revision、runtime commit、权重精度、计算 dtype、设备或执行
+路径不符合精确合同时必须立即报错。禁止自动 fallback。
 
 官方 raw config 的身份字段固定为 `model_type=bailing_hybrid`、
 `config_class=BailingMoeV3Config`、`architecture=BailingMoeV3ForCausalLM`。
@@ -74,7 +71,7 @@ MLA 是 latent-attention path，其 raw-config 字段为 `q_lora_rank=256`、
 `qk_head_dim=192`、`v_head_dim=128`、
 `gated_attention_proj_granularity_type=head_wise`；其状态必须精确包含 `q_a_proj`、
 `q_a_layernorm`、`q_b_proj`、`kv_a_proj_with_mqa`、`kv_a_layernorm`、`kv_b_proj`、
-`g_proj`、`dense`。KDA 和 MLA 不允许通过旧 GQA attention 接口或字符串标签伪装。
+`g_proj`、`dense`。KDA 和 MLA 必须由真实 module/state path 实现，字符串标签不能替代物理结构。
 
 input embedding 和 LM head 是两张独立冻结表。两者都必须从 teacher checkpoint 精确加载，
 并且不得进入 optimizer。
@@ -149,7 +146,7 @@ total = (sum(router_alignments) + final_output_alignment) / 13
 Teacher target 使用 FP8 E4M3FN value 编码，每行配一个 BF16 scale。量化、序列化和解码
 必须拒绝错误 dtype、错误 shape、非有限值、残留临时文件、schema drift 和 digest mismatch。
 
-## 迁移后继续保留的训练不变量
+## 公共训练不变量
 
 - 唯一 production profile 是 `ling_phase1`。
 - Ling checkpoint、cursor、provenance 和 publication schema generation 固定为 `7`。
@@ -170,76 +167,29 @@ Teacher target 使用 FP8 E4M3FN value 编码，每行配一个 BF16 scale。量
 - CUDA kernel 缺失、OOM、非有限 tensor、model/runtime mismatch 和不支持的执行路径均为
   fatal error。
 
-## 非源码清理
+## 当前阶段源码边界
 
-### 文档
+当前阶段的 canonical design、config 和 retained tests 已固定；顶层 Python 源码不属于本阶段的
+编辑范围。测试以 assertion failure 精确表达尚未实现的 Ling 行为。collection error、import
+error、fixture error、silent skip 和兼容性 fallback 都不构成有效验收结果。
 
-删除 `docs/` 下此前存在的全部 Markdown。清理后本文档是唯一 canonical document。
-working tree 中不保留 legacy archive。
+后续源码实现必须直接满足本文档中的 teacher、tokenizer、student、supervision、checkpoint 和
+训练不变量。实现不得放宽模型身份、runtime pin、FP8 权重、BF16 compute、indexed
+safetensors、冻结参数、target layout、profile、schema generation 或发布顺序。
 
-### Artifacts
+## 抽象验收标准
 
-完整删除 `artifacts/project01/`，包括旧 GGUF output、checkpoint、metrics、TensorBoard event、
-OOB generation、gate workspace 和 cached wheel。这些 artifact 全部由退役的 Gemma 系统产生，
-无法初始化或验证 Ling 系统。
-
-### 配置
-
-删除 `100m`、`350m` 和 `10b` 三个 legacy profile。重写唯一的 canonical Phase 1 config，
-固定 Ling teacher、12-block student、十二个 router target、两张独立冻结 vocabulary 表、
-1.87B-token schedule 和 10M-token rolling interval。
-
-本阶段保持顶层源码不变，因此旧源码可以拒绝重写后的 config。禁止为了兼容旧源码加入
-silent compatibility field。
-
-### 删除的测试
-
-仅删除用途与退役 runtime、format、architecture 或 pipeline 无法分离的测试：
-
-```text
-tests/integration_llama_cpp_streaming.py
-tests/integration_project01_three_stage_cuda.py
-tests/test_llama_cpp_gemma4_teacher.py
-tests/test_project01_deferred_long.py
-tests/test_project01_gguf_parity.py
-tests/test_project01_hybrid_tail_diagnostic.py
-tests/test_project01_student_gguf.py
-```
-
-删除全部 `tests/__pycache__` artifact。
-
-### 保留并迁移的测试
-
-保留其余十九个测试文件。跨模型行为继续存在，模型相关 fixture 和常量改为 Ling contract：
-
-- checkpoint、resume、10M milestone、TensorBoard purge、metric history 和 signal behavior 保留；
-- OOB prompt construction、template parity、EOG stopping、context exhaustion 和精确 token cap
-  保留；
-- structured-stream validation、packing、sequence isolation、exact-budget masking 和有序并行读取
-  保留；
-- FP8 target quantization，以及 Parquet publication、hashing、prefetch ordering 和 corruption
-  detection 保留；
-- optimizer exclusion、token-weighted accumulation、scheduler、MSE/cosine metrics 和 fatal
-  error propagation 保留；
-- student-model assertion 改为十二个 `[KDA,KDA,KDA,MLA] × 3` block 和十二个 router tap；
-- frozen-vocabulary assertion 从一张 GGUF embedding 改为两张独立冻结 checkpoint table；
-- vLLM assertion 从 upstream v0.26 改为固定 commit 的 InclusionAI fork 和官方 Ling FP8 model；
-- teacher-target shape 从 width 2,816、十五个 router 改为 width 1,536、十二个 router。
-
-迁移后的测试预期会在未修改的顶层源码上失败。这个 red state 是下一阶段源码迁移的
-executable contract。测试必须因为缺少明确的 Ling behavior 而失败；import error、fixture
-缺失和 silent skip 都不算有效的 red test。
-
-## 清理阶段验收标准
-
-满足以下全部条件后，清理阶段才算完成：
-
-1. `docs/` 只包含本文档。
-2. `artifacts/project01/` 已不存在。
-3. config 只剩 canonical Ling Phase 1 config。
-4. 七个退役测试文件和全部 Python bytecode cache 已不存在。
-5. 十九个保留测试文件仍覆盖公共行为，并且不含 llama.cpp、GGUF teacher、Gemma tokenizer、
-   15-block、width-2,816 或 teacher-layer-30 contract。
-6. 本阶段 Git 变更只涉及 `docs/`、`artifacts/`、`configs/` 和 `tests/`。
-7. 运行保留测试后，只允许出现由未迁移源码导致的明确 Ling-contract failure。
-   unexpected pass、collection error、fixture 缺失导致的 skip 和 fallback 均为 fatal。
+1. Teacher model、revision、runtime branch/commit、结构、raw config、权重精度和计算 dtype 与本文
+   精确一致；任一漂移都立即失败。
+2. Tokenizer、role marker、EOG、thinking 开关和 generation prompt 由同一个官方 renderer 实现，
+   training 与 OOB token prefix 可直接验证一致。
+3. Student 物理结构为十二个 block 和三组 `[KDA,KDA,KDA,MLA]`，KDA/MLA state、forward path、
+   frozen vocabulary、final norm 与 router tap 均可执行验证。
+4. 十二个 router-input target 与一个 pre-final output target 的 layer、shape、dtype、量化和等权
+   loss 合同全部满足。
+5. Phase 1 profile、token schedule、rolling checkpoint、cursor、provenance、publication schema、
+   resume 和 periodic evaluation 保持公共训练不变量。
+6. 所有 loader、validator、训练入口、checkpoint writer、evaluation publisher 和 generation path
+   对缺失依赖、非法 schema、非有限值、设备不满足及不支持路径执行 loud fatal failure。
+7. retained suite 必须可以完整收集并按顶层测试方法分类；任何 error、skip 或隐式兼容路径都使
+   验收失败。
