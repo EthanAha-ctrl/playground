@@ -44,6 +44,15 @@ EXPECTED_MANIFEST_JSON_KEYS = {
     "schema_version",
     *EXPECTED_MANIFEST_FIELDS,
 }
+EXPECTED_MANIFEST_LOADER_PARAMETERS = {
+    "path",
+    "target_dir",
+    "expected_profile_name",
+    "expected_teacher_model_revision",
+    "expected_runtime_commit",
+    "require_complete",
+    "verification_workers",
+}
 EXPECTED_PARQUET_COLUMNS = (
     "schema_version",
     "codec",
@@ -85,18 +94,10 @@ def require_ling_target_schema() -> None:
     loader_parameters = set(
         inspect.signature(load_teacher_target_manifest_strict).parameters
     )
-    required_loader_parameters = {
-        "expected_teacher_model_revision",
-        "expected_runtime_commit",
-    }
-    if not required_loader_parameters <= loader_parameters:
+    if loader_parameters != EXPECTED_MANIFEST_LOADER_PARAMETERS:
         mismatches.append(
-            "manifest loader misses provenance parameters "
-            f"{sorted(required_loader_parameters - loader_parameters)!r}"
-        )
-    if "expected_deferred_manifest_sha256" in loader_parameters:
-        mismatches.append(
-            "manifest loader still accepts expected_deferred_manifest_sha256"
+            f"manifest loader parameters are {sorted(loader_parameters)!r}, expected "
+            f"{sorted(EXPECTED_MANIFEST_LOADER_PARAMETERS)!r}"
         )
     if mismatches:
         raise AssertionError("Ling target schema mismatch: " + "; ".join(mismatches))
@@ -138,9 +139,7 @@ class TeacherTargetParquetTests(unittest.TestCase):
         parameters = set(
             inspect.signature(load_teacher_target_manifest_strict).parameters
         )
-        self.assertIn("expected_teacher_model_revision", parameters)
-        self.assertIn("expected_runtime_commit", parameters)
-        self.assertNotIn("expected_deferred_manifest_sha256", parameters)
+        self.assertEqual(parameters, EXPECTED_MANIFEST_LOADER_PARAMETERS)
 
     def test_record_offload_owns_detached_cpu_tensor_copies(self) -> None:
         source = fixture_record()
@@ -165,24 +164,24 @@ class TeacherTargetParquetTests(unittest.TestCase):
         self.assertTrue(all(not tensor.requires_grad for tensor in tensors))
         self.assertNotEqual(offloaded.token_ids.data_ptr(), source.token_ids.data_ptr())
 
-    def test_record_rejects_legacy_width_and_extra_router_layers(self) -> None:
+    def test_record_rejects_non_ling_width_and_extra_router_layers(self) -> None:
         record = fixture_record()
-        legacy_width = quantize_teacher_target_fp8(
-            torch.arange(record.token_count * 2816, dtype=torch.float32).reshape(
-                record.token_count, 2816
+        non_ling_width = quantize_teacher_target_fp8(
+            torch.arange(record.token_count * 1535, dtype=torch.float32).reshape(
+                record.token_count, 1535
             )
         )
         for label, mutation in (
             (
-                "router width 2816",
+                "non-Ling router width",
                 {
                     "router_inputs": {
                         **record.router_inputs,
-                        2: legacy_width,
+                        2: non_ling_width,
                     }
                 },
             ),
-            ("final width 2816", {"final_output": legacy_width}),
+            ("non-Ling final width", {"final_output": non_ling_width}),
             (
                 "legacy router layers 26/28/30",
                 {
