@@ -716,6 +716,7 @@ def _build_xformers(
             "CXX": str(host_compiler.cxx_compiler),
             "TORCH_CUDA_ARCH_LIST": config.runtime.xformers_cuda_arch_list,
             "XFORMERS_BUILD_TYPE": "Release",
+            "BUILD_VERSION": config.runtime.xformers,
         }
     )
     run(

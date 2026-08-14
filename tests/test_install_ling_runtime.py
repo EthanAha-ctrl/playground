@@ -1749,6 +1749,7 @@ def test_xformers_source_build_receives_only_the_pinned_toolchain_overrides(
         "CXX": str(cxx_compiler),
         "TORCH_CUDA_ARCH_LIST": "8.9",
         "XFORMERS_BUILD_TYPE": "Release",
+        "BUILD_VERSION": "0.0.35",
     }
     assert all(
         "allow-unsupported-compiler" not in argument
