@@ -41,7 +41,11 @@ def _fake_bootstrap_contract(tmp_path: Path):
         "output_path=$7\n"
         "grep -q '__global__' \"$source_path\"\n"
         "grep -q 'cuda_runtime.h' \"$source_path\"\n"
-        "printf '%s\\n' '#!/bin/sh' \"printf '%s\\\\n' 'ling-cuda133-ok'\" > \"$output_path\"\n"
+        "if grep -q 'ling-cuda133-ok' \"$source_path\"; then\n"
+        "  printf '%s\\n' '#!/bin/sh' \"printf '%s\\\\n' 'ling-cuda133-ok'\" > \"$output_path\"\n"
+        "else\n"
+        "  printf '%s\\n' '#!/bin/sh' 'exit 0' > \"$output_path\"\n"
+        "fi\n"
         "chmod 755 \"$output_path\"\n",
         encoding="utf-8",
     )

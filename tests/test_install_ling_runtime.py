@@ -622,7 +622,6 @@ def test_runtime_nvcc_preflight_compiles_and_links_a_real_kernel_with_gxx15(
         capture: bool = False,
         env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        del capture, env
         rendered = tuple(str(part) for part in command)  # type: ignore[union-attr]
         commands.append(rendered)
         if rendered[0] == str(toolkit.nvcc_path):
@@ -639,14 +638,22 @@ def test_runtime_nvcc_preflight_compiles_and_links_a_real_kernel_with_gxx15(
             assert "__global__" in source_text
             assert rendered[6] == "-o"
             executable = Path(rendered[7])
-            executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            if "ling-runtime-cuda133-ok" in source_text:
+                executable.write_text(
+                    "#!/bin/sh\nprintf '%s\\n' 'ling-runtime-cuda133-ok'\n",
+                    encoding="utf-8",
+                )
+            else:
+                executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             executable.chmod(0o755)
             return subprocess.CompletedProcess(rendered, 0, stdout="", stderr="")
-        return subprocess.CompletedProcess(
+        return subprocess.run(
             rendered,
-            0,
-            stdout="ling-runtime-cuda133-ok\n",
-            stderr="",
+            cwd=cwd,
+            text=True,
+            capture_output=capture,
+            env=env,
+            check=True,
         )
 
     monkeypatch.setattr(installer, "run", fake_run)

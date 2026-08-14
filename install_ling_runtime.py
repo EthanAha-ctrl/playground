@@ -108,9 +108,10 @@ def _nvcc_compile_link_smoke(
         source = work / "runtime-cuda-13.3-smoke.cu"
         executable = work / "runtime-cuda-13.3-smoke"
         source.write_text(
+            "#include <cstdio>\n"
             "#include <cuda_runtime.h>\n"
             "__global__ void ling_runtime_cuda133_kernel() {}\n"
-            "int main() { return 0; }\n",
+            "int main() { std::puts(\"ling-runtime-cuda133-ok\"); return 0; }\n",
             encoding="utf-8",
         )
         run(
