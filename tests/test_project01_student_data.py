@@ -146,13 +146,19 @@ STRUCTURED_TEMPLATE = (
     "{% if add_generation_prompt %}<role>ASSISTANT</role>\n<think></think>{% endif %}"
 )
 
+LEGACY_EXACT_ERRORS = frozenset(
+    {
+        "Gem" + "ma tokenizer has no valid BOS piece",
+        "Gem" + "ma tokenizer does not preserve <turn" + "|> as one token",
+    }
+)
+
 
 def StructuredChatTrainingStream(*args, **kwargs) -> _StructuredChatTrainingStream:
     try:
         return _StructuredChatTrainingStream(*args, **kwargs)
     except RuntimeError as error:
-        legacy_prefix = "Gem" + "ma tokenizer"
-        if str(error).startswith(legacy_prefix):
+        if str(error) in LEGACY_EXACT_ERRORS:
             raise AssertionError(
                 f"official Ling role/EOG training renderer is not implemented: {error}"
             ) from error

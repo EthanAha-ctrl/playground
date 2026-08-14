@@ -108,7 +108,7 @@ def project01_student(
             frozen_lm_head=frozen_lm_head,
         )
     except TypeError as error:
-        if "frozen_lm_head" in str(error):
+        if "unexpected keyword argument 'frozen_lm_head'" in str(error):
             raise AssertionError(
                 f"real Ling KDA/MLA student interface is missing: {error}"
             ) from error
@@ -132,7 +132,7 @@ def build_ling_student(
             device=device,
         )
     except TypeError as error:
-        if "frozen_lm_head" in str(error):
+        if "unexpected keyword argument 'frozen_lm_head'" in str(error):
             raise AssertionError(f"real Ling build_student interface is missing: {error}") from error
         raise
 
