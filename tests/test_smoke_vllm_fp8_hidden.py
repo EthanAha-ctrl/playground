@@ -4,6 +4,7 @@ import builtins
 import copy
 import inspect
 from pathlib import Path
+import re
 import runpy
 import unittest
 from unittest import mock
@@ -198,45 +199,101 @@ class LingFp8MetadataValidationTests(unittest.TestCase):
             )
 
     def test_negative_mutates_every_load_bearing_raw_config_field(self) -> None:
-        validate_fp8_config = require_helper("validate_fp8_config")
-        mutations: tuple[tuple[tuple[str, ...], object, str], ...] = (
-            (("_name_or_path",), "inclusionAI/other", r"model (?:id|name)|_name_or_path|official model"),
-            (("_commit_hash",), "0" * 40, r"revision|commit(?: hash)?|_commit_hash"),
-            (("model_type",), "other", r"model[_ ]type|bailing_hybrid"),
-            (("auto_map", "AutoConfig"), "configuration_auto.AutoConfig", r"AutoConfig|config(?:uration)? class|BailingMoeV3Config"),
-            (("auto_map", "AutoModelForCausalLM"), "modeling_auto.AutoModelForCausalLM", r"AutoModelForCausalLM|model class|BailingMoeV3ForCausalLM"),
-            (("architectures",), ["AutoModelForCausalLM"], r"architectures?|BailingMoeV3ForCausalLM"),
-            (("hidden_size",), 1_535, r"hidden[_ ]size"),
-            (("num_hidden_layers",), 23, r"num[_ ]hidden[_ ]layers|layer count"),
-            (("vocab_size",), 157_183, r"vocab[_ ]size|vocabulary"),
-            (("max_position_embeddings",), 131_071, r"max[_ ]position[_ ]embeddings|context"),
-            (("tie_word_embeddings",), True, r"tie[_ ]word[_ ]embeddings|untied"),
-            (("layer_group_size",), 3, r"layer[_ ]group[_ ]size|attention group"),
-            (("num_experts",), 127, r"(?<![A-Za-z0-9_])num[_ ]experts(?![_ ]per[_ ]tok)|expert count"),
-            (("num_experts_per_tok",), 7, r"num[_ ]experts[_ ]per[_ ]tok|top[-_ ]?k"),
-            (("num_shared_experts",), 0, r"num[_ ]shared[_ ]experts|shared experts"),
-            (("torch_dtype",), "float16", r"torch[_ ]dtype|compute dtype|bfloat16"),
-            (("short_conv_kernel_size",), 3, r"short[_ ]conv[_ ]kernel[_ ]size"),
-            (("head_dim",), 127, r"(?<![A-Za-z0-9_])head[_ ]dim"),
-            (("num_attention_heads",), 15, r"num[_ ]attention[_ ]heads|attention head count"),
-            (("no_kda_lora",), False, r"no[_ ]kda[_ ]lora"),
-            (("kda_safe_gate",), False, r"kda[_ ]safe[_ ]gate"),
-            (("kda_lower_bound",), -4, r"kda[_ ]lower[_ ]bound"),
-            (("q_lora_rank",), 255, r"q[_ ]lora[_ ]rank"),
-            (("kv_lora_rank",), 511, r"kv[_ ]lora[_ ]rank"),
-            (("qk_nope_head_dim",), 127, r"qk[_ ]nope[_ ]head[_ ]dim"),
-            (("qk_rope_head_dim",), 63, r"qk[_ ]rope[_ ]head[_ ]dim"),
-            (("qk_head_dim",), 191, r"qk[_ ]head[_ ]dim"),
-            (("v_head_dim",), 127, r"v[_ ]head[_ ]dim"),
-            (("gated_attention_proj_granularity_type",), "token_wise", r"gated[_ ]attention[_ ]proj[_ ]granularity[_ ]type|head_wise"),
-            (("quantization_config",), None, r"(?<![A-Za-z0-9_])quantization[_ ]config(?![A-Za-z0-9_.])|FP8 weights"),
-            (("quantization_config", "quant_method"), "int4", r"quant[_ ]method|quantization method"),
-            (("quantization_config", "fmt"), "e5m2", r"(?<!scale_)fmt|e4m3"),
-            (("quantization_config", "scale_fmt"), "fp32", r"scale[_ ]fmt|ue8m0"),
-            (("quantization_config", "activation_scheme"), "static", r"activation[_ ]scheme|dynamic activation"),
-            (("quantization_config", "weight_block_size"), [64, 128], r"weight[_ ]block[_ ]size|128.*128"),
+        def canonical_key_pattern(key: str) -> str:
+            return rf"(?<![A-Za-z0-9_]){re.escape(key)}(?![A-Za-z0-9_])"
+
+        nested_quantization_keys = (
+            "quant_method",
+            "fmt",
+            "scale_fmt",
+            "activation_scheme",
+            "weight_block_size",
         )
-        for path, value, message in mutations:
+        nested_quantization_pattern = "|".join(
+            re.escape(key) for key in nested_quantization_keys
+        )
+        root_quantization_pattern = (
+            rf"^(?!.*(?<![A-Za-z0-9_])(?:{nested_quantization_pattern})"
+            rf"(?![A-Za-z0-9_])).*{canonical_key_pattern('quantization_config')}"
+        )
+        mutations: tuple[tuple[tuple[str, ...], object, str], ...] = (
+            (("_name_or_path",), "inclusionAI/other", canonical_key_pattern("_name_or_path")),
+            (("_commit_hash",), "0" * 40, canonical_key_pattern("_commit_hash")),
+            (("model_type",), "other", canonical_key_pattern("model_type")),
+            (("auto_map", "AutoConfig"), "configuration_auto.AutoConfig", canonical_key_pattern("AutoConfig")),
+            (("auto_map", "AutoModelForCausalLM"), "modeling_auto.AutoModelForCausalLM", canonical_key_pattern("AutoModelForCausalLM")),
+            (("architectures",), ["AutoModelForCausalLM"], canonical_key_pattern("architectures")),
+            (("hidden_size",), 1_535, canonical_key_pattern("hidden_size")),
+            (("num_hidden_layers",), 23, canonical_key_pattern("num_hidden_layers")),
+            (("vocab_size",), 157_183, canonical_key_pattern("vocab_size")),
+            (("max_position_embeddings",), 131_071, canonical_key_pattern("max_position_embeddings")),
+            (("tie_word_embeddings",), True, canonical_key_pattern("tie_word_embeddings")),
+            (("layer_group_size",), 3, canonical_key_pattern("layer_group_size")),
+            (("num_experts",), 127, canonical_key_pattern("num_experts")),
+            (("num_experts_per_tok",), 7, canonical_key_pattern("num_experts_per_tok")),
+            (("num_shared_experts",), 0, canonical_key_pattern("num_shared_experts")),
+            (("torch_dtype",), "float16", canonical_key_pattern("torch_dtype")),
+            (("short_conv_kernel_size",), 3, canonical_key_pattern("short_conv_kernel_size")),
+            (("head_dim",), 127, canonical_key_pattern("head_dim")),
+            (("num_attention_heads",), 15, canonical_key_pattern("num_attention_heads")),
+            (("no_kda_lora",), False, canonical_key_pattern("no_kda_lora")),
+            (("kda_safe_gate",), False, canonical_key_pattern("kda_safe_gate")),
+            (("kda_lower_bound",), -4, canonical_key_pattern("kda_lower_bound")),
+            (("q_lora_rank",), 255, canonical_key_pattern("q_lora_rank")),
+            (("kv_lora_rank",), 511, canonical_key_pattern("kv_lora_rank")),
+            (("qk_nope_head_dim",), 127, canonical_key_pattern("qk_nope_head_dim")),
+            (("qk_rope_head_dim",), 63, canonical_key_pattern("qk_rope_head_dim")),
+            (("qk_head_dim",), 191, canonical_key_pattern("qk_head_dim")),
+            (("v_head_dim",), 127, canonical_key_pattern("v_head_dim")),
+            (("gated_attention_proj_granularity_type",), "token_wise", canonical_key_pattern("gated_attention_proj_granularity_type")),
+            (("quantization_config",), None, root_quantization_pattern),
+            (("quantization_config", "quant_method"), "int4", canonical_key_pattern("quant_method")),
+            (("quantization_config", "fmt"), "e5m2", rf"(?<!scale ){canonical_key_pattern('fmt')}"),
+            (("quantization_config", "scale_fmt"), "fp32", canonical_key_pattern("scale_fmt")),
+            (("quantization_config", "activation_scheme"), "static", canonical_key_pattern("activation_scheme")),
+            (("quantization_config", "weight_block_size"), [64, 128], canonical_key_pattern("weight_block_size")),
+        )
+
+        def field_labels(path: tuple[str, ...]) -> frozenset[str]:
+            return frozenset(
+                {
+                    path[-1],
+                    path[-1].replace("_", " "),
+                    ".".join(path),
+                    " ".join(path),
+                    ".".join(key.replace("_", " ") for key in path),
+                    " ".join(key.replace("_", " ") for key in path),
+                }
+            )
+
+        self.assertEqual(len(mutations), 35, "raw config mutation count changed")
+        self.assertEqual(
+            len({path for path, _value, _pattern in mutations}),
+            len(mutations),
+            "raw config mutation paths must be unique",
+        )
+        missing_self_matches = [
+            (".".join(path), diagnostic_pattern)
+            for path, _value, diagnostic_pattern in mutations
+            if re.search(diagnostic_pattern, path[-1]) is None
+        ]
+        collisions = [
+            (".".join(path), ".".join(other_path), label)
+            for path, _value, diagnostic_pattern in mutations
+            for other_path, _other_value, _other_pattern in mutations
+            if path != other_path
+            for label in sorted(field_labels(other_path))
+            if re.search(diagnostic_pattern, label) is not None
+        ]
+        if missing_self_matches or collisions:
+            self.fail(
+                "runtime diagnostic regex isolation failed: "
+                f"missing_self_matches={missing_self_matches!r}, "
+                f"collisions={collisions!r}"
+            )
+
+        validate_fp8_config = require_helper("validate_fp8_config")
+        for path, value, diagnostic_pattern in mutations:
             with self.subTest(field=".".join(path)):
                 config = copy.deepcopy(valid_fp8_config())
                 target = config
@@ -246,7 +303,7 @@ class LingFp8MetadataValidationTests(unittest.TestCase):
                 assert_runtime_error(
                     self,
                     validate_fp8_config,
-                    message,
+                    diagnostic_pattern,
                     config,
                 )
 
