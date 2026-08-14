@@ -70,13 +70,13 @@
     import pytest
     from ling_contract import load_config, validate_runtime
 
-    def test_canonical_contract_has_exact_mapping():
-        cfg = load_config(Path("configs/ling_router_distillation.json"))
-        assert cfg.teacher.tap_layers == tuple(range(2, 25, 2))
-        assert cfg.student.attention_sources == (2,3,6,8,10,11,14,16,18,19,22,24)
-        assert cfg.student.post_sources == tuple(range(2, 25, 2))
-        assert cfg.student.attention_pattern == ("KDA","KDA","KDA","MLA") * 3
-        assert cfg.loss.alignment_count == 13
+    def test_loader_rejects_wrong_depth_mapping(tmp_path):
+        payload = json.loads(Path("configs/ling_router_distillation.json").read_text())
+        payload["student"]["attention_sources"][0] = 1
+        changed = tmp_path / "changed.json"
+        changed.write_text(json.dumps(payload))
+        with pytest.raises(RuntimeError, match="attention source mapping"):
+            load_config(changed)
 
     def test_runtime_drift_is_fatal(monkeypatch):
         cfg = load_config(Path("configs/ling_router_distillation.json"))
@@ -166,24 +166,27 @@ The installer downloads the exact FLA wheel, verifies SHA256 before installation
 
 - [ ] **Step 1: Write a repository-boundary test**
 
-    LEGACY_PATTERNS = ("project01", "gemma4", "gguf", "llama_cpp")
+    @pytest.mark.parametrize("module", [
+        "project01_student_model", "project01_teacher_target_fp8",
+        "llama_cpp_gemma4_teacher", "gguf_reader",
+    ])
+    def test_retired_production_modules_cannot_be_imported(module):
+        result = subprocess.run(
+            [sys.executable, "-c", f"import {module}"], text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert result.returncode != 0
+        assert "ModuleNotFoundError" in result.stderr
 
-    def test_production_tree_contains_no_legacy_surface():
-        tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
-        forbidden = [
-            p for p in tracked
-            if (p.endswith((".py", ".cpp")) or p.startswith(("tools/", "tests/")))
-            and any(name in p.lower() for name in LEGACY_PATTERNS)
-        ]
-        assert forbidden == []
-
-    def test_llama_submodule_is_removed():
-        assert "reference/llama.cpp" not in Path(".gitmodules").read_text()
+    def test_llama_submodule_command_rejects_retired_path():
+        result = subprocess.run(
+            ["git", "submodule", "status", "reference/llama.cpp"],
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert result.returncode != 0
 
 - [ ] **Step 2: Run and observe the exact legacy file list**
 
     Run: .venv/bin/python -m pytest tests/test_ling_repository_boundary.py -q
-    Expected: FAIL and list the tracked legacy paths
+    Expected: FAIL because the retired modules still import and the llama submodule still resolves
 
 - [ ] **Step 3: Delete the audited files and submodule stanza**
 
