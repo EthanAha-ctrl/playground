@@ -1,0 +1,102 @@
+{
+  "teacher": {
+    "path": "/mnt/s8t/lm_studio/models/Ling-3.0-tiny-fp8",
+    "revision": "94219734724fb6be94c2d5574333b499cf8cb632",
+    "layers": 24,
+    "tap_layers": [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24],
+    "tap_semantics": "post_attention_layernorm_output",
+    "final_target_semantics": "t24_complete_block_output_before_final_norm",
+    "final_sentinel": 25,
+    "hidden_size": 1536,
+    "vocab_size": 157184,
+    "weight_precision": "fp8_e4m3_block_quantized",
+    "compute_dtype": "bfloat16"
+  },
+  "student": {
+    "layers": 12,
+    "hidden_size": 1536,
+    "vocab_size": 157184,
+    "max_context": 131072,
+    "dtype": "bfloat16",
+    "attention_pattern": ["KDA", "KDA", "KDA", "MLA", "KDA", "KDA", "KDA", "MLA", "KDA", "KDA", "KDA", "MLA"],
+    "attention_sources": [2, 3, 6, 8, 10, 11, 14, 16, 18, 19, 22, 24],
+    "ffn_sources": [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24],
+    "router_input_taps": [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24]
+  },
+  "tokenizer": {
+    "path": "/mnt/s8t/lm_studio/models/Ling-3.0-tiny-fp8",
+    "revision": "94219734724fb6be94c2d5574333b499cf8cb632",
+    "eog_token": "<|role_end|>",
+    "eog_token_id": 156895,
+    "enable_thinking": false,
+    "training_add_generation_prompt": false,
+    "oob_add_generation_prompt": true
+  },
+  "optimizer": {
+    "name": "AdamW",
+    "peak_lr": 0.0003,
+    "betas": [0.9, 0.95],
+    "eps": 1e-8,
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "moment_dtype": "bfloat16"
+  },
+  "schedule": {
+    "epochs": 2,
+    "short_tokens": 8192,
+    "max_context": 131072,
+    "valid_tokens_per_step": 131072,
+    "census_sample_rows": 4096,
+    "warmup_fraction": 0.02,
+    "final_lr_fraction": 0.1,
+    "checkpoint_interval_tokens": 10000000,
+    "phase2_ratio_denominator": 6,
+    "deferred_min_tokens": 8193,
+    "deferred_max_tokens": 131072,
+    "complete_last_phase2_trajectory": true
+  },
+  "paths": {
+    "structured_corpus": "/mnt/s8t/dataset-corpus/jingyaogong/minimind_dataset/sft_t2t.jsonl",
+    "eval_prompts": "prompts/ling_router_eval_100.jsonl",
+    "output_root": "/mnt/s8t/scratch-up-llm/playground/runs/ling-router-distill"
+  },
+  "runtime": {
+    "python": "3.10.16",
+    "torch": "2.13.0+cu130",
+    "torch_cuda": "13.0",
+    "transformers": "5.15.0",
+    "triton": "3.7.1",
+    "fla_core": "0.5.2",
+    "fla_core_wheel": "fla_core-0.5.2-py3-none-any.whl",
+    "fla_core_url": "https://github.com/fla-org/flash-linear-attention/releases/download/v0.5.2/fla_core-0.5.2-py3-none-any.whl",
+    "fla_core_sha256": "5e830c85bad3d0d34677f98ac7074d08687a3756f0f0499d95ceb96eb6920761",
+    "xformers": "0.0.35",
+    "xformers_repository": "https://github.com/facebookresearch/xformers.git",
+    "xformers_commit": "03b91d7",
+    "vllm_commit": "ba1cdcfcf05f581d1f58cc911644fed62317c8c6",
+    "flashinfer": "0.6.16.post4",
+    "safetensors": "0.8.0",
+    "pyarrow": "24.0.0",
+    "tensorboard": "2.20.0",
+    "pytest": "8.4.2",
+    "vllm_patch": "patches/vllm_bailing_moe_v3_taps.patch",
+    "vllm_patch_preimages": {
+      "vllm/model_executor/models/bailing_moe_v3.py": "da00743087b350e5c9f734df7f957e5d19c3309362587e4868914612d55c4aa9",
+      "vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py": "f7addcd445c0e55581d475beba99351f67d1539608ff73d1d5b158db84f160a7"
+    },
+    "allowed_dirty_files": {
+      "requirements/cuda.txt": "b9e6be351509b7a05a0411338f25763a23315d3fef821c9476766b14e386f732"
+    }
+  },
+  "checkpoint": {
+    "schema_version": 1,
+    "run_identity": "ling-router-distillation-v1",
+    "rolling_filename": "rolling.pt",
+    "resume_requires_exact_provenance": true
+  },
+  "policy": {
+    "allow_fallback": false,
+    "allow_silent_retry": false,
+    "unsupported_is_fatal": true
+  }
+}
