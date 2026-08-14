@@ -72,13 +72,20 @@
     "fla_core_sha256": "5e830c85bad3d0d34677f98ac7074d08687a3756f0f0499d95ceb96eb6920761",
     "xformers": "0.0.35",
     "xformers_repository": "https://github.com/facebookresearch/xformers.git",
-    "xformers_commit": "03b91d7",
+    "xformers_commit": "03b91d7d9ff295ae68a320e2e733dd6c2ef8f342",
+    "xformers_source_sha256": "685e57c23111cfec622f3297f2cba10308496fd513bda46813159309cfc667fb",
+    "xformers_submodules": {
+      "third_party/composable_kernel_tiled": "50fad035248b154cdfa4505cf5de7465ce146149",
+      "third_party/cutlass": "8afb19d9047afc26816a046059afe66763e68aa5"
+    },
+    "vllm_source": "/mnt/s8t/scratch-up-llm/playground/cache/vllm-ling-v3",
     "vllm_commit": "ba1cdcfcf05f581d1f58cc911644fed62317c8c6",
     "flashinfer": "0.6.16.post4",
     "safetensors": "0.8.0",
     "pyarrow": "24.0.0",
     "tensorboard": "2.20.0",
     "pytest": "8.4.2",
+    "runtime_receipt": "ling-runtime.json",
     "vllm_patch": "patches/vllm_bailing_moe_v3_taps.patch",
     "vllm_patch_preimages": {
       "vllm/model_executor/models/bailing_moe_v3.py": "da00743087b350e5c9f734df7f957e5d19c3309362587e4868914612d55c4aa9",

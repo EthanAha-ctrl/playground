@@ -4,10 +4,12 @@ import hashlib
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import tomli
+from packaging.requirements import Requirement
 
 import install_ling_runtime as installer
 from install_ling_runtime import (
@@ -23,10 +25,16 @@ from install_ling_runtime import (
     install_runtime,
     resolve_commit,
     run,
+    validate_xformers_source,
     validate_xformers_snapshot,
-    verify_signed_commit,
 )
-from ling_contract import load_config
+from ling_contract import (
+    Provenance,
+    build_installed_distribution_inventory,
+    build_runtime_receipt,
+    load_config,
+    validate_runtime_receipt,
+)
 
 
 CONFIG_PATH = Path("configs/ling_router_distillation.json")
@@ -46,6 +54,16 @@ def _git(repository: Path, *arguments: str) -> str:
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _canonical_digest(payload: object) -> str:
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _patch_fixture(
@@ -75,6 +93,189 @@ def _patch_fixture(
     return repository, patch, head, preimages, allowed_dirty
 
 
+def _xformers_source_fixture(tmp_path: Path):
+    child_repositories: dict[str, Path] = {}
+    for name in ("composable_kernel_tiled", "cutlass"):
+        child = tmp_path / f"{name}-source"
+        child.mkdir()
+        _git(child, "init", "-q")
+        _git(child, "config", "user.name", "Ling Test")
+        _git(child, "config", "user.email", "ling-test@example.invalid")
+        (child / "source.txt").write_text(f"{name}\n", encoding="utf-8")
+        _git(child, "add", "source.txt")
+        _git(child, "commit", "-q", "-m", "fixture")
+        child_repositories[name] = child
+
+    repository = tmp_path / "xformers"
+    repository.mkdir()
+    _git(repository, "init", "-q")
+    _git(repository, "config", "user.name", "Ling Test")
+    _git(repository, "config", "user.email", "ling-test@example.invalid")
+    (repository / "README.md").write_text("fixture\n", encoding="utf-8")
+    _git(repository, "add", "README.md")
+    _git(repository, "commit", "-q", "-m", "initial")
+    for name, child in child_repositories.items():
+        path = f"third_party/{name}"
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                str(child),
+                path,
+            ],
+            cwd=repository,
+            check=True,
+        )
+    _git(repository, "commit", "-q", "-am", "add pinned submodules")
+    head = _git(repository, "rev-parse", "HEAD")
+    _git(repository, "tag", "v0.0.35", head)
+    source_bytes = subprocess.run(
+        ["git", "archive", "--format=tar", head],
+        cwd=repository,
+        check=True,
+        capture_output=True,
+    ).stdout
+    submodules = {
+        f"third_party/{name}": _git(child, "rev-parse", "HEAD")
+        for name, child in child_repositories.items()
+    }
+    cfg = load_config(CONFIG_PATH)
+    cfg = replace(
+        cfg,
+        runtime=replace(
+            cfg.runtime,
+            xformers_commit=head,
+            xformers_source_sha256=hashlib.sha256(source_bytes).hexdigest(),
+            xformers_submodules=submodules,
+        ),
+    )
+    return repository, cfg
+
+
+def _compatible_xformers_snapshot() -> dict[str, object]:
+    return {
+        "xformers_version": "0.0.35",
+        "runtime_torch": "2.13.0+cu130",
+        "runtime_cuda": "13.0",
+        "runtime_python": "3.10.16",
+        "build_torch": "2.13.0+cu130",
+        "build_cuda": 1300,
+        "build_python": "3.10.16",
+        "extension_loaded": True,
+    }
+
+
+def _runtime_snapshot() -> dict[str, object]:
+    return {
+        "python": "3.10.16",
+        "torch": "2.13.0+cu130",
+        "torch_cuda": "13.0",
+        "cuda_available": True,
+        "packages": {
+            "transformers": "5.15.0",
+            "triton": "3.7.1",
+            "fla-core": "0.5.2",
+            "xformers": "0.0.35",
+            "safetensors": "0.8.0",
+            "pyarrow": "24.0.0",
+            "tensorboard": "2.20.0",
+            "pytest": "8.4.2",
+            "flashinfer-python": "0.6.16.post4",
+        },
+    }
+
+
+def _runtime_receipt_fixture(tmp_path: Path):
+    repository, patch, head, preimages, allowed_dirty = _patch_fixture(tmp_path)
+    cfg = load_config(CONFIG_PATH)
+    receipt_path = tmp_path / "ling-runtime.json"
+    cfg = replace(
+        cfg,
+        runtime=replace(
+            cfg.runtime,
+            vllm_source=repository,
+            vllm_commit=head,
+            runtime_receipt=receipt_path,
+            vllm_patch=patch,
+            vllm_patch_preimages=preimages,
+            allowed_dirty_files=allowed_dirty,
+        ),
+    )
+    provenance_payload = {"fixture": "teacher-and-config"}
+    provenance = Provenance(
+        payload=provenance_payload,
+        digest=_canonical_digest(provenance_payload),
+    )
+    installed_roots: dict[str, dict[str, Path]] = {}
+    for distribution, root_name in (("xformers", "xformers"), ("fla-core", "fla")):
+        root = tmp_path / "installed" / root_name
+        root.mkdir(parents=True)
+        (root / "__init__.py").write_text(
+            f"# {distribution} fixture\n", encoding="utf-8"
+        )
+        (root / "extension.so").write_bytes(f"{distribution}:so".encode("ascii"))
+        installed_roots[distribution] = {root_name: root}
+    installed_inventories = {
+        distribution: build_installed_distribution_inventory(
+            distribution,
+            roots=roots,
+        )
+        for distribution, roots in installed_roots.items()
+    }
+    patch_receipt = apply_verified_patch(
+        repository,
+        patch,
+        expected_head=head,
+        preimage_hashes=preimages,
+        allowed_dirty_files=allowed_dirty,
+    )
+    xformers_snapshot = _compatible_xformers_snapshot()
+    receipt = build_runtime_receipt(
+        cfg,
+        provenance,
+        fla_core={
+            "wheel": cfg.runtime.fla_core_wheel,
+            "sha256": cfg.runtime.fla_core_sha256,
+            "installed_files": installed_inventories["fla-core"],
+        },
+        xformers={
+            "commit": cfg.runtime.xformers_commit,
+            "source_sha256": cfg.runtime.xformers_source_sha256,
+            "submodules": dict(cfg.runtime.xformers_submodules),
+            "installed_files": installed_inventories["xformers"],
+        },
+        xformers_abi=xformers_snapshot,
+        vllm_patch=patch_receipt,
+        runtime=_runtime_snapshot(),
+    )
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    return (
+        cfg,
+        provenance,
+        xformers_snapshot,
+        receipt_path,
+        repository,
+        patch,
+        installed_roots,
+    )
+
+
+def _current_installed_inventories(
+    roots: dict[str, dict[str, Path]],
+):
+    return {
+        distribution: build_installed_distribution_inventory(
+            distribution,
+            roots=distribution_roots,
+        )
+        for distribution, distribution_roots in roots.items()
+    }
+
+
 def test_runtime_pins_are_exact() -> None:
     assert FLA_WHEEL == "fla_core-0.5.2-py3-none-any.whl"
     assert (
@@ -90,7 +291,7 @@ def test_runtime_pins_are_exact() -> None:
         "safetensors": "0.8.0",
     }
     assert XFORMERS_VERSION == "0.0.35"
-    assert XFORMERS_COMMIT == "03b91d7"
+    assert XFORMERS_COMMIT == "03b91d7d9ff295ae68a320e2e733dd6c2ef8f342"
     assert VLLM_COMMIT == "ba1cdcfcf05f581d1f58cc911644fed62317c8c6"
 
 
@@ -110,6 +311,43 @@ def test_project_metadata_uses_pins_without_bypassing_custom_installers() -> Non
         dependency.split("=", 1)[0].lower()
         in {"torch", "vllm", "xformers", "fla-core"}
         for dependency in dependencies
+    )
+
+
+def test_uv_lock_semantically_matches_metadata_and_has_no_custom_runtime_path() -> None:
+    project = tomli.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+    lock = tomli.loads(Path("uv.lock").read_text(encoding="utf-8"))
+    declared = {
+        Requirement(requirement).name.lower(): str(Requirement(requirement).specifier)
+        for requirement in project["project"]["dependencies"]
+    }
+    root = next(
+        package
+        for package in lock["package"]
+        if package["name"] == project["project"]["name"]
+    )
+    locked_direct = {dependency["name"] for dependency in root["dependencies"]}
+    locked_metadata = {
+        dependency["name"]: dependency.get("specifier", "")
+        for dependency in root["metadata"]["requires-dist"]
+    }
+
+    assert locked_direct == set(declared)
+    assert locked_metadata == declared
+    assert not locked_direct & {"torch", "vllm", "xformers", "fla-core"}
+
+    package_versions: dict[str, set[str]] = {}
+    for package in lock["package"]:
+        if "version" in package:
+            package_versions.setdefault(package["name"], set()).add(package["version"])
+    assert package_versions["transformers"] == {"5.15.0"}
+    assert package_versions["triton"] == {"3.7.1"}
+    assert package_versions["safetensors"] == {"0.8.0"}
+    assert package_versions["pyarrow"] == {"24.0.0"}
+    assert package_versions["tensorboard"] == {"2.20.0"}
+    assert package_versions["pytest"] == {"8.4.2"}
+    assert not (
+        {"torch", "vllm", "xformers", "fla-core"} & package_versions.keys()
     )
 
 
@@ -245,11 +483,54 @@ def test_release_commit_resolution_is_exact(tmp_path: Path) -> None:
         resolve_commit(repository, "0" * 7)
 
 
-def test_unsigned_release_commit_is_fatal(tmp_path: Path) -> None:
-    repository, _, head, _, _ = _patch_fixture(tmp_path)
+def test_xformers_source_authenticity_binds_tag_archive_and_submodules(
+    tmp_path: Path,
+) -> None:
+    repository, cfg = _xformers_source_fixture(tmp_path)
 
-    with pytest.raises(subprocess.CalledProcessError):
-        verify_signed_commit(repository, head)
+    receipt = validate_xformers_source(repository, cfg)
+
+    assert receipt == {
+        "commit": cfg.runtime.xformers_commit,
+        "source_sha256": cfg.runtime.xformers_source_sha256,
+        "submodules": dict(cfg.runtime.xformers_submodules),
+    }
+
+
+@pytest.mark.parametrize(
+    "drift",
+    ("tag", "archive", "gitlink", "resolved_submodule"),
+)
+def test_xformers_source_authenticity_drift_is_fatal(
+    tmp_path: Path,
+    drift: str,
+) -> None:
+    repository, cfg = _xformers_source_fixture(tmp_path)
+    if drift == "tag":
+        _git(repository, "tag", "-f", "v0.0.35", "HEAD~1")
+    elif drift == "archive":
+        cfg = replace(
+            cfg,
+            runtime=replace(cfg.runtime, xformers_source_sha256="0" * 64),
+        )
+    elif drift == "gitlink":
+        submodules = dict(cfg.runtime.xformers_submodules)
+        submodules["third_party/cutlass"] = "0" * 40
+        cfg = replace(
+            cfg,
+            runtime=replace(cfg.runtime, xformers_submodules=submodules),
+        )
+    elif drift == "resolved_submodule":
+        submodule = repository / "third_party/cutlass"
+        _git(submodule, "config", "user.name", "Ling Test")
+        _git(submodule, "config", "user.email", "ling-test@example.invalid")
+        (submodule / "source.txt").write_text("drift\n", encoding="utf-8")
+        _git(submodule, "commit", "-q", "-am", "drift")
+    else:
+        raise AssertionError(f"unknown source drift: {drift}")
+
+    with pytest.raises(RuntimeError, match="xFormers"):
+        validate_xformers_source(repository, cfg)
 
 
 def test_xformers_abi_snapshot_rejects_the_current_incompatible_wheel() -> None:
@@ -296,3 +577,161 @@ def test_installer_receipt_payload_is_json_serializable(tmp_path: Path) -> None:
     )
 
     assert json.loads(json.dumps(receipt))["repository_head"] == head
+
+
+def test_runtime_receipt_validates_its_digest_and_current_build_state(
+    tmp_path: Path,
+) -> None:
+    (
+        cfg,
+        provenance,
+        xformers_snapshot,
+        receipt_path,
+        _,
+        _,
+        installed_roots,
+    ) = _runtime_receipt_fixture(tmp_path)
+
+    validate_runtime_receipt(
+        cfg,
+        receipt_path,
+        provenance=provenance,
+        xformers_snapshot=xformers_snapshot,
+        installed_inventories=_current_installed_inventories(installed_roots),
+    )
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["digest"] == _canonical_digest(
+        {
+            "schema_version": receipt["schema_version"],
+            "payload": receipt["payload"],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "drift",
+    (
+        "envelope_digest",
+        "schema",
+        "schema_version_type",
+        "provenance",
+        "fla_hash",
+        "xformers_commit",
+        "xformers_archive",
+        "xformers_submodule",
+        "receipt_abi",
+        "current_abi",
+        "runtime_bool_type",
+        "vllm_postimage",
+        "current_vllm_file",
+        "vllm_head",
+        "patch_sha",
+        "unexpected_dirty",
+        "xformers_installed_file",
+        "fla_installed_extra",
+    ),
+)
+def test_runtime_receipt_or_current_state_drift_is_fatal(
+    tmp_path: Path,
+    drift: str,
+) -> None:
+    (
+        cfg,
+        provenance,
+        xformers_snapshot,
+        receipt_path,
+        repository,
+        patch,
+        installed_roots,
+    ) = _runtime_receipt_fixture(tmp_path)
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    rehash = True
+    if drift == "envelope_digest":
+        receipt["digest"] = "0" * 64
+        rehash = False
+    elif drift == "schema":
+        receipt["unexpected"] = True
+        rehash = False
+    elif drift == "schema_version_type":
+        receipt["schema_version"] = True
+    elif drift == "provenance":
+        receipt["payload"]["provenance_digest"] = "0" * 64
+    elif drift == "fla_hash":
+        receipt["payload"]["fla_core"]["sha256"] = "0" * 64
+    elif drift == "xformers_commit":
+        receipt["payload"]["xformers"]["commit"] = "0" * 40
+    elif drift == "xformers_archive":
+        receipt["payload"]["xformers"]["source_sha256"] = "0" * 64
+    elif drift == "xformers_submodule":
+        receipt["payload"]["xformers"]["submodules"][
+            "third_party/cutlass"
+        ] = "0" * 40
+    elif drift == "receipt_abi":
+        receipt["payload"]["xformers_abi"]["build_torch"] = "wrong"
+    elif drift == "current_abi":
+        xformers_snapshot = {**xformers_snapshot, "build_cuda": 1208}
+    elif drift == "runtime_bool_type":
+        receipt["payload"]["runtime"]["cuda_available"] = 1
+    elif drift == "vllm_postimage":
+        receipt["payload"]["vllm_patch"]["postimage_sha256"][
+            "target.txt"
+        ] = "0" * 64
+    elif drift == "current_vllm_file":
+        (repository / "target.txt").write_text("changed again\n", encoding="utf-8")
+    elif drift == "vllm_head":
+        _git(repository, "add", "target.txt", "allowed.txt")
+        _git(repository, "commit", "-q", "-m", "drift")
+    elif drift == "patch_sha":
+        patch.write_text(patch.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    elif drift == "unexpected_dirty":
+        (repository / "surprise.txt").write_text("unexpected\n", encoding="utf-8")
+    elif drift == "xformers_installed_file":
+        (installed_roots["xformers"]["xformers"] / "extension.so").write_bytes(
+            b"replaced-so"
+        )
+    elif drift == "fla_installed_extra":
+        (installed_roots["fla-core"]["fla"] / "unexpected.py").write_text(
+            "# unexpected\n", encoding="utf-8"
+        )
+    else:
+        raise AssertionError(f"unknown receipt drift: {drift}")
+    if rehash:
+        receipt["digest"] = _canonical_digest(
+            {
+                "schema_version": receipt["schema_version"],
+                "payload": receipt["payload"],
+            }
+        )
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="runtime receipt|xFormers|vLLM|FLA"):
+        validate_runtime_receipt(
+            cfg,
+            receipt_path,
+            provenance=provenance,
+            xformers_snapshot=xformers_snapshot,
+            installed_inventories=_current_installed_inventories(installed_roots),
+        )
+
+
+def test_installed_distribution_inventory_is_exact_and_ignores_only_bytecode(
+    tmp_path: Path,
+) -> None:
+    package = tmp_path / "xformers"
+    package.mkdir()
+    (package / "ops.py").write_text("OP = 1\n", encoding="utf-8")
+    (package / "extension.so").write_bytes(b"extension")
+    pycache = package / "__pycache__"
+    pycache.mkdir()
+    (pycache / "ops.cpython-310.pyc").write_bytes(b"cache")
+
+    inventory = build_installed_distribution_inventory(
+        "xformers",
+        roots={"xformers": package},
+    )
+
+    assert tuple(record.path for record in inventory.files) == (
+        "xformers/extension.so",
+        "xformers/ops.py",
+    )
+    assert inventory.roots == ("xformers",)

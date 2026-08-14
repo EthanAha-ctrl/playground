@@ -7,9 +7,11 @@ import hashlib
 import json
 import platform
 import re
+import subprocess
+import sys
 from dataclasses import dataclass, fields, is_dataclass
 from importlib import metadata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
@@ -104,12 +106,16 @@ class RuntimeContract:
     xformers: str
     xformers_repository: str
     xformers_commit: str
+    xformers_source_sha256: str
+    xformers_submodules: Mapping[str, str]
+    vllm_source: Path
     vllm_commit: str
     flashinfer: str
     safetensors: str
     pyarrow: str
     tensorboard: str
     pytest: str
+    runtime_receipt: Path
     vllm_patch: Path
     vllm_patch_preimages: Mapping[str, str]
     allowed_dirty_files: Mapping[str, str]
@@ -159,7 +165,16 @@ class Provenance:
     def __post_init__(self) -> None:
         if re.fullmatch(r"[0-9a-f]{64}", self.digest) is None:
             raise RuntimeError(f"invalid provenance digest: {self.digest!r}")
-        object.__setattr__(self, "payload", _freeze(self.payload))
+        frozen_payload = _freeze(self.payload)
+        object.__setattr__(self, "payload", frozen_payload)
+        serialized = _jsonable(frozen_payload)
+        if not isinstance(serialized, dict):
+            raise RuntimeError("provenance payload must be an object")
+        expected = _canonical_digest(serialized)
+        if self.digest != expected:
+            raise RuntimeError(
+                f"provenance digest mismatch: expected {expected}, got {self.digest}"
+            )
 
 
 @dataclass(frozen=True)
@@ -191,6 +206,58 @@ class RuntimeReport:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "package_versions", _freeze(self.package_versions))
+
+
+@dataclass(frozen=True)
+class TeacherArtifactFile:
+    path: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class TeacherArtifactInventory:
+    files: Sequence[TeacherArtifactFile]
+    digest: str
+
+
+@dataclass(frozen=True)
+class InstalledDistributionFile:
+    path: str
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class InstalledDistributionInventory:
+    distribution: str
+    roots: Sequence[str]
+    files: Sequence[InstalledDistributionFile]
+    digest: str
+
+
+RUNTIME_RECEIPT_SCHEMA_VERSION = 1
+
+
+_TEACHER_METADATA_FILES = (
+    ".gitattributes",
+    "README.md",
+    "chat_template.jinja",
+    "config.json",
+    "configuration_bailing_moe_v3.py",
+    "conversion_manifest.json",
+    "conversion_state.json",
+    "generation_config.json",
+    "model.safetensors.index.json",
+    "modeling_bailing_moe_v3.py",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
+_TEACHER_SHARDS = tuple(
+    f"model-{index:05d}-of-00032.safetensors" for index in range(32)
+)
+_TEACHER_FILES = frozenset((*_TEACHER_METADATA_FILES, *_TEACHER_SHARDS))
 
 
 _CANONICAL_PAYLOAD: dict[str, object] = {
@@ -267,13 +334,20 @@ _CANONICAL_PAYLOAD: dict[str, object] = {
         "fla_core_sha256": "5e830c85bad3d0d34677f98ac7074d08687a3756f0f0499d95ceb96eb6920761",
         "xformers": "0.0.35",
         "xformers_repository": "https://github.com/facebookresearch/xformers.git",
-        "xformers_commit": "03b91d7",
+        "xformers_commit": "03b91d7d9ff295ae68a320e2e733dd6c2ef8f342",
+        "xformers_source_sha256": "685e57c23111cfec622f3297f2cba10308496fd513bda46813159309cfc667fb",
+        "xformers_submodules": {
+            "third_party/composable_kernel_tiled": "50fad035248b154cdfa4505cf5de7465ce146149",
+            "third_party/cutlass": "8afb19d9047afc26816a046059afe66763e68aa5",
+        },
+        "vllm_source": "/mnt/s8t/scratch-up-llm/playground/cache/vllm-ling-v3",
         "vllm_commit": "ba1cdcfcf05f581d1f58cc911644fed62317c8c6",
         "flashinfer": "0.6.16.post4",
         "safetensors": "0.8.0",
         "pyarrow": "24.0.0",
         "tensorboard": "2.20.0",
         "pytest": "8.4.2",
+        "runtime_receipt": "ling-runtime.json",
         "vllm_patch": "patches/vllm_bailing_moe_v3_taps.patch",
         "vllm_patch_preimages": {
             "vllm/model_executor/models/bailing_moe_v3.py": "da00743087b350e5c9f734df7f957e5d19c3309362587e4868914612d55c4aa9",
@@ -430,9 +504,14 @@ def load_config(path: Path) -> LingConfig:
         runtime=RuntimeContract(
             **{
                 **runtime,
+                "vllm_source": Path(runtime["vllm_source"]),
+                "runtime_receipt": Path(runtime["runtime_receipt"]),
                 "vllm_patch": Path(runtime["vllm_patch"]),
                 "vllm_patch_preimages": MappingProxyType(
                     dict(runtime["vllm_patch_preimages"])
+                ),
+                "xformers_submodules": MappingProxyType(
+                    dict(runtime["xformers_submodules"])
                 ),
                 "allowed_dirty_files": MappingProxyType(
                     dict(runtime["allowed_dirty_files"])
@@ -466,19 +545,675 @@ def _canonical_digest(payload: Mapping[str, object]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as error:
+        raise RuntimeError(f"failed to hash teacher artifact {path}: {error}") from error
+    return digest.hexdigest()
+
+
+def _required_file_sha256(path: Path, label: str) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as error:
+        raise RuntimeError(f"failed to hash {label} {path}: {error}") from error
+    return digest.hexdigest()
+
+
+def build_installed_distribution_inventory(
+    distribution: str,
+    *,
+    roots: Mapping[str, Path] | None = None,
+) -> InstalledDistributionInventory:
+    if roots is None:
+        roots = _installed_distribution_roots(distribution)
+    if not roots:
+        raise RuntimeError(f"{distribution} installed distribution has no package roots")
+    records: list[InstalledDistributionFile] = []
+    for logical_root, root in sorted(roots.items()):
+        pure_root = PurePosixPath(logical_root)
+        if (
+            pure_root.is_absolute()
+            or ".." in pure_root.parts
+            or not pure_root.parts
+            or str(pure_root) != logical_root
+        ):
+            raise RuntimeError(
+                f"unsafe {distribution} installed package root: {logical_root!r}"
+            )
+        if root.is_symlink() or not root.exists():
+            raise RuntimeError(
+                f"{distribution} installed package root is missing or unsafe: {root}"
+            )
+        candidates = (root,) if root.is_file() else tuple(root.rglob("*"))
+        for candidate in candidates:
+            relative_parts = (
+                () if candidate == root and root.is_file() else candidate.relative_to(root).parts
+            )
+            if "__pycache__" in relative_parts or candidate.suffix in {".pyc", ".pyo"}:
+                continue
+            if candidate.is_symlink():
+                raise RuntimeError(
+                    f"{distribution} installed distribution contains a symlink: {candidate}"
+                )
+            if candidate.is_dir():
+                continue
+            if not candidate.is_file():
+                raise RuntimeError(
+                    f"{distribution} installed distribution contains a non-file: {candidate}"
+                )
+            relative = PurePosixPath(logical_root, *relative_parts).as_posix()
+            records.append(
+                InstalledDistributionFile(
+                    path=relative,
+                    size=candidate.stat().st_size,
+                    sha256=_required_file_sha256(
+                        candidate,
+                        f"{distribution} installed file",
+                    ),
+                )
+            )
+    records.sort(key=lambda record: record.path)
+    if not records:
+        raise RuntimeError(f"{distribution} installed distribution has no files")
+    inventory_payload = {
+        "distribution": distribution,
+        "roots": sorted(roots),
+        "files": [
+            {"path": record.path, "size": record.size, "sha256": record.sha256}
+            for record in records
+        ],
+    }
+    return InstalledDistributionInventory(
+        distribution=distribution,
+        roots=tuple(sorted(roots)),
+        files=tuple(records),
+        digest=_canonical_digest(inventory_payload),
+    )
+
+
+def _installed_distribution_roots(distribution: str) -> Mapping[str, Path]:
+    try:
+        installed = metadata.distribution(distribution)
+    except metadata.PackageNotFoundError as error:
+        raise RuntimeError(
+            f"required runtime package is missing: {distribution}"
+        ) from error
+    if installed.files is None:
+        raise RuntimeError(
+            f"{distribution} installed distribution has no file manifest"
+        )
+    top_levels: set[str] = set()
+    for entry in installed.files:
+        parts = PurePosixPath(str(entry)).parts
+        if not parts or parts[0] in {"..", "."}:
+            continue
+        top_level = parts[0]
+        if top_level.endswith((".dist-info", ".data", ".egg-info")):
+            continue
+        top_levels.add(top_level)
+    roots = {
+        top_level: Path(installed.locate_file(top_level))
+        for top_level in sorted(top_levels)
+    }
+    if not roots:
+        raise RuntimeError(
+            f"{distribution} installed distribution has no importable package roots"
+        )
+    return MappingProxyType(roots)
+
+
+def build_teacher_artifact_inventory(path: Path) -> TeacherArtifactInventory:
+    if not path.is_dir() or path.is_symlink():
+        raise RuntimeError(f"teacher artifact directory is missing or unsafe: {path}")
+    try:
+        entries = tuple(path.iterdir())
+    except OSError as error:
+        raise RuntimeError(f"failed to enumerate teacher artifacts at {path}: {error}") from error
+    actual_names = {entry.name for entry in entries}
+    cache_entry = next((entry for entry in entries if entry.name == ".cache"), None)
+    if cache_entry is not None and (
+        cache_entry.is_symlink() or not cache_entry.is_dir()
+    ):
+        raise RuntimeError(
+            f"teacher artifact cache is not a safe directory: {cache_entry}"
+        )
+    missing = sorted(_TEACHER_FILES - actual_names)
+    unexpected = sorted(actual_names - _TEACHER_FILES - {".cache"})
+    if missing or unexpected:
+        raise RuntimeError(
+            "teacher artifact file-set drift: "
+            f"missing={missing!r}, unexpected={unexpected!r}"
+        )
+    for entry in entries:
+        if entry.name == ".cache":
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            raise RuntimeError(f"teacher artifact is not a regular file: {entry}")
+
+    index_path = path / "model.safetensors.index.json"
+    try:
+        index_payload = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"teacher safetensors index is malformed: {error}") from error
+    if not isinstance(index_payload, dict) or set(index_payload) != {
+        "metadata",
+        "weight_map",
+    }:
+        raise RuntimeError("teacher safetensors index schema drift")
+    weight_map = index_payload.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise RuntimeError("teacher safetensors index weight_map is missing")
+    if any(
+        not isinstance(key, str) or not isinstance(value, str)
+        for key, value in weight_map.items()
+    ):
+        raise RuntimeError("teacher safetensors index weight_map is malformed")
+    indexed_shards = set(weight_map.values())
+    if indexed_shards != set(_TEACHER_SHARDS):
+        raise RuntimeError(
+            "teacher shard set drift: "
+            f"expected={list(_TEACHER_SHARDS)!r}, got={sorted(indexed_shards)!r}"
+        )
+
+    records = tuple(
+        TeacherArtifactFile(
+            path=name,
+            size=(path / name).stat().st_size,
+            sha256=_file_sha256(path / name),
+        )
+        for name in sorted(_TEACHER_FILES)
+    )
+    inventory_payload = {
+        "files": [
+            {"path": record.path, "size": record.size, "sha256": record.sha256}
+            for record in records
+        ]
+    }
+    return TeacherArtifactInventory(
+        files=records,
+        digest=_canonical_digest(inventory_payload),
+    )
+
+
 def build_provenance(config: LingConfig) -> Provenance:
     config_payload = _jsonable(config)
     if not isinstance(config_payload, dict):
         raise RuntimeError("Ling config did not serialize to an object")
     config_sha256 = _canonical_digest(config_payload)
+    teacher_artifacts = build_teacher_artifact_inventory(config.teacher.path)
     payload: dict[str, object] = {
         "config": config_payload,
         "config_sha256": config_sha256,
         "teacher_model_revision": config.teacher.revision,
+        "teacher_artifacts": _jsonable(teacher_artifacts),
         "tokenizer_revision": config.tokenizer.revision,
         "vllm_commit": config.runtime.vllm_commit,
     }
     return Provenance(payload=payload, digest=_canonical_digest(payload))
+
+
+def _expected_xformers_abi(config: LingConfig) -> dict[str, object]:
+    cuda_match = re.fullmatch(r"([0-9]+)\.([0-9]+)", config.runtime.torch_cuda)
+    if cuda_match is None:
+        raise RuntimeError(
+            f"invalid configured CUDA version: {config.runtime.torch_cuda!r}"
+        )
+    cuda_build = int(cuda_match.group(1)) * 100 + int(cuda_match.group(2))
+    return {
+        "xformers_version": config.runtime.xformers,
+        "runtime_torch": config.runtime.torch,
+        "runtime_cuda": config.runtime.torch_cuda,
+        "runtime_python": config.runtime.python,
+        "build_torch": config.runtime.torch,
+        "build_cuda": cuda_build,
+        "build_python": config.runtime.python,
+        "extension_loaded": True,
+    }
+
+
+def validate_xformers_snapshot(
+    snapshot: Mapping[str, object],
+    config: LingConfig,
+) -> None:
+    expected = _expected_xformers_abi(config)
+    _require_runtime_receipt_exact(
+        dict(snapshot),
+        expected,
+        "xFormers ABI",
+    )
+
+
+def _expected_runtime_snapshot(config: LingConfig) -> dict[str, object]:
+    return {
+        "python": config.runtime.python,
+        "torch": config.runtime.torch,
+        "torch_cuda": config.runtime.torch_cuda,
+        "cuda_available": True,
+        "packages": {
+            "transformers": config.runtime.transformers,
+            "triton": config.runtime.triton,
+            "fla-core": config.runtime.fla_core,
+            "xformers": config.runtime.xformers,
+            "safetensors": config.runtime.safetensors,
+            "pyarrow": config.runtime.pyarrow,
+            "tensorboard": config.runtime.tensorboard,
+            "pytest": config.runtime.pytest,
+            "flashinfer-python": config.runtime.flashinfer,
+        },
+    }
+
+
+def _runtime_contract_path(path: Path) -> Path:
+    return path if path.is_absolute() else Path(__file__).resolve().parent / path
+
+
+def _git_text(repository: Path, *arguments: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", *arguments],
+            cwd=repository,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError(
+            f"vLLM repository command failed: git {' '.join(arguments)}"
+        ) from error
+    return result.stdout.rstrip("\r\n")
+
+
+def _repository_dirty_paths(repository: Path) -> set[str]:
+    output = _git_text(
+        repository,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+    )
+    if not output:
+        return set()
+    tokens = output.split("\0")
+    dirty: set[str] = set()
+    index = 0
+    while index < len(tokens):
+        entry = tokens[index]
+        index += 1
+        if not entry:
+            continue
+        if len(entry) < 4 or entry[2] != " ":
+            raise RuntimeError(f"unexpected vLLM git status record: {entry!r}")
+        status = entry[:2]
+        relative = entry[3:]
+        if "R" in status or "C" in status:
+            raise RuntimeError(
+                f"renamed/copied dirty vLLM path is unsupported: {relative}"
+            )
+        dirty.add(relative)
+    return dirty
+
+
+def _safe_runtime_repository_path(repository: Path, relative: str) -> Path:
+    pure = PurePosixPath(relative)
+    if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+        raise RuntimeError(f"unsafe vLLM repository-relative path: {relative!r}")
+    path = repository.joinpath(*pure.parts)
+    if path.is_symlink():
+        raise RuntimeError(f"required vLLM file may not be a symlink: {relative}")
+    return path
+
+
+def _require_receipt_keys(
+    payload: Mapping[str, object],
+    expected: set[str],
+    label: str,
+) -> None:
+    actual = set(payload)
+    if actual != expected:
+        raise RuntimeError(
+            f"runtime receipt {label} schema drift: "
+            f"missing={sorted(expected - actual)!r}, unknown={sorted(actual - expected)!r}"
+        )
+
+
+def _require_runtime_receipt_exact(
+    actual: object,
+    expected: object,
+    label: str,
+) -> None:
+    if type(actual) is not type(expected):
+        raise RuntimeError(
+            f"{label} type drift: expected {type(expected).__name__}, "
+            f"got {type(actual).__name__}"
+        )
+    if isinstance(expected, dict):
+        actual_mapping = actual
+        if not isinstance(actual_mapping, dict):
+            raise AssertionError("type-exact dict narrowing failed")
+        if set(actual_mapping) != set(expected):
+            raise RuntimeError(
+                f"{label} schema drift: expected {sorted(expected)!r}, "
+                f"got {sorted(actual_mapping)!r}"
+            )
+        for key, expected_value in expected.items():
+            _require_runtime_receipt_exact(
+                actual_mapping[key],
+                expected_value,
+                f"{label}.{key}",
+            )
+        return
+    if isinstance(expected, list):
+        actual_sequence = actual
+        if not isinstance(actual_sequence, list):
+            raise AssertionError("type-exact list narrowing failed")
+        if len(actual_sequence) != len(expected):
+            raise RuntimeError(
+                f"{label} length drift: expected {len(expected)}, "
+                f"got {len(actual_sequence)}"
+            )
+        for index, expected_value in enumerate(expected):
+            _require_runtime_receipt_exact(
+                actual_sequence[index],
+                expected_value,
+                f"{label}[{index}]",
+            )
+        return
+    if actual != expected:
+        raise RuntimeError(
+            f"{label} drift: expected {expected!r}, got {actual!r}"
+        )
+
+
+def _validate_runtime_receipt_payload(
+    payload: Mapping[str, object],
+    config: LingConfig,
+    *,
+    provenance: Provenance,
+    xformers_snapshot: Mapping[str, object],
+    installed_inventories: Mapping[str, InstalledDistributionInventory],
+) -> None:
+    _require_receipt_keys(
+        payload,
+        {
+            "provenance_digest",
+            "fla_core",
+            "xformers",
+            "xformers_abi",
+            "vllm_patch",
+            "runtime",
+        },
+        "payload",
+    )
+    if type(payload["provenance_digest"]) is not str or payload[
+        "provenance_digest"
+    ] != provenance.digest:
+        raise RuntimeError(
+            "runtime receipt provenance digest drift: "
+            f"expected {provenance.digest}, got {payload['provenance_digest']!r}"
+        )
+    if set(installed_inventories) != {"fla-core", "xformers"}:
+        raise RuntimeError(
+            "runtime receipt current installed inventory schema drift: "
+            f"got {sorted(installed_inventories)!r}"
+        )
+    expected_fla = {
+        "wheel": config.runtime.fla_core_wheel,
+        "sha256": config.runtime.fla_core_sha256,
+        "installed_files": _jsonable(installed_inventories["fla-core"]),
+    }
+    _require_runtime_receipt_exact(
+        payload["fla_core"],
+        expected_fla,
+        "FLA runtime receipt or installed file inventory",
+    )
+    expected_xformers = {
+        "commit": config.runtime.xformers_commit,
+        "source_sha256": config.runtime.xformers_source_sha256,
+        "submodules": dict(config.runtime.xformers_submodules),
+        "installed_files": _jsonable(installed_inventories["xformers"]),
+    }
+    _require_runtime_receipt_exact(
+        payload["xformers"],
+        expected_xformers,
+        "xFormers runtime receipt or installed file inventory",
+    )
+    receipt_abi = payload["xformers_abi"]
+    if not isinstance(receipt_abi, dict):
+        raise RuntimeError("runtime receipt xFormers ABI snapshot is not an object")
+    validate_xformers_snapshot(receipt_abi, config)
+    validate_xformers_snapshot(xformers_snapshot, config)
+    _require_runtime_receipt_exact(
+        receipt_abi,
+        dict(xformers_snapshot),
+        "xFormers current ABI versus atomic runtime receipt",
+    )
+
+    vllm_patch = payload["vllm_patch"]
+    if not isinstance(vllm_patch, dict):
+        raise RuntimeError("runtime receipt vLLM patch section is not an object")
+    _require_receipt_keys(
+        vllm_patch,
+        {
+            "repository_head",
+            "patch_sha256",
+            "preimage_sha256",
+            "postimage_sha256",
+            "allowed_dirty_sha256",
+        },
+        "vLLM patch",
+    )
+    _require_runtime_receipt_exact(
+        vllm_patch["repository_head"],
+        config.runtime.vllm_commit,
+        "vLLM runtime receipt HEAD",
+    )
+    _require_runtime_receipt_exact(
+        vllm_patch["preimage_sha256"],
+        dict(config.runtime.vllm_patch_preimages),
+        "vLLM runtime receipt preimages",
+    )
+    _require_runtime_receipt_exact(
+        vllm_patch["allowed_dirty_sha256"],
+        dict(config.runtime.allowed_dirty_files),
+        "vLLM runtime receipt allowed-dirty files",
+    )
+    postimages = vllm_patch["postimage_sha256"]
+    if not isinstance(postimages, dict) or set(postimages) != set(
+        config.runtime.vllm_patch_preimages
+    ):
+        raise RuntimeError("vLLM runtime receipt postimage schema drift")
+    for relative, sha256 in postimages.items():
+        if not isinstance(relative, str) or not isinstance(sha256, str) or re.fullmatch(
+            r"[0-9a-f]{64}", sha256
+        ) is None:
+            raise RuntimeError("vLLM runtime receipt postimage digest is malformed")
+    patch_sha256 = vllm_patch["patch_sha256"]
+    if not isinstance(patch_sha256, str) or re.fullmatch(
+        r"[0-9a-f]{64}", patch_sha256
+    ) is None:
+        raise RuntimeError("vLLM runtime receipt patch digest is malformed")
+
+    runtime = payload["runtime"]
+    _require_runtime_receipt_exact(
+        runtime,
+        _expected_runtime_snapshot(config),
+        "runtime receipt installed package snapshot",
+    )
+
+
+def _validate_current_vllm_state(
+    config: LingConfig,
+    vllm_patch_receipt: Mapping[str, object],
+) -> None:
+    repository = config.runtime.vllm_source
+    if not repository.is_dir() or repository.is_symlink():
+        raise RuntimeError(f"vLLM source directory is missing or unsafe: {repository}")
+    head = _git_text(repository, "rev-parse", "HEAD")
+    if head != config.runtime.vllm_commit:
+        raise RuntimeError(
+            f"vLLM current HEAD drift: expected {config.runtime.vllm_commit}, got {head}"
+        )
+    patch = _runtime_contract_path(config.runtime.vllm_patch)
+    patch_sha256 = _required_file_sha256(patch, "vLLM patch")
+    if patch_sha256 != vllm_patch_receipt["patch_sha256"]:
+        raise RuntimeError(
+            "vLLM current patch SHA256 drift: "
+            f"expected {vllm_patch_receipt['patch_sha256']}, got {patch_sha256}"
+        )
+    postimages = vllm_patch_receipt["postimage_sha256"]
+    if not isinstance(postimages, dict):
+        raise RuntimeError("vLLM runtime receipt postimages are malformed")
+    expected_dirty = set(config.runtime.allowed_dirty_files) | set(postimages)
+    actual_dirty = _repository_dirty_paths(repository)
+    if actual_dirty != expected_dirty:
+        raise RuntimeError(
+            "vLLM current dirty path drift: "
+            f"expected {sorted(expected_dirty)!r}, got {sorted(actual_dirty)!r}"
+        )
+    for relative, expected_sha256 in config.runtime.allowed_dirty_files.items():
+        path = _safe_runtime_repository_path(repository, relative)
+        actual_sha256 = _required_file_sha256(path, "allowed dirty vLLM file")
+        if actual_sha256 != expected_sha256:
+            raise RuntimeError(
+                f"vLLM current allowed-dirty file hash drift for {relative}"
+            )
+    for relative, expected_sha256 in postimages.items():
+        path = _safe_runtime_repository_path(repository, relative)
+        actual_sha256 = _required_file_sha256(path, "patched vLLM postimage")
+        if actual_sha256 != expected_sha256:
+            raise RuntimeError(f"vLLM current postimage hash drift for {relative}")
+
+
+def build_runtime_receipt(
+    config: LingConfig,
+    provenance: Provenance,
+    *,
+    fla_core: Mapping[str, object],
+    xformers: Mapping[str, object],
+    xformers_abi: Mapping[str, object],
+    vllm_patch: Mapping[str, object],
+    runtime: Mapping[str, object],
+) -> dict[str, object]:
+    fla_inventory = fla_core.get("installed_files")
+    xformers_inventory = xformers.get("installed_files")
+    if not isinstance(fla_inventory, InstalledDistributionInventory):
+        raise RuntimeError("FLA installed file inventory is missing")
+    if not isinstance(xformers_inventory, InstalledDistributionInventory):
+        raise RuntimeError("xFormers installed file inventory is missing")
+    payload = {
+        "provenance_digest": provenance.digest,
+        "fla_core": _jsonable(fla_core),
+        "xformers": _jsonable(xformers),
+        "xformers_abi": _jsonable(xformers_abi),
+        "vllm_patch": _jsonable(vllm_patch),
+        "runtime": _jsonable(runtime),
+    }
+    if not isinstance(payload["fla_core"], dict) or not isinstance(
+        payload["xformers"], dict
+    ):
+        raise RuntimeError("runtime receipt distributions did not serialize")
+    current_inventories = {
+        "fla-core": fla_inventory,
+        "xformers": xformers_inventory,
+    }
+    _validate_runtime_receipt_payload(
+        payload,
+        config,
+        provenance=provenance,
+        xformers_snapshot=xformers_abi,
+        installed_inventories=current_inventories,
+    )
+    vllm_payload = payload["vllm_patch"]
+    if not isinstance(vllm_payload, dict):
+        raise RuntimeError("runtime receipt vLLM patch did not serialize")
+    _validate_current_vllm_state(config, vllm_payload)
+    envelope_body = {
+        "schema_version": RUNTIME_RECEIPT_SCHEMA_VERSION,
+        "payload": payload,
+    }
+    return {**envelope_body, "digest": _canonical_digest(envelope_body)}
+
+
+def validate_runtime_receipt(
+    config: LingConfig,
+    receipt_path: Path,
+    *,
+    provenance: Provenance,
+    xformers_snapshot: Mapping[str, object],
+    installed_inventories: Mapping[str, InstalledDistributionInventory],
+) -> None:
+    try:
+        envelope = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"required atomic runtime receipt is missing or malformed: {receipt_path}"
+        ) from error
+    if not isinstance(envelope, dict):
+        raise RuntimeError("runtime receipt root is not an object")
+    _require_receipt_keys(
+        envelope,
+        {"schema_version", "payload", "digest"},
+        "envelope",
+    )
+    if type(envelope["schema_version"]) is not int or envelope[
+        "schema_version"
+    ] != RUNTIME_RECEIPT_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"runtime receipt schema version drift: {envelope['schema_version']!r}"
+        )
+    payload = envelope["payload"]
+    digest = envelope["digest"]
+    if not isinstance(payload, dict) or not isinstance(digest, str):
+        raise RuntimeError("runtime receipt payload or digest is malformed")
+    expected_digest = _canonical_digest(
+        {
+            "schema_version": envelope["schema_version"],
+            "payload": payload,
+        }
+    )
+    if digest != expected_digest:
+        raise RuntimeError(
+            f"runtime receipt digest mismatch: expected {expected_digest}, got {digest!r}"
+        )
+    _validate_runtime_receipt_payload(
+        payload,
+        config,
+        provenance=provenance,
+        xformers_snapshot=xformers_snapshot,
+        installed_inventories=installed_inventories,
+    )
+    vllm_patch = payload["vllm_patch"]
+    if not isinstance(vllm_patch, dict):
+        raise RuntimeError("runtime receipt vLLM patch section is malformed")
+    _validate_current_vllm_state(config, vllm_patch)
+
+
+def _current_xformers_snapshot() -> dict[str, object]:
+    import torch
+
+    try:
+        from xformers import _cpp_lib
+    except (ImportError, OSError) as error:
+        raise RuntimeError("xFormers extension metadata could not be loaded") from error
+    build = _cpp_lib._build_metadata
+    return {
+        "xformers_version": metadata.version("xformers"),
+        "runtime_torch": str(torch.__version__),
+        "runtime_cuda": str(torch.version.cuda),
+        "runtime_python": platform.python_version(),
+        "build_torch": build.torch_version if build is not None else None,
+        "build_cuda": build.cuda_version if build is not None else None,
+        "build_python": build.python_version if build is not None else None,
+        "extension_loaded": build is not None,
+    }
 
 
 def validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport:
@@ -515,6 +1250,30 @@ def validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport
             ) from error
         _require_exact(actual, expected, f"{distribution} version")
         actual_versions[distribution] = actual
+
+    if require_cuda:
+        receipt_path = (
+            config.runtime.runtime_receipt
+            if config.runtime.runtime_receipt.is_absolute()
+            else Path(sys.prefix) / config.runtime.runtime_receipt
+        )
+        if not receipt_path.is_file():
+            raise RuntimeError(
+                f"required atomic runtime receipt is missing: {receipt_path}"
+            )
+        provenance = build_provenance(config)
+        xformers_snapshot = _current_xformers_snapshot()
+        installed_inventories = {
+            "fla-core": build_installed_distribution_inventory("fla-core"),
+            "xformers": build_installed_distribution_inventory("xformers"),
+        }
+        validate_runtime_receipt(
+            config,
+            receipt_path,
+            provenance=provenance,
+            xformers_snapshot=xformers_snapshot,
+            installed_inventories=installed_inventories,
+        )
 
     device_name = torch.cuda.get_device_name(0) if cuda_available else None
     return RuntimeReport(

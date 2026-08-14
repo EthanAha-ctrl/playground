@@ -14,9 +14,17 @@ import sys
 import tempfile
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import Mapping, Sequence
 
-from ling_contract import LingConfig, build_provenance, load_config
+from ling_contract import (
+    LingConfig,
+    build_installed_distribution_inventory,
+    build_provenance,
+    build_runtime_receipt,
+    load_config,
+    validate_runtime_receipt,
+    validate_xformers_snapshot,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -32,7 +40,7 @@ REQUIRED = {
     "safetensors": "0.8.0",
 }
 XFORMERS_VERSION = "0.0.35"
-XFORMERS_COMMIT = "03b91d7"
+XFORMERS_COMMIT = "03b91d7d9ff295ae68a320e2e733dd6c2ef8f342"
 VLLM_COMMIT = "ba1cdcfcf05f581d1f58cc911644fed62317c8c6"
 RUNTIME_RECEIPT = "ling-runtime.json"
 
@@ -185,9 +193,11 @@ def _patch_preflight(
         )
 
     dirty = _dirty_paths(repository)
-    unexpected = sorted(set(dirty) - set(allowed_dirty_files))
-    if unexpected:
-        raise RuntimeError(f"unexpected dirty vLLM paths: {unexpected!r}")
+    if set(dirty) != set(allowed_dirty_files):
+        raise RuntimeError(
+            "vLLM dirty path drift before patching: "
+            f"expected {sorted(allowed_dirty_files)!r}, got {sorted(dirty)!r}"
+        )
     actual_allowed: dict[str, str] = {}
     for relative in sorted(dirty):
         expected = allowed_dirty_files[relative]
@@ -260,44 +270,84 @@ def resolve_commit(repository: Path, revision: str) -> str:
     return resolved
 
 
-def verify_signed_commit(repository: Path, commit: str) -> None:
-    _git(repository, "verify-commit", commit)
-
-
-def _expected_cuda_build_number(cuda_version: str) -> int:
-    match = re.fullmatch(r"([0-9]+)\.([0-9]+)", cuda_version)
-    if match is None:
-        raise RuntimeError(f"invalid configured CUDA version: {cuda_version!r}")
-    return int(match.group(1)) * 100 + int(match.group(2))
-
-
-def validate_xformers_snapshot(
-    snapshot: Mapping[str, object],
-    config: LingConfig,
-) -> None:
-    expected = {
-        "xformers_version": config.runtime.xformers,
-        "runtime_torch": config.runtime.torch,
-        "runtime_cuda": config.runtime.torch_cuda,
-        "runtime_python": config.runtime.python,
-        "build_torch": config.runtime.torch,
-        "build_cuda": _expected_cuda_build_number(config.runtime.torch_cuda),
-        "build_python": config.runtime.python,
-        "extension_loaded": True,
-    }
-    unknown = sorted(set(snapshot) - set(expected))
-    missing = sorted(set(expected) - set(snapshot))
-    if unknown or missing:
-        raise RuntimeError(
-            f"xFormers ABI snapshot schema drift: missing={missing!r}, unknown={unknown!r}"
-        )
-    for key, expected_value in expected.items():
-        actual = snapshot[key]
-        if type(actual) is not type(expected_value) or actual != expected_value:
+def _xformers_gitlinks(repository: Path, commit: str) -> dict[str, str]:
+    output = _git(repository, "ls-tree", "-r", commit)
+    gitlinks: dict[str, str] = {}
+    for line in output.splitlines():
+        try:
+            metadata_part, relative = line.split("\t", 1)
+            mode, object_type, object_sha = metadata_part.split(" ", 2)
+        except ValueError as error:
             raise RuntimeError(
-                f"xFormers ABI mismatch for {key}: "
-                f"expected {expected_value!r}, got {actual!r}"
+                f"unexpected xFormers git tree record: {line!r}"
+            ) from error
+        if mode == "160000":
+            if object_type != "commit" or re.fullmatch(
+                r"[0-9a-f]{40}", object_sha
+            ) is None:
+                raise RuntimeError(f"malformed xFormers gitlink: {line!r}")
+            gitlinks[relative] = object_sha
+    return gitlinks
+
+
+def validate_xformers_source(
+    repository: Path,
+    config: LingConfig,
+) -> dict[str, object]:
+    if not repository.is_dir() or repository.is_symlink():
+        raise RuntimeError(f"xFormers source directory is missing or unsafe: {repository}")
+    expected_commit = config.runtime.xformers_commit
+    if re.fullmatch(r"[0-9a-f]{40}", expected_commit) is None:
+        raise RuntimeError(
+            f"xFormers commit pin is not a full SHA: {expected_commit!r}"
+        )
+    tag_commit = resolve_commit(repository, f"v{config.runtime.xformers}")
+    pinned_commit = resolve_commit(repository, expected_commit)
+    if tag_commit != expected_commit or pinned_commit != expected_commit:
+        raise RuntimeError(
+            "xFormers release tag drift: "
+            f"tag={tag_commit}, pin={pinned_commit}, expected={expected_commit}"
+        )
+    head = _git(repository, "rev-parse", "HEAD")
+    if head != expected_commit:
+        raise RuntimeError(
+            f"xFormers HEAD drift: expected {expected_commit}, got {head}"
+        )
+    source_sha256 = _source_sha256(repository, expected_commit)
+    if source_sha256 != config.runtime.xformers_source_sha256:
+        raise RuntimeError(
+            "xFormers source archive SHA256 mismatch: "
+            f"expected {config.runtime.xformers_source_sha256}, got {source_sha256}"
+        )
+    expected_submodules = dict(config.runtime.xformers_submodules)
+    actual_gitlinks = _xformers_gitlinks(repository, expected_commit)
+    if actual_gitlinks != expected_submodules:
+        raise RuntimeError(
+            "xFormers submodule gitlink drift: "
+            f"expected {expected_submodules!r}, got {actual_gitlinks!r}"
+        )
+    resolved_submodules: dict[str, str] = {}
+    for relative, expected_submodule_commit in sorted(expected_submodules.items()):
+        submodule = _safe_repository_path(repository, relative)
+        if not submodule.is_dir():
+            raise RuntimeError(f"xFormers submodule is missing: {relative}")
+        try:
+            resolved = _git(submodule, "rev-parse", "HEAD")
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                f"xFormers submodule is not initialized: {relative}"
+            ) from error
+        if resolved != expected_submodule_commit:
+            raise RuntimeError(
+                f"xFormers submodule HEAD drift for {relative}: "
+                f"expected {expected_submodule_commit}, got {resolved}"
             )
+        resolved_submodules[relative] = resolved
+    return {
+        "commit": expected_commit,
+        "source_sha256": source_sha256,
+        "submodules": resolved_submodules,
+    }
 
 
 def _json_from_python(python: Path, source: str) -> dict[str, object]:
@@ -359,6 +409,41 @@ payload = {
 print(json.dumps(payload, sort_keys=True))
 '''
     return _json_from_python(python, source)
+
+
+def _installed_inventory(python: Path, distribution: str):
+    source = f'''
+import importlib.metadata as metadata
+import json
+from pathlib import PurePosixPath
+
+name = {json.dumps(distribution)}
+installed = metadata.distribution(name)
+if installed.files is None:
+    raise RuntimeError(f"{{name}} installed distribution has no file manifest")
+top_levels = set()
+for entry in installed.files:
+    parts = PurePosixPath(str(entry)).parts
+    if not parts or parts[0] in {{"..", "."}}:
+        continue
+    top_level = parts[0]
+    if top_level.endswith((".dist-info", ".data", ".egg-info")):
+        continue
+    top_levels.add(top_level)
+print(json.dumps({{
+    top_level: str(installed.locate_file(top_level))
+    for top_level in sorted(top_levels)
+}}, sort_keys=True))
+'''
+    payload = _json_from_python(python, source)
+    roots: dict[str, Path] = {}
+    for logical_root, path in payload.items():
+        if not isinstance(logical_root, str) or not isinstance(path, str):
+            raise RuntimeError(
+                f"{distribution} installed root probe returned malformed data"
+            )
+        roots[logical_root] = Path(path)
+    return build_installed_distribution_inventory(distribution, roots=roots)
 
 
 def active_torch_snapshot(python: Path) -> dict[str, object]:
@@ -428,7 +513,7 @@ def _build_xformers(
     python: Path,
     temporary_root: Path,
     config: LingConfig,
-) -> dict[str, str]:
+) -> dict[str, object]:
     source = temporary_root / "xformers"
     run(
         [
@@ -442,16 +527,9 @@ def _build_xformers(
         ],
         cwd=temporary_root,
     )
-    tag_commit = resolve_commit(source, f"v{config.runtime.xformers}")
-    short_commit = resolve_commit(source, config.runtime.xformers_commit)
-    if tag_commit != short_commit:
-        raise RuntimeError(
-            f"xFormers release tag drift: tag={tag_commit}, pin={short_commit}"
-        )
-    verify_signed_commit(source, short_commit)
-    _git(source, "checkout", "--detach", short_commit)
+    _git(source, "checkout", "--detach", config.runtime.xformers_commit)
     _git(source, "submodule", "update", "--init", "--recursive")
-    source_sha256 = _source_sha256(source, short_commit)
+    source_receipt = validate_xformers_source(source, config)
     run(["uv", "pip", "uninstall", "--python", str(python), "xformers"], cwd=REPO_ROOT)
     run(
         [
@@ -466,29 +544,80 @@ def _build_xformers(
         ],
         cwd=REPO_ROOT,
     )
-    return {"commit": short_commit, "source_sha256": source_sha256}
+    return source_receipt
 
 
-def _load_existing_xformers_receipt(venv: Path, config: LingConfig) -> dict[str, str]:
-    receipt_path = venv / RUNTIME_RECEIPT
+def _inventory_payload(inventory: object) -> object:
+    from dataclasses import asdict, is_dataclass
+
+    if not is_dataclass(inventory) or isinstance(inventory, type):
+        raise RuntimeError("installed distribution inventory is malformed")
+    return asdict(inventory)
+
+
+def _load_existing_xformers_receipt(
+    venv: Path,
+    python: Path,
+    config: LingConfig,
+) -> dict[str, object]:
+    receipt_path = venv / config.runtime.runtime_receipt
     try:
-        payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+        envelope = json.loads(receipt_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise RuntimeError(
             "rebuild_xformers=False requires a valid prior Ling runtime receipt"
         ) from error
-    xformers = payload.get("xformers") if isinstance(payload, dict) else None
+    if not isinstance(envelope, dict) or set(envelope) != {
+        "schema_version",
+        "payload",
+        "digest",
+    }:
+        raise RuntimeError("prior Ling runtime receipt envelope schema drift")
+    if (
+        type(envelope["schema_version"]) is not int
+        or envelope["schema_version"] != 1
+        or not isinstance(envelope["payload"], dict)
+    ):
+        raise RuntimeError("prior Ling runtime receipt schema version drift")
+    encoded = json.dumps(
+        {
+            "schema_version": envelope["schema_version"],
+            "payload": envelope["payload"],
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    expected_digest = hashlib.sha256(encoded).hexdigest()
+    if envelope["digest"] != expected_digest:
+        raise RuntimeError("prior Ling runtime receipt digest mismatch")
+    payload = envelope["payload"]
+    provenance = build_provenance(config)
+    if payload.get("provenance_digest") != provenance.digest:
+        raise RuntimeError("prior Ling runtime receipt provenance drift")
+    xformers = payload.get("xformers")
     if not isinstance(xformers, dict):
         raise RuntimeError("prior Ling runtime receipt has no xFormers provenance")
-    commit = xformers.get("commit")
-    source_sha256 = xformers.get("source_sha256")
-    if not isinstance(commit, str) or not commit.startswith(config.runtime.xformers_commit):
-        raise RuntimeError(f"prior xFormers commit drift: {commit!r}")
-    if not isinstance(source_sha256, str) or re.fullmatch(
-        r"[0-9a-f]{64}", source_sha256
-    ) is None:
-        raise RuntimeError(f"prior xFormers source hash is invalid: {source_sha256!r}")
-    return {"commit": commit, "source_sha256": source_sha256}
+    current_inventory = _installed_inventory(python, "xformers")
+    expected_xformers = {
+        "commit": config.runtime.xformers_commit,
+        "source_sha256": config.runtime.xformers_source_sha256,
+        "submodules": dict(config.runtime.xformers_submodules),
+        "installed_files": _inventory_payload(current_inventory),
+    }
+    if xformers != expected_xformers:
+        raise RuntimeError(
+            "prior xFormers source or installed file inventory drift"
+        )
+    current_abi = _xformers_snapshot(python)
+    validate_xformers_snapshot(current_abi, config)
+    if payload.get("xformers_abi") != current_abi:
+        raise RuntimeError("prior xFormers ABI receipt drift")
+    return {
+        "commit": config.runtime.xformers_commit,
+        "source_sha256": config.runtime.xformers_source_sha256,
+        "submodules": dict(config.runtime.xformers_submodules),
+    }
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
@@ -522,6 +651,11 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
     python = venv / "bin" / "python"
     if not python.is_file():
         raise RuntimeError(f"required target environment is missing Python: {python}")
+    if source.resolve() != config.runtime.vllm_source.resolve():
+        raise RuntimeError(
+            "vLLM source path drift: "
+            f"expected {config.runtime.vllm_source}, got {source}"
+        )
 
     _patch_preflight(
         source,
@@ -579,10 +713,14 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
         if rebuild_xformers:
             xformers_receipt = _build_xformers(python, temporary_root, config)
         else:
-            xformers_receipt = _load_existing_xformers_receipt(venv, config)
+            xformers_receipt = _load_existing_xformers_receipt(venv, python, config)
 
     xformers_snapshot = _xformers_snapshot(python)
     validate_xformers_snapshot(xformers_snapshot, config)
+    installed_inventories = {
+        "fla-core": _installed_inventory(python, "fla-core"),
+        "xformers": _installed_inventory(python, "xformers"),
+    }
     patch_receipt = apply_verified_patch(
         source,
         patch,
@@ -593,15 +731,31 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
     final_runtime = _runtime_snapshot(python)
     _validate_runtime_snapshot(final_runtime, config)
     provenance = build_provenance(config)
-    receipt: dict[str, object] = {
-        "config_provenance_digest": provenance.digest,
-        "fla_core": fla_receipt,
-        "xformers": xformers_receipt,
-        "xformers_abi": xformers_snapshot,
-        "vllm_patch": patch_receipt,
-        "runtime": final_runtime,
-    }
-    _write_json_atomic(venv / RUNTIME_RECEIPT, receipt)
+    receipt = build_runtime_receipt(
+        config,
+        provenance,
+        fla_core={
+            "wheel": config.runtime.fla_core_wheel,
+            "sha256": fla_receipt["sha256"],
+            "installed_files": installed_inventories["fla-core"],
+        },
+        xformers={
+            **xformers_receipt,
+            "installed_files": installed_inventories["xformers"],
+        },
+        xformers_abi=xformers_snapshot,
+        vllm_patch=patch_receipt,
+        runtime=final_runtime,
+    )
+    receipt_path = venv / config.runtime.runtime_receipt
+    _write_json_atomic(receipt_path, receipt)
+    validate_runtime_receipt(
+        config,
+        receipt_path,
+        provenance=provenance,
+        xformers_snapshot=xformers_snapshot,
+        installed_inventories=installed_inventories,
+    )
 
 
 def main() -> None:

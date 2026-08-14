@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import FrozenInstanceError, fields, replace
 from pathlib import Path
@@ -8,8 +9,11 @@ from types import MappingProxyType
 import pytest
 
 from ling_contract import (
+    Provenance,
+    TeacherArtifactInventory,
     RunContext,
     TrainingCursor,
+    build_teacher_artifact_inventory,
     build_provenance,
     load_config,
     validate_runtime,
@@ -17,6 +21,25 @@ from ling_contract import (
 
 
 CONFIG_PATH = Path("configs/ling_router_distillation.json")
+
+TEACHER_METADATA_FILES = (
+    ".gitattributes",
+    "README.md",
+    "chat_template.jinja",
+    "config.json",
+    "configuration_bailing_moe_v3.py",
+    "conversion_manifest.json",
+    "conversion_state.json",
+    "generation_config.json",
+    "model.safetensors.index.json",
+    "modeling_bailing_moe_v3.py",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+)
+TEACHER_SHARDS = tuple(
+    f"model-{index:05d}-of-00032.safetensors" for index in range(32)
+)
 
 
 def _payload() -> dict[str, object]:
@@ -27,6 +50,138 @@ def _write_payload(tmp_path: Path, payload: dict[str, object]) -> Path:
     changed = tmp_path / "changed.json"
     changed.write_text(json.dumps(payload), encoding="utf-8")
     return changed
+
+
+def _teacher_fixture(tmp_path: Path) -> Path:
+    teacher = tmp_path / "teacher"
+    teacher.mkdir()
+    for name in TEACHER_METADATA_FILES:
+        if name != "model.safetensors.index.json":
+            (teacher / name).write_bytes(f"fixture:{name}\n".encode("utf-8"))
+    for index, name in enumerate(TEACHER_SHARDS):
+        (teacher / name).write_bytes(f"shard:{index:02d}\n".encode("ascii"))
+    index_payload = {
+        "metadata": {"total_size": 32 * 9},
+        "weight_map": {
+            f"model.layer.{index}.weight": name
+            for index, name in enumerate(TEACHER_SHARDS)
+        },
+    }
+    (teacher / "model.safetensors.index.json").write_text(
+        json.dumps(index_payload, sort_keys=True),
+        encoding="utf-8",
+    )
+    return teacher
+
+
+def _config_with_teacher_path(teacher: Path):
+    cfg = load_config(CONFIG_PATH)
+    return replace(cfg, teacher=replace(cfg.teacher, path=teacher))
+
+
+def test_teacher_inventory_binds_complete_deterministic_file_set(
+    tmp_path: Path,
+) -> None:
+    teacher = _teacher_fixture(tmp_path)
+
+    inventory = build_teacher_artifact_inventory(teacher)
+
+    assert isinstance(inventory, TeacherArtifactInventory)
+    assert tuple(record.path for record in inventory.files) == tuple(
+        sorted((*TEACHER_METADATA_FILES, *TEACHER_SHARDS))
+    )
+    config_bytes = b"fixture:config.json\n"
+    config_record = next(
+        record for record in inventory.files if record.path == "config.json"
+    )
+    assert config_record.size == len(config_bytes)
+    assert config_record.sha256 == hashlib.sha256(config_bytes).hexdigest()
+    assert len(inventory.digest) == 64
+
+
+def test_teacher_inventory_accepts_the_real_root_cache_directory() -> None:
+    teacher = Path("/mnt/s8t/lm_studio/models/Ling-3.0-tiny-fp8")
+    assert (teacher / ".cache").is_dir()
+
+    inventory = build_teacher_artifact_inventory(teacher)
+
+    assert tuple(record.path for record in inventory.files) == tuple(
+        sorted((*TEACHER_METADATA_FILES, *TEACHER_SHARDS))
+    )
+    assert ".cache" not in {record.path for record in inventory.files}
+
+
+@pytest.mark.parametrize("cache_kind", ("file", "symlink"))
+def test_teacher_inventory_rejects_an_unsafe_root_cache_entry(
+    tmp_path: Path,
+    cache_kind: str,
+) -> None:
+    teacher = _teacher_fixture(tmp_path)
+    if cache_kind == "file":
+        (teacher / ".cache").write_bytes(b"unsafe")
+    elif cache_kind == "symlink":
+        (teacher / ".cache").symlink_to(tmp_path, target_is_directory=True)
+    else:
+        raise AssertionError(f"unknown cache kind: {cache_kind}")
+
+    with pytest.raises(RuntimeError, match="teacher artifact.*cache"):
+        build_teacher_artifact_inventory(teacher)
+
+
+@pytest.mark.parametrize("drift", ("missing", "extra", "index"))
+def test_teacher_inventory_rejects_missing_extra_and_index_shard_drift(
+    tmp_path: Path,
+    drift: str,
+) -> None:
+    teacher = _teacher_fixture(tmp_path)
+    if drift == "missing":
+        (teacher / "tokenizer.json").unlink()
+    elif drift == "extra":
+        (teacher / "unexpected.bin").write_bytes(b"unexpected")
+    elif drift == "index":
+        payload = json.loads(
+            (teacher / "model.safetensors.index.json").read_text(encoding="utf-8")
+        )
+        payload["weight_map"]["model.layer.0.weight"] = "wrong.safetensors"
+        (teacher / "model.safetensors.index.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+    else:
+        raise AssertionError(f"unknown drift: {drift}")
+
+    with pytest.raises(RuntimeError, match="teacher artifact|shard"):
+        build_teacher_artifact_inventory(teacher)
+
+
+def test_build_provenance_changes_after_single_teacher_artifact_byte(
+    tmp_path: Path,
+) -> None:
+    teacher = _teacher_fixture(tmp_path)
+    cfg = _config_with_teacher_path(teacher)
+    before = build_provenance(cfg)
+
+    tokenizer = teacher / "tokenizer.json"
+    tokenizer.write_bytes(tokenizer.read_bytes() + b" ")
+    after = build_provenance(cfg)
+
+    assert before.digest != after.digest
+    assert before.payload["teacher_artifacts"] != after.payload["teacher_artifacts"]
+
+
+def test_provenance_rejects_a_well_formed_but_forged_digest() -> None:
+    payload = {"artifact": {"path": "config.json", "size": 7}}
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    valid_digest = hashlib.sha256(encoded).hexdigest()
+
+    provenance = Provenance(payload=payload, digest=valid_digest)
+    assert provenance.digest == valid_digest
+    with pytest.raises(RuntimeError, match="digest mismatch"):
+        Provenance(payload=payload, digest="0" * 64)
 
 
 def test_loader_returns_the_exact_canonical_contract() -> None:
@@ -90,8 +245,25 @@ def test_loader_returns_the_exact_canonical_contract() -> None:
         == "5e830c85bad3d0d34677f98ac7074d08687a3756f0f0499d95ceb96eb6920761"
     )
     assert cfg.runtime.xformers == "0.0.35"
-    assert cfg.runtime.xformers_commit == "03b91d7"
+    assert (
+        cfg.runtime.xformers_commit
+        == "03b91d7d9ff295ae68a320e2e733dd6c2ef8f342"
+    )
+    assert (
+        cfg.runtime.xformers_source_sha256
+        == "685e57c23111cfec622f3297f2cba10308496fd513bda46813159309cfc667fb"
+    )
+    assert dict(cfg.runtime.xformers_submodules) == {
+        "third_party/composable_kernel_tiled": (
+            "50fad035248b154cdfa4505cf5de7465ce146149"
+        ),
+        "third_party/cutlass": "8afb19d9047afc26816a046059afe66763e68aa5",
+    }
+    assert cfg.runtime.vllm_source == Path(
+        "/mnt/s8t/scratch-up-llm/playground/cache/vllm-ling-v3"
+    )
     assert cfg.runtime.vllm_commit == "ba1cdcfcf05f581d1f58cc911644fed62317c8c6"
+    assert cfg.runtime.runtime_receipt == Path("ling-runtime.json")
     assert cfg.runtime.flashinfer == "0.6.16.post4"
     assert cfg.runtime.safetensors == "0.8.0"
     assert cfg.runtime.pyarrow == "24.0.0"
@@ -146,8 +318,10 @@ def test_loader_rejects_wrong_depth_mapping(tmp_path: Path) -> None:
         load_config(_write_payload(tmp_path, payload))
 
 
-def test_public_run_state_is_immutable_and_has_exact_cursor_fields() -> None:
-    cfg = load_config(CONFIG_PATH)
+def test_public_run_state_is_immutable_and_has_exact_cursor_fields(
+    tmp_path: Path,
+) -> None:
+    cfg = _config_with_teacher_path(_teacher_fixture(tmp_path))
     provenance = build_provenance(cfg)
     cursor = TrainingCursor(
         phase="phase1",
@@ -181,8 +355,10 @@ def test_public_run_state_is_immutable_and_has_exact_cursor_fields() -> None:
         provenance.payload["unexpected"] = True  # type: ignore[index]
 
 
-def test_build_provenance_is_deterministic_and_binds_the_runtime_contract() -> None:
-    cfg = load_config(CONFIG_PATH)
+def test_build_provenance_is_deterministic_and_binds_the_runtime_contract(
+    tmp_path: Path,
+) -> None:
+    cfg = _config_with_teacher_path(_teacher_fixture(tmp_path))
 
     first = build_provenance(cfg)
     second = build_provenance(cfg)
@@ -244,4 +420,33 @@ def test_runtime_requires_cuda_when_requested(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     with pytest.raises(RuntimeError, match="CUDA"):
+        validate_runtime(cfg, require_cuda=True)
+
+
+def test_production_runtime_requires_the_atomic_installer_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    cfg = _config_with_teacher_path(_teacher_fixture(tmp_path))
+    cfg = replace(
+        cfg,
+        runtime=replace(cfg.runtime, runtime_receipt=tmp_path / "missing.json"),
+    )
+    versions = {
+        "transformers": "5.15.0",
+        "triton": "3.7.1",
+        "fla-core": "0.5.2",
+        "xformers": "0.0.35",
+        "safetensors": "0.8.0",
+        "pyarrow": "24.0.0",
+        "tensorboard": "2.20.0",
+        "pytest": "8.4.2",
+        "flashinfer-python": "0.6.16.post4",
+    }
+    monkeypatch.setattr("ling_contract.metadata.version", lambda name: versions[name])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    with pytest.raises(RuntimeError, match="runtime receipt"):
         validate_runtime(cfg, require_cuda=True)
