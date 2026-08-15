@@ -154,13 +154,15 @@ Run the command from Step 2. Expected: all tests pass.
 Run:
 
 ```bash
-.venv/bin/python -m pytest tests -q --deselect tests/test_install_ling_runtime.py::test_current_host_runtime_gate
+.venv/bin/python -m pytest tests -q \
+  --deselect tests/test_vllm_ling_taps_patch.py::test_patch_targets_and_shared_checkout_have_one_strict_lifecycle_state
 ```
 
 Then run:
 
 ```bash
-.venv/bin/python -m pytest tests/test_install_ling_runtime.py::test_current_host_runtime_gate -q
+.venv/bin/python -m pytest \
+  tests/test_vllm_ling_taps_patch.py::test_patch_targets_and_shared_checkout_have_one_strict_lifecycle_state -q
 ```
 
 Expected: all tests pass and no warning is silently ignored.
@@ -172,11 +174,10 @@ git add ling_dashboard.py tests/test_ling_dashboard.py
 git commit -m "feat: rebuild Ling TensorBoard training history"
 ```
 
-- [ ] **Step 7: Fast-forward the retained training worktree**
+- [ ] **Step 7: Fast-forward main to the retained training worktree**
 
-Run `git merge --ff-only main` inside
-`.worktrees/codex-ling-router-rewrite`. Verify both worktrees resolve to the same
-commit before any future resume.
+Run `git merge --ff-only codex/ling-router-rewrite` on `main`. Verify both
+worktrees resolve to the same commit before any future resume.
 
 - [ ] **Step 8: Build and validate replacement events**
 
