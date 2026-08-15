@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,7 @@ from ling_contract import (
     build_provenance,
     build_runtime_receipt,
     load_config,
+    runtime_receipt_transaction_lock,
     validate_cuda_toolkit,
     validate_host_compiler,
     validate_runtime_receipt,
@@ -707,18 +709,72 @@ def _validate_runtime_snapshot(snapshot: Mapping[str, object], config: LingConfi
         )
 
 
-def tensorboard_cli_smoke(python: Path) -> None:
+def tensorboard_cli_smoke(python: Path, expected_version: str) -> None:
+    if not expected_version:
+        raise ValueError("TensorBoard CLI expected version is empty")
+    entrypoint = python.parent / "tensorboard"
+    try:
+        metadata = os.lstat(entrypoint)
+    except OSError as error:
+        raise RuntimeError(
+            f"target venv TensorBoard entry point is unavailable: {entrypoint}"
+        ) from error
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+        or not metadata.st_mode & stat.S_IXUSR
+    ):
+        raise RuntimeError(f"target venv TensorBoard entry point is unsafe: {entrypoint}")
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            entrypoint,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+        opened = os.fstat(descriptor)
+        raw = os.read(descriptor, 4096)
+        after = os.fstat(descriptor)
+        current = os.lstat(entrypoint)
+    except OSError as error:
+        raise RuntimeError(
+            f"target venv TensorBoard entry point is unreadable: {entrypoint}"
+        ) from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    identity = lambda value: (
+        value.st_dev,
+        value.st_ino,
+        value.st_size,
+        value.st_mtime_ns,
+        value.st_nlink,
+    )
+    if (
+        identity(metadata) != identity(opened)
+        or identity(opened) != identity(after)
+        or identity(after) != identity(current)
+    ):
+        raise RuntimeError(
+            f"target venv TensorBoard entry point changed while validating: {entrypoint}"
+        )
+    shebang = raw.splitlines(keepends=True)[0] if raw else b""
+    expected_shebang = f"#!{python}\n".encode("utf-8")
+    if shebang != expected_shebang:
+        raise RuntimeError(
+            "target venv TensorBoard entry point shebang drift: "
+            f"expected {expected_shebang!r}, got {shebang!r}"
+        )
     result = run(
-        [python, "-m", "tensorboard.main", "--version"],
+        [entrypoint, "--version"],
         cwd=REPO_ROOT,
         capture=True,
     )
     lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     actual = lines[-1] if lines else None
-    if actual != "2.20.0":
+    if actual != expected_version:
         raise RuntimeError(
             "TensorBoard CLI version drift: "
-            f"expected '2.20.0', got {actual!r}"
+            f"expected {expected_version!r}, got {actual!r}"
         )
 
 
@@ -905,6 +961,14 @@ def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
+        parent_descriptor = os.open(
+            path.parent,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+        )
+        try:
+            os.fsync(parent_descriptor)
+        finally:
+            os.close(parent_descriptor)
     except BaseException:
         try:
             temporary.unlink()
@@ -951,6 +1015,32 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
                 f"active Torch/CUDA prerequisite drift for {key}: "
                 f"expected {expected!r}, got {actual!r}"
             )
+
+    receipt_path = venv / config.runtime.runtime_receipt
+    with runtime_receipt_transaction_lock(receipt_path):
+        _install_runtime_locked(
+            venv,
+            source,
+            rebuild_xformers=rebuild_xformers,
+            config=config,
+            patch=patch,
+            python=python,
+            host_compiler=host_compiler,
+            toolchain=toolchain,
+        )
+
+
+def _install_runtime_locked(
+    venv: Path,
+    source: Path,
+    *,
+    rebuild_xformers: bool,
+    config: LingConfig,
+    patch: Path,
+    python: Path,
+    host_compiler: HostCompilerSnapshot,
+    toolchain: CudaToolkitSnapshot,
+) -> None:
 
     xformers_receipt: dict[str, object] | None = None
     if not rebuild_xformers:
@@ -1050,7 +1140,7 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
     )
     final_runtime = _runtime_snapshot(python)
     _validate_runtime_snapshot(final_runtime, config)
-    tensorboard_cli_smoke(python)
+    tensorboard_cli_smoke(python, config.runtime.tensorboard)
     provenance = build_provenance(config)
     receipt = build_runtime_receipt(
         config,

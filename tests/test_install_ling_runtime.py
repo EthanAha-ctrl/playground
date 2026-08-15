@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 
@@ -378,35 +379,66 @@ def test_runtime_pins_are_exact() -> None:
     assert VLLM_COMMIT == "ba1cdcfcf05f581d1f58cc911644fed62317c8c6"
 
 
-def _fake_tensorboard_python(tmp_path: Path, version: str) -> Path:
+def _fake_tensorboard_entrypoint(
+    tmp_path: Path,
+    version: str,
+    *,
+    exit_code: int = 0,
+) -> Path:
     python = tmp_path / "venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
-    python.write_text(
-        "#!/bin/sh\n"
-        "if [ \"$1\" != \"-m\" ] || [ \"$2\" != \"tensorboard.main\" ] "
-        "|| [ \"$3\" != \"--version\" ]; then\n"
+    python.symlink_to("/bin/sh")
+    entrypoint = python.parent / "tensorboard"
+    entrypoint.write_text(
+        f"#!{python}\n"
+        "if [ \"$1\" != \"--version\" ]; then\n"
         "  exit 64\n"
         "fi\n"
-        f"printf '%s\\n' '{version}'\n",
+        f"printf '%s\\n' '{version}'\n"
+        f"exit {exit_code}\n",
         encoding="utf-8",
     )
-    python.chmod(0o755)
+    entrypoint.chmod(0o755)
     return python
 
 
 def test_tensorboard_cli_smoke_accepts_the_exact_pinned_version(
     tmp_path: Path,
 ) -> None:
-    python = _fake_tensorboard_python(tmp_path, "2.20.0")
+    python = _fake_tensorboard_entrypoint(tmp_path, "2.20.0")
 
-    installer.tensorboard_cli_smoke(python)
+    installer.tensorboard_cli_smoke(python, "2.20.0")
 
 
 def test_tensorboard_cli_smoke_rejects_version_drift(tmp_path: Path) -> None:
-    python = _fake_tensorboard_python(tmp_path, "2.21.0")
+    python = _fake_tensorboard_entrypoint(tmp_path, "2.21.0")
 
     with pytest.raises(RuntimeError, match="TensorBoard CLI version drift"):
-        installer.tensorboard_cli_smoke(python)
+        installer.tensorboard_cli_smoke(python, "2.20.0")
+
+
+def test_tensorboard_cli_smoke_propagates_console_entrypoint_failure(
+    tmp_path: Path,
+) -> None:
+    python = _fake_tensorboard_entrypoint(
+        tmp_path,
+        "ModuleNotFoundError: No module named 'pkg_resources'",
+        exit_code=1,
+    )
+
+    with pytest.raises(subprocess.CalledProcessError):
+        installer.tensorboard_cli_smoke(python, "2.20.0")
+
+
+def test_tensorboard_cli_smoke_requires_target_venv_entrypoint(
+    tmp_path: Path,
+) -> None:
+    python = tmp_path / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to("/bin/sh")
+
+    with pytest.raises(RuntimeError, match="entry point"):
+        installer.tensorboard_cli_smoke(python, "2.20.0")
 
 
 def test_project_metadata_uses_pins_without_bypassing_custom_installers() -> None:
@@ -1049,8 +1081,9 @@ def _reuse_install_fixture(
             "torch_cuda": "13.0",
         }
 
-    def tensorboard_smoke(probed_python: Path) -> None:
+    def tensorboard_smoke(probed_python: Path, expected_version: str) -> None:
         assert probed_python == python
+        assert expected_version == cfg.runtime.tensorboard
         events.append("tensorboard")
 
     monkeypatch.setattr(installer, "load_config", lambda _: cfg)
@@ -1202,7 +1235,7 @@ def _idempotent_install_fixture(
         "_runtime_snapshot",
         lambda _: _runtime_snapshot(),
     )
-    monkeypatch.setattr(installer, "tensorboard_cli_smoke", lambda _: None)
+    monkeypatch.setattr(installer, "tensorboard_cli_smoke", lambda *_: None)
     monkeypatch.setattr(
         installer,
         "validate_host_compiler",
@@ -1794,6 +1827,42 @@ def test_install_runtime_real_second_invocation_does_not_reapply_patch(
     assert (repository / "target.txt").read_text(encoding="utf-8") == "after\n"
     assert (venv / cfg.runtime.runtime_receipt).read_bytes() == first_receipt
     assert len(source_apply_calls) == 1
+
+
+def test_installer_holds_runtime_receipt_lock_before_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, repository, _, venv, _ = _idempotent_install_fixture(tmp_path, monkeypatch)
+    held = False
+    events: list[str] = []
+    download = installer.download_verified
+
+    @contextmanager
+    def observed_lock(path: Path):
+        nonlocal held
+        assert path == venv / "ling-runtime.json"
+        held = True
+        events.append("lock-enter")
+        try:
+            yield
+        finally:
+            events.append("lock-exit")
+            held = False
+
+    def observed_download(*args: object, **kwargs: object):
+        assert held
+        events.append("download")
+        return download(*args, **kwargs)
+
+    monkeypatch.setattr(installer, "runtime_receipt_transaction_lock", observed_lock)
+    monkeypatch.setattr(installer, "download_verified", observed_download)
+
+    install_runtime(venv, repository, rebuild_xformers=True)
+
+    assert events[0] == "lock-enter"
+    assert "download" in events
+    assert events[-1] == "lock-exit"
 
 
 @pytest.mark.parametrize(

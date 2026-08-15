@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -13,10 +14,11 @@ import stat
 import subprocess
 import sys
 from dataclasses import dataclass, fields, is_dataclass
+from contextlib import contextmanager
 from importlib import metadata
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 
 CONFIG_PATH = Path(__file__).resolve().parent / "configs/ling_router_distillation.json"
@@ -2022,6 +2024,65 @@ def _runtime_receipt_fstat_identity(
     )
 
 
+@contextmanager
+def runtime_receipt_transaction_lock(receipt_path: Path) -> Iterator[None]:
+    """Hold the cooperative lock used by every project receipt writer."""
+
+    receipt = Path(receipt_path).absolute()
+    lock_path = receipt.with_name(receipt.name + ".lock")
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            lock_path,
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
+            0o600,
+        )
+        opened = os.fstat(descriptor)
+        current = os.lstat(lock_path)
+        opened_identity = (
+            opened.st_dev,
+            opened.st_ino,
+            opened.st_nlink,
+        )
+        current_identity = (
+            current.st_dev,
+            current.st_ino,
+            current.st_nlink,
+        )
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or not stat.S_ISREG(current.st_mode)
+            or opened.st_nlink != 1
+            or opened_identity != current_identity
+        ):
+            raise RuntimeError(
+                f"runtime receipt transaction lock is unsafe: {lock_path}"
+            )
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(
+                f"runtime receipt transaction lock is busy: {lock_path}"
+            ) from None
+    except OSError as error:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise RuntimeError(
+            f"runtime receipt transaction lock failed: {lock_path}: {error}"
+        ) from error
+    except BaseException:
+        if descriptor is not None:
+            os.close(descriptor)
+        raise
+    if descriptor is None:
+        raise AssertionError("runtime receipt transaction lock descriptor is missing")
+    try:
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
 def _read_all_descriptor(descriptor: int) -> bytes:
     os.lseek(descriptor, 0, os.SEEK_SET)
     chunks: list[bytes] = []
@@ -2075,6 +2136,29 @@ def migrate_runtime_receipt_v1_to_v2(
     runtime_snapshot: Mapping[str, object],
 ) -> Mapping[str, object]:
     """Atomically migrate one exact legacy runtime receipt to schema v2."""
+
+    with runtime_receipt_transaction_lock(receipt_path):
+        return _migrate_runtime_receipt_v1_to_v2_locked(
+            config,
+            receipt_path,
+            provenance=provenance,
+            xformers_snapshot=xformers_snapshot,
+            installed_inventories=installed_inventories,
+            cuda_toolkit=cuda_toolkit,
+            runtime_snapshot=runtime_snapshot,
+        )
+
+
+def _migrate_runtime_receipt_v1_to_v2_locked(
+    config: LingConfig,
+    receipt_path: Path,
+    *,
+    provenance: Provenance,
+    xformers_snapshot: Mapping[str, object],
+    installed_inventories: Mapping[str, InstalledDistributionInventory],
+    cuda_toolkit: Mapping[str, object] | CudaToolkitSnapshot,
+    runtime_snapshot: Mapping[str, object],
+) -> Mapping[str, object]:
 
     path = Path(receipt_path).absolute()
     temporary = path.with_name(path.name + ".v2.tmp")

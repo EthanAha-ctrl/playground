@@ -8,6 +8,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import time
@@ -175,8 +176,12 @@ def _process_cmdline(pid: int) -> tuple[bytes, tuple[str, ...]]:
 
 
 def _process_identity(pid: int) -> ProcessIdentity:
-    _, start_ticks = _process_stat(pid)
+    before = _process_stat(pid)
     raw, _ = _process_cmdline(pid)
+    after = _process_stat(pid)
+    if after != before:
+        raise RuntimeError(f"process {pid} changed while reading identity")
+    _, start_ticks = after
     return ProcessIdentity(pid, start_ticks, hashlib.sha256(raw).hexdigest())
 
 
@@ -256,12 +261,17 @@ def _is_tensorboard_process(comm: str, cmdline: Sequence[str]) -> bool:
     )
 
 
-def _tmux_pane_pids(session_name: str) -> tuple[int, ...]:
-    if not session_name or any(character.isspace() for character in session_name):
+def _exact_tmux_target(session_name: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", session_name) is None:
         raise RuntimeError(f"unsafe tmux session name: {session_name!r}")
-    _run(("tmux", "has-session", "-t", session_name), f"tmux session {session_name}")
+    return f"={session_name}"
+
+
+def _tmux_pane_pids(session_name: str) -> tuple[int, ...]:
+    target = _exact_tmux_target(session_name)
+    _run(("tmux", "has-session", "-t", target), f"tmux session {session_name}")
     result = _run(
-        ("tmux", "list-panes", "-t", session_name, "-F", "#{pane_pid}"),
+        ("tmux", "list-panes", "-t", target, "-F", "#{pane_pid}"),
         f"tmux panes {session_name}",
     )
     try:
@@ -450,7 +460,7 @@ def migrate_live(arguments: argparse.Namespace) -> dict[str, object]:
     runtime_snapshot = installer._runtime_snapshot(python)
     installer._validate_runtime_snapshot(runtime_snapshot, config)
     _pkg_resources_smoke(python)
-    installer.tensorboard_cli_smoke(python)
+    installer.tensorboard_cli_smoke(python, config.runtime.tensorboard)
     xformers_snapshot = installer._xformers_snapshot(python)
     installed_inventories = {
         "fla-core": installer._installed_inventory(python, "fla-core"),

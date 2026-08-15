@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,11 +14,14 @@ import ling_contract
 from ling_contract import (
     LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION,
     migrate_runtime_receipt_v1_to_v2,
+    runtime_receipt_transaction_lock,
 )
 from migrate_ling_runtime_receipt import (
     ProcessIdentity,
     TrainingHealthSnapshot,
+    _exact_tmux_target,
     _is_tensorboard_process,
+    _process_identity,
     assert_health_continuity,
 )
 from test_install_ling_runtime import (
@@ -207,6 +211,44 @@ def test_source_identity_change_before_replace_is_fatal_and_temp_is_removed(
     assert not receipt_path.with_name(receipt_path.name + ".v2.tmp").exists()
 
 
+def test_runtime_receipt_transaction_lock_is_nonblocking_and_persistent(
+    tmp_path: Path,
+) -> None:
+    receipt_path = tmp_path / "ling-runtime.json"
+
+    with runtime_receipt_transaction_lock(receipt_path):
+        with pytest.raises(RuntimeError, match="transaction lock is busy"):
+            with runtime_receipt_transaction_lock(receipt_path):
+                raise AssertionError("unreachable")
+
+    lock_path = receipt_path.with_name(receipt_path.name + ".lock")
+    assert lock_path.is_file()
+    assert not lock_path.is_symlink()
+
+
+def test_runtime_receipt_transaction_lock_rejects_symlink(tmp_path: Path) -> None:
+    receipt_path = tmp_path / "ling-runtime.json"
+    target = tmp_path / "lock-target"
+    target.write_text("unsafe\n", encoding="utf-8")
+    receipt_path.with_name(receipt_path.name + ".lock").symlink_to(target.name)
+
+    with pytest.raises(RuntimeError, match="transaction lock"):
+        with runtime_receipt_transaction_lock(receipt_path):
+            raise AssertionError("unreachable")
+
+
+def test_migrator_holds_the_shared_transaction_lock(tmp_path: Path) -> None:
+    fixture = _legacy_runtime_receipt(tmp_path)
+    receipt_path = fixture[3]
+    before = _file_state(receipt_path)
+
+    with runtime_receipt_transaction_lock(receipt_path):
+        with pytest.raises(RuntimeError, match="transaction lock is busy"):
+            _migrate(fixture)
+
+    assert _file_state(receipt_path) == before
+
+
 def _health_snapshot() -> TrainingHealthSnapshot:
     return TrainingHealthSnapshot(
         trainer=ProcessIdentity(101, 1001, "a" * 64),
@@ -274,3 +316,26 @@ def test_tensorboard_identity_does_not_match_its_data_server_logdir() -> None:
             "--logdir=/runs/tensorboard",
         ),
     )
+
+
+def test_process_identity_rejects_stat_change_around_cmdline_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = iter(((1, 1001), (1, 2002)))
+    monkeypatch.setattr(
+        "migrate_ling_runtime_receipt._process_stat",
+        lambda _: next(calls),
+    )
+    monkeypatch.setattr(
+        "migrate_ling_runtime_receipt._process_cmdline",
+        lambda _: (b"python\0trainer.py\0", ("python", "trainer.py")),
+    )
+
+    with pytest.raises(RuntimeError, match="changed while reading identity"):
+        _process_identity(123)
+
+
+def test_tmux_targets_are_exact_and_reject_unsafe_names() -> None:
+    assert _exact_tmux_target("ling-router-phase1") == "=ling-router-phase1"
+    with pytest.raises(RuntimeError, match="unsafe tmux session"):
+        _exact_tmux_target("ling router")
