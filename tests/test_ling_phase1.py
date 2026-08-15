@@ -14,10 +14,12 @@ from torch import nn
 
 import ling_checkpoint
 from ling_checkpoint import MILESTONE_INTERVAL_TOKENS
-from ling_contract import Provenance, RunContext, load_config
+from ling_contract import Provenance, RunContext, load_config, resolved_config_payload
 from ling_data import CorpusEstimate, LogicalConversation, pack_short, sample_offsets
 from ling_loss import AlignmentReport, TeacherTargets
+from ling_launch import capture_launch_invocation
 from ling_student import StudentForward
+from run_ling_student_oob import GenerationResult
 
 
 def _provenance() -> Provenance:
@@ -42,6 +44,25 @@ def _context(tmp_path: Path) -> RunContext:
         ),
     )
     return RunContext(config, config.paths.output_root, _provenance())
+
+
+def _launch(context: RunContext):
+    source_config = context.run_dir.parent / "source-config.json"
+    source_config.write_text(
+        json.dumps(resolved_config_payload(context.config), ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    cmdline = tuple(
+        __import__("os").fsdecode(value)
+        for value in Path("/proc/self/cmdline").read_bytes().split(b"\0")
+        if value
+    )
+    return capture_launch_invocation(
+        cmdline[1:],
+        executable=Path(__import__("sys").executable),
+        config_path=source_config.absolute(),
+        expected_config=context.config,
+    )
 
 
 def _conversation(row: int, token_count: int = 12) -> LogicalConversation:
@@ -98,6 +119,8 @@ class _Teacher:
         self.closed = True
 
     def collect(self, requests):
+        if self.closed:
+            raise RuntimeError("test teacher collect called after context exit")
         streams = tuple(tuple(request.token_ids) for request in requests)
         self.requests.append(streams)
         targets = []
@@ -153,6 +176,7 @@ def _install_fixture(monkeypatch, context: RunContext, *, trace_rows: bool = Tru
     _Teacher.instances.clear()
     _ASSEMBLED_REFS.clear()
     estimate_calls: list[tuple[Path, int]] = []
+    census_calls: list[CorpusEstimate] = []
     writers: list[_Writer] = []
     students: list[_TinyStudent] = []
     optimizers: list[torch.optim.Optimizer] = []
@@ -187,9 +211,17 @@ def _install_fixture(monkeypatch, context: RunContext, *, trace_rows: bool = Tru
         )
 
     monkeypatch.setattr(ling_phase1, "estimate_epoch_tokens", estimate)
+
+    def verify_census(path, tokenizer, estimate):
+        del path, tokenizer
+        census_calls.append(estimate)
+
+    monkeypatch.setattr(ling_phase1, "verify_persisted_census", verify_census)
     def build_student(config, device):
         del config
-        student = _TinyStudent().to(device)
+        student = _TinyStudent()
+        if device is not None:
+            student.to(device)
         students.append(student)
         return student
 
@@ -235,8 +267,19 @@ def _install_fixture(monkeypatch, context: RunContext, *, trace_rows: bool = Tru
 
     monkeypatch.setattr(ling_phase1, "iter_phase1_batches", batches)
 
-    def oob(student, tokenizer, prompts, destination, provenance):
+    def oob(
+        student,
+        tokenizer,
+        prompts,
+        destination,
+        provenance,
+        *,
+        complete_checkpoint,
+        max_context,
+    ):
         del student, tokenizer, prompts
+        assert complete_checkpoint.is_file()
+        assert max_context == 131_072
         payload = {"provenance_digest": provenance.digest, "status": "complete"}
         if destination.exists():
             assert json.loads(destination.read_text()) == payload
@@ -254,6 +297,7 @@ def _install_fixture(monkeypatch, context: RunContext, *, trace_rows: bool = Tru
         )
     return {
         "estimate_calls": estimate_calls,
+        "census_calls": census_calls,
         "writers": writers,
         "students": students,
         "optimizers": optimizers,
@@ -463,6 +507,242 @@ def test_persisted_census_detects_corpus_and_tokenizer_drift(tmp_path):
         verify_persisted_census(corpus, Tokenizer(), estimate)
 
 
+def test_phase1_oob_serializes_the_real_generation_result_contract(
+    tmp_path, monkeypatch
+):
+    import ling_phase1
+    from evaluate_ling_student import EvalPrompt
+
+    prompt = EvalPrompt(
+        "prompt-1",
+        ({"role": "user", "content": "answer"},),
+        (1, 2),
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "generate_one",
+        lambda student, tokenizer, messages, max_new_tokens: GenerationResult(
+            (1, 2), (156_895,), "done", "eog"
+        ),
+    )
+    destination = tmp_path / "phase1-oob.json"
+    complete = tmp_path / "phase1-complete.pt"
+    complete.write_bytes(b"checkpoint")
+
+    class _Tokenizer:
+        @staticmethod
+        def decode(token_ids, *, skip_special_tokens):
+            assert token_ids == [156_895]
+            assert skip_special_tokens is True
+            return "done"
+
+    ling_phase1._run_phase1_oob(
+        object(),
+        _Tokenizer(),
+        (prompt,),
+        destination,
+        _provenance(),
+        complete_checkpoint=complete,
+        max_context=131_072,
+    )
+
+    payload = json.loads(destination.read_text(encoding="utf-8"))
+    assert payload["prompts"][0]["prompt_token_ids"] == [1, 2]
+    assert payload["prompts"][0]["generated_token_ids"] == [156_895]
+
+
+def test_phase1_oob_rejects_an_incomplete_existing_success_record(tmp_path):
+    import ling_phase1
+    from evaluate_ling_student import EvalPrompt
+
+    prompt = EvalPrompt(
+        "prompt-1",
+        ({"role": "user", "content": "answer"},),
+        (1, 2),
+    )
+    destination = tmp_path / "phase1-oob.json"
+    complete = tmp_path / "phase1-complete.pt"
+    complete.write_bytes(b"checkpoint")
+    destination.write_text(
+        json.dumps(
+            {
+                "status": "complete",
+                "provenance_digest": _provenance().digest,
+                "prompt_count": 1,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="schema"):
+        ling_phase1._run_phase1_oob(
+            object(),
+            object(),
+            (prompt,),
+            destination,
+            _provenance(),
+            complete_checkpoint=complete,
+            max_context=131_072,
+        )
+
+
+def test_phase1_oob_binds_the_complete_checkpoint(tmp_path, monkeypatch):
+    import ling_phase1
+    from evaluate_ling_student import EvalPrompt
+
+    prompt = EvalPrompt(
+        "prompt-1",
+        ({"role": "user", "content": "answer"},),
+        (1, 2),
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "generate_one",
+        lambda student, tokenizer, messages, max_new_tokens: GenerationResult(
+            (1, 2), (156_895,), "done", "eog"
+        ),
+    )
+
+    class _Tokenizer:
+        @staticmethod
+        def decode(token_ids, *, skip_special_tokens):
+            return "done"
+
+    complete = tmp_path / "phase1-complete.pt"
+    complete.write_bytes(b"checkpoint")
+    destination = tmp_path / "phase1-oob.json"
+
+    ling_phase1._run_phase1_oob(
+        object(),
+        _Tokenizer(),
+        (prompt,),
+        destination,
+        _provenance(),
+        complete_checkpoint=complete,
+        max_context=131_072,
+    )
+
+    payload = json.loads(destination.read_text(encoding="utf-8"))
+    assert payload["complete_checkpoint_sha256"] == hashlib.sha256(
+        b"checkpoint"
+    ).hexdigest()
+
+
+def test_phase1_oob_rejects_early_context_exhausted_claim(tmp_path, monkeypatch):
+    import ling_phase1
+    from evaluate_ling_student import EvalPrompt
+
+    prompt = EvalPrompt(
+        "prompt-1",
+        ({"role": "user", "content": "answer"},),
+        (1, 2),
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "generate_one",
+        lambda student, tokenizer, messages, max_new_tokens: GenerationResult(
+            (1, 2), (3,), "3", "context_exhausted"
+        ),
+    )
+
+    class _Tokenizer:
+        @staticmethod
+        def decode(token_ids, *, skip_special_tokens):
+            return "3"
+
+    complete = tmp_path / "phase1-complete.pt"
+    complete.write_bytes(b"checkpoint")
+    with pytest.raises(RuntimeError, match="context stop invariant"):
+        ling_phase1._run_phase1_oob(
+            object(),
+            _Tokenizer(),
+            (prompt,),
+            tmp_path / "phase1-oob.json",
+            _provenance(),
+            complete_checkpoint=complete,
+            max_context=10,
+        )
+
+
+def test_phase1_oob_rejects_context_stop_when_token_cap_has_precedence(
+    tmp_path, monkeypatch
+):
+    import ling_phase1
+    from evaluate_ling_student import EvalPrompt
+
+    prompt = EvalPrompt(
+        "prompt-1",
+        ({"role": "user", "content": "answer"},),
+        (1, 2),
+    )
+    generated = (3,) * 256
+    monkeypatch.setattr(
+        ling_phase1,
+        "generate_one",
+        lambda student, tokenizer, messages, max_new_tokens: GenerationResult(
+            (1, 2), generated, "tokens", "context_exhausted"
+        ),
+    )
+
+    class _Tokenizer:
+        @staticmethod
+        def decode(token_ids, *, skip_special_tokens):
+            return "tokens"
+
+    complete = tmp_path / "phase1-complete.pt"
+    complete.write_bytes(b"checkpoint")
+    with pytest.raises(RuntimeError, match="context stop invariant"):
+        ling_phase1._run_phase1_oob(
+            object(),
+            _Tokenizer(),
+            (prompt,),
+            tmp_path / "phase1-oob.json",
+            _provenance(),
+            complete_checkpoint=complete,
+            max_context=258,
+        )
+
+
+def test_phase1_json_publish_never_overwrites_a_racing_destination(
+    tmp_path, monkeypatch
+):
+    import ling_phase1
+
+    destination = tmp_path / "artifact.json"
+    original_link = ling_phase1.os.link
+
+    def racing_link(source, target, *, follow_symlinks):
+        destination.write_text("racer\n", encoding="utf-8")
+        return original_link(source, target, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(ling_phase1.os, "link", racing_link)
+
+    with pytest.raises(RuntimeError, match="publishing"):
+        ling_phase1._write_json_atomic(destination, {"winner": "trainer"})
+
+    assert destination.read_text(encoding="utf-8") == "racer\n"
+
+
+def test_phase1_optimizer_validation_binds_step_count_to_cursor():
+    import ling_phase1
+
+    parameter = nn.Parameter(torch.ones(1, dtype=torch.bfloat16))
+    optimizer = ling_phase1._CompositeAdamW(
+        (parameter,), lr=3e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01
+    )
+    parameter.grad = torch.ones_like(parameter)
+    optimizer.step()
+
+    with pytest.raises(RuntimeError, match="optimizer/cursor step drift"):
+        ling_phase1._validate_optimizer_moments(
+            optimizer,
+            (parameter,),
+            require_initialized=True,
+            expected_steps=2,
+        )
+
+
 def test_training_metric_reconcile_removes_a_torn_tail(tmp_path, monkeypatch):
     import ling_phase1
 
@@ -565,7 +845,7 @@ def test_phase1_visits_two_epochs_uses_online_targets_and_publishes_only_at_step
     monkeypatch.setattr(ling_phase1 := __import__("ling_phase1"), "MILESTONE_INTERVAL_TOKENS", 10)
     monkeypatch.setattr(ling_checkpoint, "MILESTONE_INTERVAL_TOKENS", 10)
 
-    result = run_phase1(context, resume=None)
+    result = run_phase1(context, resume=None, launch=_launch(context))
 
     assert result.row_counts_by_epoch == {0: 1, 1: 1}
     assert result.last_rows_by_epoch == {0: 0, 1: 0}
@@ -583,12 +863,15 @@ def test_phase1_visits_two_epochs_uses_online_targets_and_publishes_only_at_step
     ]
     assert all(publication.pending_gradients == 0 for publication in result.publications)
     assert fixture["estimate_calls"] == [(context.config.paths.structured_corpus, 4096)]
+    assert len(fixture["census_calls"]) == 3
     assert not list(context.run_dir.rglob("*.parquet"))
     assert (context.run_dir / "deferred-long.json").is_file()
     assert (context.run_dir / "phase1-epoch-0.pt").is_file()
     assert (context.run_dir / "phase1-complete.pt").is_file()
     assert (context.run_dir / "phase1-oob.json").is_file()
     assert (context.run_dir / "metrics.jsonl").is_file()
+    assert (context.run_dir / "resolved_config.json").is_file()
+    assert (context.run_dir / "run_manifest.json").is_file()
     assert fixture["writers"] and all(writer.flushed for writer in fixture["writers"])
     assert all(writer.closed == 1 for writer in fixture["writers"])
     assert all(teacher.closed for teacher in _Teacher.instances)
@@ -601,12 +884,42 @@ def test_phase1_visits_two_epochs_uses_online_targets_and_publishes_only_at_step
     )
 
 
+def test_phase1_fatally_rechecks_sampled_corpus_after_each_epoch(
+    tmp_path, monkeypatch
+):
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    _install_fixture(monkeypatch, context)
+    checks = 0
+
+    def drift_after_first_epoch(path, tokenizer, estimate):
+        nonlocal checks
+        del path, tokenizer, estimate
+        checks += 1
+        if checks == 2:
+            raise RuntimeError("injected corpus census drift")
+
+    monkeypatch.setattr(
+        __import__("ling_phase1"),
+        "verify_persisted_census",
+        drift_after_first_epoch,
+    )
+
+    with pytest.raises(RuntimeError, match="corpus census drift"):
+        run_phase1(context, resume=None, launch=_launch(context))
+
+    assert checks == 2
+    assert all(teacher.closed for teacher in _Teacher.instances)
+    assert not (context.run_dir / "phase1-oob.json").exists()
+
+
 def test_complete_resume_reuses_persisted_estimate_and_exact_cursor(tmp_path, monkeypatch):
     from ling_phase1 import run_phase1
 
     context = _context(tmp_path)
     fixture = _install_fixture(monkeypatch, context)
-    first = run_phase1(context, resume=None)
+    first = run_phase1(context, resume=None, launch=_launch(context))
     assert len(fixture["estimate_calls"]) == 1
 
     monkeypatch.setattr(
@@ -635,7 +948,7 @@ def test_fresh_output_preflight_happens_before_student_build(tmp_path, monkeypat
     fixture = _install_fixture(monkeypatch, context)
 
     with pytest.raises(FileExistsError, match="already exists"):
-        run_phase1(context, resume=None)
+        run_phase1(context, resume=None, launch=_launch(context))
 
     assert fixture["students"] == []
     assert _Teacher.instances == []
@@ -649,7 +962,7 @@ def test_resume_reconciles_then_strictly_verifies_before_gpu_build(
 
     context = _context(tmp_path)
     fixture = _install_fixture(monkeypatch, context)
-    run_phase1(context, resume=None)
+    run_phase1(context, resume=None, launch=_launch(context))
     fixture["students"].clear()
     _Teacher.instances.clear()
     monkeypatch.setattr(
@@ -735,9 +1048,96 @@ def test_corpus_estimate_failure_happens_before_student_build(tmp_path, monkeypa
     )
 
     with pytest.raises(RuntimeError, match="census preflight failed"):
-        run_phase1(context, resume=None)
+        run_phase1(context, resume=None, launch=_launch(context))
 
     assert fixture["students"] == []
+    assert _Teacher.instances == []
+
+
+def test_cpu_model_mapping_failure_does_not_publish_or_create_output(
+    tmp_path, monkeypatch
+):
+    import ling_phase1
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    _install_fixture(monkeypatch, context)
+    monkeypatch.setattr(
+        ling_phase1,
+        "_build_initialized_student",
+        lambda config, device: (_ for _ in ()).throw(
+            RuntimeError("student mapping preflight failed")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="student mapping preflight failed"):
+        run_phase1(context, resume=None, launch=_launch(context))
+
+    assert not context.run_dir.exists()
+    assert _Teacher.instances == []
+
+
+def test_launch_bundle_commits_after_cpu_model_mapping_before_device_allocation(
+    tmp_path, monkeypatch
+):
+    import ling_phase1
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    _install_fixture(monkeypatch, context)
+    events: list[str] = []
+    original_build = ling_phase1._build_initialized_student
+    original_publish = ling_phase1.publish_launch_bundle_atomic
+
+    def build(config, device):
+        events.append(f"student:{device}")
+        return original_build(config, device)
+
+    def publish(*args, **kwargs):
+        events.append("launch")
+        return original_publish(*args, **kwargs)
+
+    def require_device():
+        events.append("device")
+        return torch.device("cpu")
+
+    monkeypatch.setattr(ling_phase1, "_build_initialized_student", build)
+    monkeypatch.setattr(ling_phase1, "publish_launch_bundle_atomic", publish)
+    monkeypatch.setattr(ling_phase1, "_require_cuda_device", require_device)
+
+    run_phase1(context, resume=None, launch=_launch(context))
+
+    assert events[:3] == ["student:None", "launch", "device"]
+    assert len(_Teacher.instances) == 1
+
+
+def test_launch_manifest_failure_never_enters_device_or_teacher(
+    tmp_path, monkeypatch
+):
+    import ling_phase1
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    _install_fixture(monkeypatch, context)
+    device_calls = 0
+
+    def fail_publish(*args, **kwargs):
+        del args, kwargs
+        raise RuntimeError("run manifest fsync failed")
+
+    def require_device():
+        nonlocal device_calls
+        device_calls += 1
+        return torch.device("cpu")
+
+    monkeypatch.setattr(ling_phase1, "publish_launch_bundle_atomic", fail_publish)
+    monkeypatch.setattr(ling_phase1, "_require_cuda_device", require_device)
+
+    with pytest.raises(RuntimeError, match="manifest fsync failed"):
+        run_phase1(context, resume=None, launch=_launch(context))
+
+    assert context.run_dir.is_dir()
+    assert device_calls == 0
     assert _Teacher.instances == []
 
 
@@ -746,7 +1146,7 @@ def test_production_result_keeps_only_constant_space_row_counters(tmp_path, monk
 
     context = _context(tmp_path)
     _install_fixture(monkeypatch, context, trace_rows=False)
-    result = run_phase1(context, resume=None)
+    result = run_phase1(context, resume=None, launch=_launch(context))
     assert result.row_counts_by_epoch == {0: 1, 1: 1}
     assert result.last_rows_by_epoch == {0: 0, 1: 0}
     assert result.test_rows_by_epoch is None
@@ -792,7 +1192,7 @@ def test_mid_epoch_resume_starts_at_exact_next_row(tmp_path, monkeypatch):
 
     monkeypatch.setattr(_Teacher, "collect", fail_after_first_boundary)
     with pytest.raises(RuntimeError, match="injected mid-epoch crash"):
-        run_phase1(context, resume=None)
+        run_phase1(context, resume=None, launch=_launch(context))
     checkpoint = torch.load(
         context.run_dir / "rolling.pt", map_location="cpu", weights_only=False
     )

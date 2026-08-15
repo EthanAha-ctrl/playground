@@ -349,12 +349,14 @@ ling_data.py
 ling_targets.py
 ling_loss.py
 ling_checkpoint.py
+ling_launch.py
 ling_phase1.py
 ling_phase2.py
 ling_phase3.py
 train_ling_student.py
 evaluate_ling_student.py
 run_ling_student_oob.py
+observe_ling_phase1_launch.py
 install_ling_runtime.py
 ```
 
@@ -373,8 +375,18 @@ report publication。共享 module 不读取环境变量来改变 contract。
 - eval、TensorBoard、JSONL 或 filesystem publication failure；
 - test collection error、skip、compatibility path 或 silent retry。
 
-Material artifacts 采用 temporary file、flush/fsync 和 atomic rename。Fresh run 默认拒绝已有 output
+可变 rolling checkpoint 采用 temporary file、flush/fsync 和 atomic rename；immutable final artifacts
+采用 fsynced temporary + exclusive hard-link publication，任何 racing destination 都 fatal。Fresh run 默认拒绝已有 output
 directory；resume 必须显式提供并完成全部 provenance checks。
+
+Fresh Phase 1 launch bundle 使用 manifest-last 逻辑事务。CPU student weight mapping、runtime、
+official tokenizer、100 prompts、sampled corpus 和 output freshness 全部验证后，trainer exclusive
+创建 run directory，先原子发布 `resolved_config.json`，最后原子发布 `run_manifest.json` 作为
+commit marker。Manifest self digest 绑定 trainer PID、`/proc/<pid>/stat` start ticks、argv、Python
+executable、source config path/hash、resolved-config raw hash、run directory，以及包含 sample definition、
+sample result 和 tokenizer hashes 的 run provenance digest。
+两文件、任一 temporary、symlink、digest 或 process identity 不一致都必须 fatal；不自动清理 partial
+launch directory。Bundle commit 与复验发生在 CUDA student allocation 和 teacher construction 前。
 
 ## 13. Verification
 
@@ -408,9 +420,13 @@ Test suite 必须完整收集且无 error、skip 或 xfail。真实 CUDA/runtime
 
 1. persistent session 存活；
 2. trainer process 存活；
-3. run manifest 与 resolved config 已原子发布；
+3. run manifest 与 resolved config 已原子发布，并验证 PID/start ticks、config 和 provenance binding；
 4. 第一条 training metric 已写入 JSONL；
 5. TensorBoard event file 已出现；
 6. GPU 显存与 target pipeline 已开始工作。
 
 任一条件失败均报告 fatal launch failure，不留下“已启动”的成功结论。
+
+`observe_ling_phase1_launch.py` 在 bounded loop 中执行这六项联合验证，成功后 exclusive 发布
+`launch-observation.json`；tmux death、PID/start ticks/executable/cmdline drift、artifact/metric/TensorBoard
+损坏、`nvidia-smi` error 或 timeout 全部直接失败。

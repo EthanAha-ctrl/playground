@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 from dataclasses import FrozenInstanceError, fields, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -40,6 +42,8 @@ TEACHER_METADATA_FILES = (
 TEACHER_SHARDS = tuple(
     f"model-{index:05d}-of-00032.safetensors" for index in range(32)
 )
+TEACHER_REVISION = "94219734724fb6be94c2d5574333b499cf8cb632"
+TOKENIZER_REVISION = TEACHER_REVISION
 CUDA_RPM_SHA256 = {
     "cccl-13-3-13.3.3.4.1-1.x86_64.rpm": "0df9394fb732843df3591da2ff5dd63f2a55ebc2894166d01d6be06c5ccfb362",
     "cuda-compiler-13-3-13.3.1-1.x86_64.rpm": "1be93af1bbb6f21bc276ba7c559e9036fd5eeb302742c9684cf67cf01e776407",
@@ -92,7 +96,30 @@ def _teacher_fixture(tmp_path: Path) -> Path:
         json.dumps(index_payload, sort_keys=True),
         encoding="utf-8",
     )
+    download = teacher / ".cache" / "huggingface" / "download"
+    download.mkdir(parents=True)
+    for name in (*TEACHER_METADATA_FILES, *TEACHER_SHARDS):
+        data = (teacher / name).read_bytes()
+        if name in TEACHER_SHARDS:
+            object_id = hashlib.sha256(data).hexdigest()
+        else:
+            object_id = hashlib.sha1(
+                b"blob " + str(len(data)).encode("ascii") + b"\0" + data,
+                usedforsecurity=False,
+            ).hexdigest()
+        (download / f"{name}.metadata").write_text(
+            f"{TEACHER_REVISION}\n{object_id}\n0\n",
+            encoding="utf-8",
+        )
     return teacher
+
+
+def _build_teacher_inventory(teacher: Path) -> TeacherArtifactInventory:
+    return build_teacher_artifact_inventory(
+        teacher,
+        teacher_revision=TEACHER_REVISION,
+        tokenizer_revision=TOKENIZER_REVISION,
+    )
 
 
 def _config_with_teacher_path(teacher: Path):
@@ -105,7 +132,7 @@ def test_teacher_inventory_binds_complete_deterministic_file_set(
 ) -> None:
     teacher = _teacher_fixture(tmp_path)
 
-    inventory = build_teacher_artifact_inventory(teacher)
+    inventory = _build_teacher_inventory(teacher)
 
     assert isinstance(inventory, TeacherArtifactInventory)
     assert tuple(record.path for record in inventory.files) == tuple(
@@ -124,7 +151,7 @@ def test_teacher_inventory_accepts_the_real_root_cache_directory() -> None:
     teacher = Path("/mnt/s8t/lm_studio/models/Ling-3.0-tiny-fp8")
     assert (teacher / ".cache").is_dir()
 
-    inventory = build_teacher_artifact_inventory(teacher)
+    inventory = _build_teacher_inventory(teacher)
 
     assert tuple(record.path for record in inventory.files) == tuple(
         sorted((*TEACHER_METADATA_FILES, *TEACHER_SHARDS))
@@ -138,6 +165,7 @@ def test_teacher_inventory_rejects_an_unsafe_root_cache_entry(
     cache_kind: str,
 ) -> None:
     teacher = _teacher_fixture(tmp_path)
+    shutil.rmtree(teacher / ".cache")
     if cache_kind == "file":
         (teacher / ".cache").write_bytes(b"unsafe")
     elif cache_kind == "symlink":
@@ -146,7 +174,7 @@ def test_teacher_inventory_rejects_an_unsafe_root_cache_entry(
         raise AssertionError(f"unknown cache kind: {cache_kind}")
 
     with pytest.raises(RuntimeError, match="teacher artifact.*cache"):
-        build_teacher_artifact_inventory(teacher)
+        _build_teacher_inventory(teacher)
 
 
 @pytest.mark.parametrize("drift", ("missing", "extra", "index"))
@@ -171,22 +199,116 @@ def test_teacher_inventory_rejects_missing_extra_and_index_shard_drift(
         raise AssertionError(f"unknown drift: {drift}")
 
     with pytest.raises(RuntimeError, match="teacher artifact|shard"):
-        build_teacher_artifact_inventory(teacher)
+        _build_teacher_inventory(teacher)
 
 
-def test_build_provenance_changes_after_single_teacher_artifact_byte(
+def test_teacher_inventory_rejects_teacher_tokenizer_revision_disagreement(
+    tmp_path: Path,
+) -> None:
+    teacher = _teacher_fixture(tmp_path)
+
+    with pytest.raises(RuntimeError, match="teacher/tokenizer revision mismatch"):
+        build_teacher_artifact_inventory(
+            teacher,
+            teacher_revision=TEACHER_REVISION,
+            tokenizer_revision="1" * 40,
+        )
+
+
+@pytest.mark.parametrize(
+    "drift",
+    ("missing", "extra", "revision", "git_object", "lfs_object"),
+)
+def test_teacher_inventory_rejects_download_metadata_drift(
+    tmp_path: Path,
+    drift: str,
+) -> None:
+    teacher = _teacher_fixture(tmp_path)
+    download = teacher / ".cache" / "huggingface" / "download"
+    if drift == "missing":
+        (download / "config.json.metadata").unlink()
+    elif drift == "extra":
+        (download / "unexpected.bin.metadata").write_text(
+            f"{TEACHER_REVISION}\n{'0' * 64}\n0\n",
+            encoding="utf-8",
+        )
+    elif drift == "revision":
+        metadata_path = download / "config.json.metadata"
+        lines = metadata_path.read_text(encoding="utf-8").splitlines()
+        metadata_path.write_text(
+            "\n".join(("1" * 40, *lines[1:])) + "\n",
+            encoding="utf-8",
+        )
+    elif drift == "git_object":
+        metadata_path = download / "config.json.metadata"
+        lines = metadata_path.read_text(encoding="utf-8").splitlines()
+        metadata_path.write_text(
+            "\n".join((lines[0], "0" * 40, *lines[2:])) + "\n",
+            encoding="utf-8",
+        )
+    elif drift == "lfs_object":
+        metadata_path = download / f"{TEACHER_SHARDS[0]}.metadata"
+        lines = metadata_path.read_text(encoding="utf-8").splitlines()
+        metadata_path.write_text(
+            "\n".join((lines[0], "0" * 64, *lines[2:])) + "\n",
+            encoding="utf-8",
+        )
+    else:
+        raise AssertionError(f"unknown metadata drift: {drift}")
+
+    with pytest.raises(RuntimeError, match="teacher artifact metadata"):
+        _build_teacher_inventory(teacher)
+
+
+@pytest.mark.parametrize("unsafe_kind", ("symlink", "directory", "hardlink"))
+def test_teacher_inventory_rejects_unsafe_download_metadata_file(
+    tmp_path: Path,
+    unsafe_kind: str,
+) -> None:
+    teacher = _teacher_fixture(tmp_path)
+    metadata_path = (
+        teacher / ".cache" / "huggingface" / "download" / "config.json.metadata"
+    )
+    if unsafe_kind == "symlink":
+        metadata_path.unlink()
+        metadata_path.symlink_to("tokenizer.json.metadata")
+    elif unsafe_kind == "directory":
+        metadata_path.unlink()
+        metadata_path.mkdir()
+    elif unsafe_kind == "hardlink":
+        os.link(metadata_path, tmp_path / "metadata-hardlink-alias")
+    else:
+        raise AssertionError(f"unknown unsafe metadata kind: {unsafe_kind}")
+
+    with pytest.raises(RuntimeError, match="teacher artifact metadata.*unsafe"):
+        _build_teacher_inventory(teacher)
+
+
+def test_teacher_inventory_rejects_symlinked_download_cache_ancestor(
+    tmp_path: Path,
+) -> None:
+    teacher = _teacher_fixture(tmp_path)
+    huggingface = teacher / ".cache" / "huggingface"
+    external = tmp_path / "external-huggingface-cache"
+    huggingface.rename(external)
+    huggingface.symlink_to(external, target_is_directory=True)
+
+    with pytest.raises(RuntimeError, match="teacher artifact metadata cache.*unsafe"):
+        _build_teacher_inventory(teacher)
+
+
+def test_build_provenance_rejects_single_teacher_artifact_byte_drift(
     tmp_path: Path,
 ) -> None:
     teacher = _teacher_fixture(tmp_path)
     cfg = _config_with_teacher_path(teacher)
-    before = build_provenance(cfg)
+    build_provenance(cfg)
 
     tokenizer = teacher / "tokenizer.json"
     tokenizer.write_bytes(tokenizer.read_bytes() + b" ")
-    after = build_provenance(cfg)
 
-    assert before.digest != after.digest
-    assert before.payload["teacher_artifacts"] != after.payload["teacher_artifacts"]
+    with pytest.raises(RuntimeError, match="metadata object identity drift"):
+        build_provenance(cfg)
 
 
 def test_provenance_rejects_a_well_formed_but_forged_digest() -> None:

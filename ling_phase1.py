@@ -29,8 +29,8 @@ from ling_checkpoint import (
     TokenWeightedAccumulator,
     coalesce_boundaries,
     create_fresh_run_dir_exclusive,
+    ensure_checkpoint_exclusive,
     load_checkpoint_strict,
-    save_checkpoint_atomic,
 )
 from ling_contract import (
     LingConfig,
@@ -42,7 +42,9 @@ from ling_contract import (
 )
 from ling_data import (
     CorpusEstimate,
+    EOG_TOKEN_ID,
     PhysicalBatch,
+    VOCAB_SIZE,
     estimate_epoch_tokens,
     iter_phase1_batches,
     reconcile_phase1_deferred_artifacts,
@@ -50,6 +52,11 @@ from ling_data import (
     write_deferred_manifest_atomic,
 )
 from ling_loss import AlignmentReport, TeacherTargets, alignment_loss
+from ling_launch import (
+    LaunchInvocation,
+    publish_launch_bundle_atomic,
+    verify_launch_bundle,
+)
 from ling_student import (
     IndexedSafetensorReader,
     LingStudent,
@@ -68,6 +75,7 @@ TRAINING_METRICS_NAME = "metrics.jsonl"
 PHASE1_EPOCH0_CHECKPOINT_NAME = "phase1-epoch-0.pt"
 PHASE1_COMPLETE_CHECKPOINT_NAME = "phase1-complete.pt"
 PHASE1_OOB_NAME = "phase1-oob.json"
+PHASE1_OOB_MAX_NEW_TOKENS = 256
 _ENVIRONMENT = {
     "FLA_FLASH_KDA": "0",
     "FLA_TILELANG": "0",
@@ -215,13 +223,35 @@ def _corpus_estimate_from_checkpoint(payload: Mapping[str, object]) -> CorpusEst
 
 
 def _sha256_file(path: Path) -> str:
+    path = Path(path)
     digest = hashlib.sha256()
+    descriptor: int | None = None
     try:
-        with path.open("rb") as handle:
+        descriptor = os.open(
+            path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise RuntimeError(f"hash input is unsafe: {path}")
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = None
             for chunk in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(chunk)
+            after = os.fstat(handle.fileno())
+        current = os.lstat(path)
+        if (
+            (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+            or (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino)
+            or not stat.S_ISREG(current.st_mode)
+            or current.st_nlink != 1
+        ):
+            raise RuntimeError(f"hash input changed while reading: {path}")
     except OSError as error:
-        raise RuntimeError(f"failed hashing persisted census input {path}: {error}") from error
+        raise RuntimeError(f"failed hashing file {path}: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
     return digest.hexdigest()
 
 
@@ -346,15 +376,18 @@ def _require_cuda_device() -> torch.device:
     return device
 
 
-def _build_initialized_student(config: LingConfig, device: torch.device) -> LingStudent:
+def _build_initialized_student(
+    config: LingConfig, device: torch.device | None
+) -> LingStudent:
     validate_training_backends()
     student = LingStudent()
     reader = IndexedSafetensorReader(config.teacher.path)
     report = load_student_weights(student, reader)
     if report.loaded_destination_count <= 0:
         raise RuntimeError("Phase 1 student initialization loaded no parameters")
-    student.to(device)
-    student.train()
+    if device is not None:
+        student.to(device)
+        student.train()
     return student
 
 
@@ -687,7 +720,12 @@ def _validate_optimizer_moments(
     parameters: Sequence[Tensor],
     *,
     require_initialized: bool,
+    expected_steps: int | None = None,
 ) -> None:
+    if expected_steps is not None and (
+        type(expected_steps) is not int or expected_steps < 0
+    ):
+        raise ValueError("Phase 1 expected optimizer steps must be a nonnegative integer")
     finite_tensors: list[tuple[str, Tensor]] = []
     step_values: list[int] = []
     optimizer_state = optimizer.state
@@ -731,6 +769,12 @@ def _validate_optimizer_moments(
         step_values.append(int(step_value))
     if step_values and len(set(step_values)) != 1:
         raise RuntimeError("Phase 1 composite AdamW child step counts diverged")
+    actual_steps = 0 if not step_values else step_values[0]
+    if expected_steps is not None and actual_steps != expected_steps:
+        raise RuntimeError(
+            "Phase 1 optimizer/cursor step drift: expected "
+            f"{expected_steps}, got {actual_steps}"
+        )
     cuda_devices: set[torch.device] = set()
     try:
         for label, tensor in finite_tensors:
@@ -1010,10 +1054,127 @@ def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        os.link(temporary, path, follow_symlinks=False)
+        _fsync_directory(path.parent)
+        os.unlink(temporary)
         _fsync_directory(path.parent)
     except OSError as error:
         raise RuntimeError(f"failed publishing Phase 1 JSON artifact {path}: {error}") from error
+
+
+def _validate_phase1_oob_report(
+    payload: object,
+    prompts: Sequence[EvalPrompt],
+    provenance: Provenance,
+    tokenizer: Any,
+    complete_checkpoint_sha256: str,
+    max_context: int,
+) -> None:
+    if isinstance(max_context, bool) or not isinstance(max_context, int) or max_context <= 0:
+        raise ValueError("Phase 1 OOB max context must be a positive integer")
+    expected_keys = {
+        "schema_version",
+        "status",
+        "provenance_digest",
+        "complete_checkpoint_sha256",
+        "max_new_tokens",
+        "prompt_count",
+        "prompts",
+    }
+    prompt_values = tuple(prompts)
+    if not isinstance(payload, dict) or set(payload) != expected_keys:
+        raise RuntimeError("Phase 1 OOB report top-level schema drift")
+    if (
+        type(payload["schema_version"]) is not int
+        or payload["schema_version"] != 1
+        or payload["status"] != "complete"
+        or payload["provenance_digest"] != provenance.digest
+        or payload["complete_checkpoint_sha256"] != complete_checkpoint_sha256
+        or type(payload["max_new_tokens"]) is not int
+        or payload["max_new_tokens"] != PHASE1_OOB_MAX_NEW_TOKENS
+        or type(payload["prompt_count"]) is not int
+        or payload["prompt_count"] != len(prompt_values)
+        or not isinstance(payload["prompts"], list)
+        or len(payload["prompts"]) != len(prompt_values)
+    ):
+        raise RuntimeError("Phase 1 OOB report identity drift")
+    decode = getattr(tokenizer, "decode", None)
+    if not callable(decode):
+        raise TypeError("Phase 1 OOB tokenizer has no callable decode")
+    record_keys = {
+        "prompt_id",
+        "prompt_token_ids",
+        "generated_token_ids",
+        "text",
+        "stop_reason",
+        "elapsed_seconds",
+    }
+    for index, (record, prompt) in enumerate(
+        zip(payload["prompts"], prompt_values, strict=True)
+    ):
+        if not isinstance(record, dict) or set(record) != record_keys:
+            raise RuntimeError(f"Phase 1 OOB record {index} schema drift")
+        generated = record["generated_token_ids"]
+        if record["prompt_id"] != prompt.prompt_id:
+            raise RuntimeError(f"Phase 1 OOB record {index} prompt identity drift")
+        if (
+            not isinstance(record["prompt_token_ids"], list)
+            or tuple(record["prompt_token_ids"]) != tuple(prompt.token_ids)
+            or any(type(token) is not int for token in record["prompt_token_ids"])
+        ):
+            raise RuntimeError(f"Phase 1 OOB record {index} prompt token identity drift")
+        if (
+            not isinstance(generated, list)
+            or not generated
+            or len(generated) > PHASE1_OOB_MAX_NEW_TOKENS
+            or any(
+                type(token) is not int or not 0 <= token < VOCAB_SIZE
+                for token in generated
+            )
+        ):
+            raise RuntimeError(f"Phase 1 OOB record {index} generated tokens are invalid")
+        if not isinstance(record["text"], str):
+            raise RuntimeError(f"Phase 1 OOB record {index} text is invalid")
+        try:
+            decoded = decode(generated, skip_special_tokens=True)
+        except Exception as error:
+            raise RuntimeError(
+                f"Phase 1 OOB record {index} decode verification failed: {error}"
+            ) from error
+        if not isinstance(decoded, str) or decoded != record["text"]:
+            raise RuntimeError(f"Phase 1 OOB record {index} decoded text drift")
+        elapsed = record["elapsed_seconds"]
+        if (
+            isinstance(elapsed, bool)
+            or not isinstance(elapsed, (int, float))
+            or not math.isfinite(float(elapsed))
+            or float(elapsed) <= 0
+        ):
+            raise RuntimeError(f"Phase 1 OOB record {index} elapsed time is invalid")
+        stop_reason = record["stop_reason"]
+        if stop_reason not in {"eog", "max_new_tokens", "context_exhausted"}:
+            raise RuntimeError(f"Phase 1 OOB record {index} stop reason is invalid")
+        if stop_reason == "eog" and (
+            generated[-1] != EOG_TOKEN_ID or EOG_TOKEN_ID in generated[:-1]
+        ):
+            raise RuntimeError(f"Phase 1 OOB record {index} EOG invariant drift")
+        if stop_reason != "eog" and EOG_TOKEN_ID in generated:
+            raise RuntimeError(f"Phase 1 OOB record {index} non-EOG invariant drift")
+        if (
+            stop_reason == "max_new_tokens"
+            and len(generated) != PHASE1_OOB_MAX_NEW_TOKENS
+        ):
+            raise RuntimeError(f"Phase 1 OOB record {index} token-cap invariant drift")
+        if (
+            stop_reason == "context_exhausted"
+            and (
+                len(generated) >= PHASE1_OOB_MAX_NEW_TOKENS
+                or len(record["prompt_token_ids"]) + len(generated) != max_context
+            )
+        ):
+            raise RuntimeError(
+                f"Phase 1 OOB record {index} context stop invariant drift"
+            )
 
 
 def _run_phase1_oob(
@@ -1022,7 +1183,11 @@ def _run_phase1_oob(
     prompts: Sequence[EvalPrompt],
     destination: Path,
     provenance: Provenance,
+    *,
+    complete_checkpoint: Path,
+    max_context: int,
 ) -> Path:
+    complete_checkpoint_sha256 = _sha256_file(complete_checkpoint)
     if destination.exists() or destination.is_symlink():
         if destination.is_symlink() or not destination.is_file():
             raise RuntimeError(f"Phase 1 OOB report path is unsafe: {destination}")
@@ -1030,40 +1195,55 @@ def _run_phase1_oob(
             existing = json.loads(destination.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise RuntimeError(f"failed verifying existing Phase 1 OOB report: {error}") from error
-        if (
-            not isinstance(existing, dict)
-            or existing.get("status") != "complete"
-            or existing.get("provenance_digest") != provenance.digest
-            or existing.get("prompt_count") != len(prompts)
-        ):
-            raise RuntimeError("existing Phase 1 OOB report schema/provenance drift")
+        _validate_phase1_oob_report(
+            existing,
+            prompts,
+            provenance,
+            tokenizer,
+            complete_checkpoint_sha256,
+            max_context,
+        )
         return destination
     records: list[dict[str, object]] = []
     for prompt in prompts:
         started = time.perf_counter()
-        result = generate_one(student, tokenizer, prompt.messages, max_new_tokens=256)
+        result = generate_one(
+            student,
+            tokenizer,
+            prompt.messages,
+            max_new_tokens=PHASE1_OOB_MAX_NEW_TOKENS,
+        )
         elapsed = time.perf_counter() - started
-        if not math.isfinite(elapsed) or elapsed < 0:
+        if not math.isfinite(elapsed) or elapsed <= 0:
             raise RuntimeError("Phase 1 OOB elapsed time is invalid")
         records.append(
             {
                 "prompt_id": prompt.prompt_id,
-                "prompt_token_ids": list(result.prompt_token_ids),
-                "generated_token_ids": list(result.generated_token_ids),
+                "prompt_token_ids": list(result.prompt_ids),
+                "generated_token_ids": list(result.generated_ids),
                 "text": result.text,
                 "stop_reason": result.stop_reason,
                 "elapsed_seconds": elapsed,
             }
         )
-    _write_json_atomic(
-        destination,
-        {
-            "status": "complete",
-            "provenance_digest": provenance.digest,
-            "prompt_count": len(prompts),
-            "prompts": records,
-        },
+    payload = {
+        "schema_version": 1,
+        "status": "complete",
+        "provenance_digest": provenance.digest,
+        "complete_checkpoint_sha256": complete_checkpoint_sha256,
+        "max_new_tokens": PHASE1_OOB_MAX_NEW_TOKENS,
+        "prompt_count": len(prompts),
+        "prompts": records,
+    }
+    _validate_phase1_oob_report(
+        payload,
+        prompts,
+        provenance,
+        tokenizer,
+        complete_checkpoint_sha256,
+        max_context,
     )
+    _write_json_atomic(destination, payload)
     return destination
 
 
@@ -1083,7 +1263,12 @@ def _new_test_row_trace() -> dict[int, list[int]] | None:
     return None
 
 
-def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Result:
+def run_phase1(
+    context: RunContext,
+    *,
+    resume: Path | None = None,
+    launch: LaunchInvocation | None = None,
+) -> Phase1Result:
     """Run or strictly resume both complete Phase-1 JSONL epochs."""
 
     validate_phase1_environment()
@@ -1101,9 +1286,13 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
 
     checkpoint: CheckpointState | None = None
     if resume is None:
+        if not isinstance(launch, LaunchInvocation):
+            raise TypeError("fresh Phase 1 requires an explicit LaunchInvocation")
         if run_dir.exists() or run_dir.is_symlink():
             raise FileExistsError(f"fresh Phase 1 run directory already exists: {run_dir}")
     else:
+        if launch is not None:
+            raise RuntimeError("Phase 1 resume must preserve the initial launch bundle")
         resume_path = Path(resume).absolute()
         if resume_path != rolling_checkpoint:
             raise RuntimeError(
@@ -1132,6 +1321,9 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
         )
         if estimate.estimated_epoch_eligible_tokens <= 0:
             raise RuntimeError("Phase 1 sample estimated zero eligible short tokens")
+        verify_persisted_census(
+            context.config.paths.structured_corpus, tokenizer, estimate
+        )
         scheduler = TokenCosineScheduler(
             estimate.estimated_epoch_eligible_tokens,
             context.config.schedule.warmup_fraction,
@@ -1140,7 +1332,19 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
         )
         cursor = TrainingCursor("phase1", 0, -1, -1, 0, 0, 0)
         elapsed_base = 0.0
+        student = _build_initialized_student(context.config, None)
+        if run_dir.exists() or run_dir.is_symlink():
+            raise FileExistsError(
+                f"fresh Phase 1 run directory appeared during preflight: {run_dir}"
+            )
         create_fresh_run_dir_exclusive(run_dir)
+        publish_launch_bundle_atomic(
+            run_dir,
+            context.config,
+            context.provenance,
+            launch,
+            corpus_estimate=_corpus_estimate_payload(estimate),
+        )
         write_deferred_manifest_atomic(deferred_manifest, (), context.provenance)
     else:
         estimate = _corpus_estimate_from_checkpoint(checkpoint.corpus_estimate)
@@ -1166,6 +1370,14 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
         )
         verify_deferred_manifest(deferred_manifest, context.provenance)
         elapsed_base = checkpoint.elapsed_seconds
+        student = _build_initialized_student(context.config, None)
+        verify_launch_bundle(
+            run_dir,
+            expected_config=context.config,
+            expected_provenance=context.provenance,
+            expected_corpus_estimate=_corpus_estimate_payload(estimate),
+            require_live_process=False,
+        )
     if scheduler.last_tokens != cursor.global_eligible_tokens:
         raise RuntimeError("Phase 1 scheduler/cursor token drift")
     if cursor.phase_eligible_tokens != cursor.global_eligible_tokens:
@@ -1183,7 +1395,8 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
         _require_no_symlink_ancestors(path, label)
 
     device = _require_cuda_device()
-    student = _build_initialized_student(context.config, device)
+    student.to(device)
+    student.train()
     parameters = _trainable_parameters(student)
     optimizer = _build_optimizer(context.config, parameters)
     if checkpoint is None:
@@ -1195,7 +1408,10 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
         except Exception as error:
             raise RuntimeError(f"failed restoring Phase 1 training state: {error}") from error
         _validate_optimizer_moments(
-            optimizer, parameters, require_initialized=cursor.optimizer_steps > 0
+            optimizer,
+            parameters,
+            require_initialized=cursor.optimizer_steps > 0,
+            expected_steps=cursor.optimizer_steps,
         )
         _restore_rng_states(checkpoint.rng_states)
 
@@ -1241,12 +1457,21 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
             tensorboard_purge_step=boundary.global_tokens,
             publication_boundary=boundary,
         )
-        kinds = set(boundary.kind.split("+"))
-        if "epoch" in kinds and cursor.epoch_index == 1:
-            save_checkpoint_atomic(state, run_dir / PHASE1_EPOCH0_CHECKPOINT_NAME)
-        if "phase_complete" in kinds:
-            save_checkpoint_atomic(state, run_dir / PHASE1_COMPLETE_CHECKPOINT_NAME)
         return state
+
+    def ensure_immutable_boundary(state: CheckpointState) -> None:
+        boundary = state.publication_boundary
+        if boundary is None:
+            raise RuntimeError("Phase 1 immutable checkpoint lacks publication boundary")
+        kinds = set(boundary.kind.split("+"))
+        if "epoch" in kinds and state.cursor.epoch_index == 1:
+            ensure_checkpoint_exclusive(
+                state, run_dir / PHASE1_EPOCH0_CHECKPOINT_NAME
+            )
+        if "phase_complete" in kinds:
+            ensure_checkpoint_exclusive(
+                state, run_dir / PHASE1_COMPLETE_CHECKPOINT_NAME
+            )
 
     periodic = PublicationCoordinator(
         run_dir=run_dir,
@@ -1264,6 +1489,7 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
             boundary,
             lambda ignored: _evaluate_live(student, eval_prompts, teacher),
             pending_gradients=0,
+            after_checkpoint=ensure_immutable_boundary,
         )
         publications.append(Phase1Publication(boundary, 0))
 
@@ -1293,6 +1519,9 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
     try:
         with LingTeacher(context.config) as teacher:
             if resume is not None:
+                if checkpoint is None:
+                    raise RuntimeError("Phase 1 resume checkpoint disappeared")
+                ensure_immutable_boundary(checkpoint)
                 periodic.reconcile_and_repair(
                     lambda ignored: _evaluate_live(student, eval_prompts, teacher)
                 )
@@ -1406,6 +1635,9 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
                             del output
                         del batch
 
+                verify_persisted_census(
+                    context.config.paths.structured_corpus, tokenizer, estimate
+                )
                 if accumulation.valid_positions:
                     before_step_tokens = cursor.global_eligible_tokens
                     optimizer_step(force=True, physical_row=last_processed_row)
@@ -1470,6 +1702,8 @@ def run_phase1(context: RunContext, *, resume: Path | None = None) -> Phase1Resu
         eval_prompts,
         run_dir / PHASE1_OOB_NAME,
         context.provenance,
+        complete_checkpoint=complete_checkpoint,
+        max_context=context.config.student.max_context,
     )
     _audit_no_phase1_parquet(run_dir)
     return Phase1Result(

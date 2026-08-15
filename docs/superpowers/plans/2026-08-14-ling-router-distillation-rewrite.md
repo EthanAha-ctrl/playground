@@ -891,18 +891,18 @@ Force the final optimizer boundary, save an immutable Phase3 complete checkpoint
 
 - [ ] **Step 3: Run source and artifact audits**
 
-    Run: rg -n "project01|gemma4|llama_cpp|ScaledFP8Tensor|teacher_layer_" --glob '*.py' --glob '*.json' --glob '*.toml' .
-    Expected: no production/test/config matches. Historical canonical spec references are allowed only when the audit command explicitly excludes docs.
+    Run: rg -n "project01|gemma4|llama_cpp|ScaledFP8Tensor|teacher_layer_" ling_*.py train_ling_student.py observe_ling_phase1_launch.py configs
+    Expected: no production/config matches. Negative repository-boundary tests and historical canonical spec references are intentionally outside this command.
 
     Run: .venv/bin/python -m pytest -q
     Expected: PASS, zero skips/xfails.
 
 - [ ] **Step 4: Run all real runtime/CUDA gates**
 
-    Run: VLLM_USE_V2_MODEL_RUNNER=0 VLLM_USE_FLASHINFER_SAMPLER=0 FLA_FLASH_KDA=0 .venv/bin/python smoke_vllm_ling_teacher_taps.py
+    Run: VLLM_USE_V2_MODEL_RUNNER=0 VLLM_USE_FLASHINFER_SAMPLER=0 FLA_FLASH_KDA=0 FLA_TILELANG=0 FLA_CONV_BACKEND=triton CUDA_HOME=/mnt/s8t/scratch-up-llm/playground/cache/toolchains/cuda-13.3.73/usr/local/cuda-13.3 /mnt/s8t/scratch-up-llm/playground/.venv/bin/python smoke_vllm_ling_teacher_taps.py
     Expected: PASS.
 
-    Run: FLA_FLASH_KDA=0 .venv/bin/python -m pytest tests/integration_ling_student_cuda.py tests/integration_ling_teacher_cuda.py tests/integration_ling_phase1_cuda.py -q
+    Run: VLLM_USE_V2_MODEL_RUNNER=0 VLLM_USE_FLASHINFER_SAMPLER=0 FLA_FLASH_KDA=0 FLA_TILELANG=0 FLA_CONV_BACKEND=triton CUDA_HOME=/mnt/s8t/scratch-up-llm/playground/cache/toolchains/cuda-13.3.73/usr/local/cuda-13.3 /mnt/s8t/scratch-up-llm/playground/.venv/bin/python -m pytest tests/integration_ling_student_cuda.py tests/integration_ling_teacher_cuda.py tests/integration_ling_phase1_cuda.py -q
     Expected: PASS, no fallback backend, finite gradients, successful checkpoint/resume, and combined peak memory below the configured hard ceiling.
 
 - [ ] **Step 5: Run independent final specification and quality review**
@@ -916,12 +916,17 @@ Require /mnt/s8t/scratch-up-llm/playground/runs/ling-router-distill to be absent
 - [ ] **Step 7: Launch Phase 1 in the fixed persistent session**
 
     tmux new-session -d -s ling-router-phase1 \
-      "cd /mnt/s8t/scratch-up-llm/playground && \
-       VLLM_USE_V2_MODEL_RUNNER=0 VLLM_USE_FLASHINFER_SAMPLER=0 FLA_FLASH_KDA=0 \
-       .venv/bin/python train_ling_student.py \
+      "cd /mnt/s8t/scratch-up-llm/playground/.worktrees/codex-ling-router-rewrite && exec env \
+       VLLM_USE_V2_MODEL_RUNNER=0 VLLM_USE_FLASHINFER_SAMPLER=0 \
+       FLA_FLASH_KDA=0 FLA_TILELANG=0 FLA_CONV_BACKEND=triton \
+       CUDA_HOME=/mnt/s8t/scratch-up-llm/playground/cache/toolchains/cuda-13.3.73/usr/local/cuda-13.3 \
+       CC=/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1/usr/bin/gcc-15 \
+       CXX=/mnt/s8t/scratch-up-llm/playground/cache/toolchains/gcc15-15.3.1/usr/bin/g++-15 \
+       /mnt/s8t/scratch-up-llm/playground/.venv/bin/python -u train_ling_student.py \
        --stage phase1 \
        --config configs/ling_router_distillation.json \
-       --output runs/ling-router-distill"
+       --output /mnt/s8t/scratch-up-llm/playground/runs/ling-router-distill \
+       > /mnt/s8t/scratch-up-llm/playground/runs/ling-router-phase1.log 2>&1"
 
 If the work executes in an isolated worktree, replace the cd path with that worktree’s absolute path and keep the formal output path fixed.
 

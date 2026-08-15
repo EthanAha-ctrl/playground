@@ -174,6 +174,32 @@ def test_publication_order_and_eval_recovery(tmp_path: Path) -> None:
     ]
 
 
+def test_immutable_hook_runs_after_durable_rolling_and_before_eval(tmp_path: Path) -> None:
+    provenance = _provenance()
+    boundary = Boundary("epoch", 123, 4)
+    events: list[str] = []
+    coordinator = _coordinator(
+        tmp_path, events, RecordingWriterFactory(events), provenance
+    )
+
+    def immutable(state: CheckpointState) -> None:
+        assert load_checkpoint_strict(tmp_path / "rolling.pt", provenance).cursor == state.cursor
+        events.append("immutable")
+
+    def evaluate(_: Boundary) -> dict[str, float]:
+        events.append("eval")
+        return {"eval/final_mse": 1.0}
+
+    coordinator.publish(
+        boundary,
+        evaluate,
+        pending_gradients=0,
+        after_checkpoint=immutable,
+    )
+
+    assert events == ["checkpoint", "immutable", "eval", "tensorboard", "jsonl"]
+
+
 def test_same_boundary_is_idempotent_forward_boundary_rolls_and_regression_is_fatal(
     tmp_path: Path,
 ) -> None:

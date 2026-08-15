@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 import torch
 
+import ling_checkpoint
+
 from ling_checkpoint import (
     Boundary,
     CheckpointState,
@@ -194,6 +196,86 @@ def test_checkpoint_roundtrip_is_atomic_and_exact(tmp_path: Path) -> None:
     assert loaded.elapsed_seconds == 12.5
     assert loaded.corpus_estimate == state.corpus_estimate
     assert loaded.projected_total_tokens == 1_400
+
+
+def test_immutable_checkpoint_publication_never_overwrites_existing_destination(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "phase1-complete.pt"
+    destination.write_bytes(b"existing-final")
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        ling_checkpoint.save_checkpoint_exclusive(_state(), destination)
+
+    assert destination.read_bytes() == b"existing-final"
+    assert not (tmp_path / "phase1-complete.pt.tmp").exists()
+
+
+def test_immutable_checkpoint_recovery_reuses_only_exact_existing_state(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "phase1-complete.pt"
+    state = _state()
+    ling_checkpoint.save_checkpoint_exclusive(state, destination)
+
+    ling_checkpoint.ensure_checkpoint_exclusive(state, destination)
+    changed = dataclasses.replace(state, elapsed_seconds=state.elapsed_seconds + 1.0)
+    with pytest.raises(RuntimeError, match="state identity drift"):
+        ling_checkpoint.ensure_checkpoint_exclusive(changed, destination)
+
+
+def test_checkpoint_state_digest_distinguishes_rng_sequence_container_types() -> None:
+    state = _state()
+    tuple_state = dataclasses.replace(state, rng_states={"nested": (1, 2)})
+    list_state = dataclasses.replace(state, rng_states={"nested": [1, 2]})
+
+    assert ling_checkpoint.checkpoint_state_digest(tuple_state) != (
+        ling_checkpoint.checkpoint_state_digest(list_state)
+    )
+
+
+@pytest.mark.parametrize("linked_destination", (False, True))
+def test_immutable_checkpoint_recovery_finishes_exact_temporary_commit(
+    tmp_path: Path, linked_destination: bool
+) -> None:
+    destination = tmp_path / "phase1-complete.pt"
+    temporary = tmp_path / "phase1-complete.pt.tmp"
+    state = _state()
+    save_checkpoint_atomic(state, temporary)
+    if linked_destination:
+        destination.hardlink_to(temporary)
+
+    ling_checkpoint.ensure_checkpoint_exclusive(state, destination)
+
+    assert destination.is_file()
+    assert not temporary.exists()
+    assert load_checkpoint_strict(destination, state.provenance).cursor == state.cursor
+
+
+def test_checkpoint_state_and_sha256_loader_rejects_multiply_linked_source(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "phase1.pt"
+    alias = tmp_path / "phase1-alias.pt"
+    state = _state()
+    save_checkpoint_atomic(state, source)
+    alias.hardlink_to(source)
+
+    with pytest.raises(RuntimeError, match="link count"):
+        ling_checkpoint.load_checkpoint_strict_with_sha256(source, state.provenance)
+
+
+def test_standard_checkpoint_loader_rejects_multiply_linked_source(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "rolling.pt"
+    alias = tmp_path / "rolling-alias.pt"
+    state = _state()
+    save_checkpoint_atomic(state, source)
+    alias.hardlink_to(source)
+
+    with pytest.raises(RuntimeError, match="link count"):
+        load_checkpoint_strict(source, state.provenance)
 
 
 def test_fresh_run_directory_creation_is_exclusive(tmp_path: Path) -> None:

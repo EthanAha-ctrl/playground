@@ -431,6 +431,28 @@ def test_phase2_publishes_and_verifies_100_prompt_oracle_before_completion(
     )
 
 
+def test_phase2_completion_receipt_never_overwrites_a_racing_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    context = _context(tmp_path)
+    tokenizer = FakeLingTokenizer(tmp_path / "tokenizer")
+    _prepare_corpus(context, tokenizer, (9_000,))
+    runtime = _FakeRuntime(tokenizer, phase1_tokens=54_000)
+    destination = context.run_dir / PHASE2_COMPLETION_RECEIPT_NAME
+    original_link = ling_phase2.os.link
+
+    def racing_link(source, target, *, follow_symlinks):
+        destination.write_text("racer\n", encoding="utf-8")
+        return original_link(source, target, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(ling_phase2.os, "link", racing_link)
+
+    with pytest.raises(RuntimeError, match="publishing Phase 2 completion receipt"):
+        _run(context, runtime)
+
+    assert destination.read_text(encoding="utf-8") == "racer\n"
+
+
 def test_phase2_resume_rebuilds_missing_final_receipt_from_complete_targets_and_sidecar(
     tmp_path: Path,
 ) -> None:

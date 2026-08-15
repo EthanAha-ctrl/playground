@@ -737,6 +737,28 @@ def _jsonable(value: object) -> object:
     return value
 
 
+def resolved_config_payload(config: LingConfig) -> dict[str, object]:
+    """Return the complete JSON representation of an already resolved config."""
+
+    if not isinstance(config, LingConfig):
+        raise TypeError("resolved config must be LingConfig")
+    payload = _jsonable(config)
+    if not isinstance(payload, dict):
+        raise RuntimeError("resolved Ling config did not serialize to an object")
+    return payload
+
+
+def provenance_payload(provenance: Provenance) -> dict[str, object]:
+    """Return the complete self-authenticating JSON provenance envelope."""
+
+    if not isinstance(provenance, Provenance):
+        raise TypeError("provenance payload requires Provenance")
+    payload = _jsonable(provenance.payload)
+    if not isinstance(payload, dict):
+        raise RuntimeError("Ling provenance did not serialize to an object")
+    return {"payload": payload, "digest": provenance.digest}
+
+
 def _canonical_digest(payload: Mapping[str, object]) -> str:
     encoded = json.dumps(
         payload,
@@ -755,6 +777,21 @@ def _file_sha256(path: Path) -> str:
                 digest.update(block)
     except OSError as error:
         raise RuntimeError(f"failed to hash teacher artifact {path}: {error}") from error
+    return digest.hexdigest()
+
+
+def _file_git_blob_oid(path: Path) -> str:
+    try:
+        size = os.lstat(path).st_size
+        digest = hashlib.sha1(usedforsecurity=False)
+        digest.update(f"blob {size}\0".encode("ascii"))
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as error:
+        raise RuntimeError(
+            f"failed to hash teacher artifact Git blob {path}: {error}"
+        ) from error
     return digest.hexdigest()
 
 
@@ -970,7 +1007,17 @@ def _installed_distribution_roots(distribution: str) -> Mapping[str, Path]:
     return MappingProxyType(roots)
 
 
-def build_teacher_artifact_inventory(path: Path) -> TeacherArtifactInventory:
+def build_teacher_artifact_inventory(
+    path: Path,
+    *,
+    teacher_revision: str,
+    tokenizer_revision: str,
+) -> TeacherArtifactInventory:
+    if teacher_revision != tokenizer_revision:
+        raise RuntimeError(
+            "teacher/tokenizer revision mismatch: "
+            f"teacher={teacher_revision!r}, tokenizer={tokenizer_revision!r}"
+        )
     if not path.is_dir() or path.is_symlink():
         raise RuntimeError(f"teacher artifact directory is missing or unsafe: {path}")
     try:
@@ -978,13 +1025,22 @@ def build_teacher_artifact_inventory(path: Path) -> TeacherArtifactInventory:
     except OSError as error:
         raise RuntimeError(f"failed to enumerate teacher artifacts at {path}: {error}") from error
     actual_names = {entry.name for entry in entries}
-    cache_entry = next((entry for entry in entries if entry.name == ".cache"), None)
-    if cache_entry is not None and (
-        cache_entry.is_symlink() or not cache_entry.is_dir()
+    metadata_cache = path / ".cache" / "huggingface" / "download"
+    for directory in (
+        path / ".cache",
+        path / ".cache" / "huggingface",
+        metadata_cache,
     ):
-        raise RuntimeError(
-            f"teacher artifact cache is not a safe directory: {cache_entry}"
-        )
+        try:
+            directory_metadata = os.lstat(directory)
+        except OSError as error:
+            raise RuntimeError(
+                f"teacher artifact metadata cache is missing or unsafe: {directory}"
+            ) from error
+        if not stat.S_ISDIR(directory_metadata.st_mode):
+            raise RuntimeError(
+                f"teacher artifact metadata cache is missing or unsafe: {directory}"
+            )
     missing = sorted(_TEACHER_FILES - actual_names)
     unexpected = sorted(actual_names - _TEACHER_FILES - {".cache"})
     if missing or unexpected:
@@ -997,6 +1053,76 @@ def build_teacher_artifact_inventory(path: Path) -> TeacherArtifactInventory:
             continue
         if entry.is_symlink() or not entry.is_file():
             raise RuntimeError(f"teacher artifact is not a regular file: {entry}")
+
+    expected_metadata_names = {
+        f"{name}.metadata" for name in _TEACHER_FILES
+    }
+    try:
+        metadata_entries = tuple(metadata_cache.iterdir())
+    except OSError as error:
+        raise RuntimeError(
+            f"failed to enumerate teacher artifact metadata at {metadata_cache}: {error}"
+        ) from error
+    actual_metadata_names = {
+        entry.name
+        for entry in metadata_entries
+        if entry.name.endswith(".metadata")
+    }
+    missing_metadata = sorted(expected_metadata_names - actual_metadata_names)
+    unexpected_metadata = sorted(actual_metadata_names - expected_metadata_names)
+    if missing_metadata or unexpected_metadata:
+        raise RuntimeError(
+            "teacher artifact metadata file-set drift: "
+            f"missing={missing_metadata!r}, unexpected={unexpected_metadata!r}"
+        )
+
+    artifact_sha256: dict[str, str] = {}
+    for name in sorted(_TEACHER_FILES):
+        metadata_path = metadata_cache / f"{name}.metadata"
+        try:
+            metadata_stat = os.lstat(metadata_path)
+        except OSError as error:
+            raise RuntimeError(
+                f"teacher artifact metadata is missing or unsafe: {metadata_path}"
+            ) from error
+        if not stat.S_ISREG(metadata_stat.st_mode) or metadata_stat.st_nlink != 1:
+            raise RuntimeError(
+                f"teacher artifact metadata is missing or unsafe: {metadata_path}"
+            )
+        try:
+            metadata_lines = metadata_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError) as error:
+            raise RuntimeError(
+                f"failed reading teacher artifact metadata {metadata_path}: {error}"
+            ) from error
+        if len(metadata_lines) < 2:
+            raise RuntimeError(
+                f"teacher artifact metadata is malformed: {metadata_path}"
+            )
+        if metadata_lines[0] != teacher_revision:
+            raise RuntimeError(
+                "teacher artifact metadata revision drift: "
+                f"{metadata_path}: expected={teacher_revision!r}, "
+                f"got={metadata_lines[0]!r}"
+            )
+
+        object_id = metadata_lines[1]
+        artifact_path = path / name
+        if re.fullmatch(r"[0-9a-f]{64}", object_id):
+            actual_object_id = _file_sha256(artifact_path)
+            artifact_sha256[name] = actual_object_id
+        elif re.fullmatch(r"[0-9a-f]{40}", object_id):
+            actual_object_id = _file_git_blob_oid(artifact_path)
+        else:
+            raise RuntimeError(
+                "teacher artifact metadata object identity is malformed: "
+                f"{metadata_path}: {object_id!r}"
+            )
+        if object_id != actual_object_id:
+            raise RuntimeError(
+                "teacher artifact metadata object identity drift: "
+                f"{metadata_path}: expected={object_id}, got={actual_object_id}"
+            )
 
     index_path = path / "model.safetensors.index.json"
     try:
@@ -1027,7 +1153,7 @@ def build_teacher_artifact_inventory(path: Path) -> TeacherArtifactInventory:
         TeacherArtifactFile(
             path=name,
             size=(path / name).stat().st_size,
-            sha256=_file_sha256(path / name),
+            sha256=artifact_sha256.get(name) or _file_sha256(path / name),
         )
         for name in sorted(_TEACHER_FILES)
     )
@@ -1048,7 +1174,11 @@ def build_provenance(config: LingConfig) -> Provenance:
     if not isinstance(config_payload, dict):
         raise RuntimeError("Ling config did not serialize to an object")
     config_sha256 = _canonical_digest(config_payload)
-    teacher_artifacts = build_teacher_artifact_inventory(config.teacher.path)
+    teacher_artifacts = build_teacher_artifact_inventory(
+        config.teacher.path,
+        teacher_revision=config.teacher.revision,
+        tokenizer_revision=config.tokenizer.revision,
+    )
     payload: dict[str, object] = {
         "config": config_payload,
         "config_sha256": config_sha256,

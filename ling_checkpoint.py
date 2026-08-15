@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import math
 import os
+import stat
+import struct
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Protocol, Sequence
 
 import torch
+import numpy as np
 from torch import Tensor
 
 from ling_contract import Provenance, TrainingCursor
@@ -547,6 +551,82 @@ def _checkpoint_payload(state: CheckpointState) -> dict[str, object]:
     }
 
 
+def checkpoint_state_digest(state: CheckpointState) -> str:
+    """Hash every logical checkpoint field, including tensor bytes and RNG arrays."""
+
+    if not isinstance(state, CheckpointState):
+        raise TypeError("checkpoint state digest requires CheckpointState")
+    digest = hashlib.sha256()
+
+    def update(value: object) -> None:
+        if value is None:
+            digest.update(b"N")
+        elif isinstance(value, bool):
+            digest.update(b"B1" if value else b"B0")
+        elif isinstance(value, int):
+            digest.update(b"I" + str(value).encode() + b";")
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise FloatingPointError("checkpoint state contains a non-finite float")
+            digest.update(b"F" + struct.pack("!d", value))
+        elif isinstance(value, str):
+            encoded = value.encode("utf-8")
+            digest.update(b"S" + len(encoded).to_bytes(8, "big") + encoded)
+        elif isinstance(value, bytes):
+            digest.update(b"Y" + len(value).to_bytes(8, "big") + value)
+        elif isinstance(value, Path):
+            encoded = str(value).encode("utf-8")
+            digest.update(b"P" + len(encoded).to_bytes(8, "big") + encoded)
+        elif isinstance(value, Tensor):
+            tensor = value.detach().to(device="cpu").contiguous()
+            raw = tensor.reshape(-1).view(torch.uint8).numpy().tobytes()
+            digest.update(b"T")
+            update(str(tensor.dtype))
+            update(tuple(tensor.shape))
+            digest.update(len(raw).to_bytes(8, "big") + raw)
+        elif isinstance(value, np.ndarray):
+            array = np.ascontiguousarray(value)
+            digest.update(b"A")
+            update(str(array.dtype))
+            update(tuple(array.shape))
+            raw = array.tobytes()
+            digest.update(len(raw).to_bytes(8, "big") + raw)
+        elif isinstance(value, np.generic):
+            digest.update(b"G")
+            update(str(value.dtype))
+            update(value.item())
+        elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+            digest.update(b"D")
+            update(type(value).__qualname__)
+            for field in dataclasses.fields(value):
+                update(field.name)
+                update(getattr(value, field.name))
+        elif isinstance(value, Mapping):
+            digest.update(b"M" + len(value).to_bytes(8, "big"))
+            ordered = sorted(
+                value.items(),
+                key=lambda item: (type(item[0]).__qualname__, repr(item[0])),
+            )
+            for key, child in ordered:
+                update(key)
+                update(child)
+        elif isinstance(value, tuple):
+            digest.update(b"U" + len(value).to_bytes(8, "big"))
+            for child in value:
+                update(child)
+        elif isinstance(value, list):
+            digest.update(b"L" + len(value).to_bytes(8, "big"))
+            for child in value:
+                update(child)
+        else:
+            raise TypeError(
+                f"unsupported checkpoint state value for digest: {type(value).__name__}"
+            )
+
+    update(_checkpoint_payload(state))
+    return digest.hexdigest()
+
+
 def _temporary_path(path: Path) -> Path:
     return path.with_name(path.name + ".tmp")
 
@@ -603,25 +683,154 @@ def save_checkpoint_atomic(state: CheckpointState, destination: Path) -> None:
         raise RuntimeError(f"failed to publish checkpoint {destination}: {error}") from error
 
 
+def save_checkpoint_exclusive(state: CheckpointState, destination: Path) -> None:
+    """Durably publish one immutable checkpoint without any overwrite path."""
+
+    if not isinstance(state, CheckpointState):
+        raise TypeError("state must be CheckpointState")
+    destination = Path(destination)
+    temporary = _temporary_path(destination)
+    if os.path.lexists(destination):
+        raise FileExistsError(f"immutable checkpoint already exists: {destination}")
+    if os.path.lexists(temporary):
+        raise FileExistsError(f"stale checkpoint temporary path exists: {temporary}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.parent.is_symlink() or not destination.parent.is_dir():
+        raise RuntimeError(f"checkpoint directory is unsafe: {destination.parent}")
+    try:
+        with temporary.open("xb") as handle:
+            torch.save(_checkpoint_payload(state), handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary, destination, follow_symlinks=False)
+        except FileExistsError:
+            raise FileExistsError(
+                f"immutable checkpoint destination appeared during exclusive publish: {destination}"
+            ) from None
+        _fsync_directory(destination.parent)
+        os.unlink(temporary)
+        _fsync_directory(destination.parent)
+    except FileExistsError:
+        raise
+    except OSError as error:
+        raise RuntimeError(
+            f"failed to publish immutable checkpoint {destination}: {error}"
+        ) from error
+
+
+def _load_checkpoint_with_link_count(
+    source: Path,
+    expected: Provenance,
+    *,
+    link_count: int,
+) -> CheckpointState:
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(source, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = None
+            before = os.fstat(handle.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != link_count:
+                raise RuntimeError(
+                    f"checkpoint recovery link count must be {link_count}: {source}"
+                )
+            try:
+                payload = torch.load(handle, map_location="cpu", weights_only=False)
+            except Exception as error:
+                raise RuntimeError(
+                    f"failed to load checkpoint recovery candidate {source}: {error}"
+                ) from error
+            after = os.fstat(handle.fileno())
+        current = os.lstat(source)
+        stable = (
+            "st_dev",
+            "st_ino",
+            "st_mode",
+            "st_nlink",
+            "st_size",
+            "st_mtime_ns",
+            "st_ctime_ns",
+        )
+        if (
+            any(getattr(before, name) != getattr(after, name) for name in stable)
+            or any(getattr(before, name) != getattr(current, name) for name in stable)
+        ):
+            raise RuntimeError(
+                f"checkpoint recovery candidate changed while loading: {source}"
+            )
+    except OSError as error:
+        raise RuntimeError(
+            f"failed to load checkpoint recovery candidate safely {source}: {error}"
+        ) from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    return _checkpoint_state_from_payload(payload, expected)
+
+
+def ensure_checkpoint_exclusive(state: CheckpointState, destination: Path) -> None:
+    """Publish or recover an exact immutable checkpoint after rolling is durable."""
+
+    if not isinstance(state, CheckpointState):
+        raise TypeError("state must be CheckpointState")
+    destination = Path(destination)
+    temporary = _temporary_path(destination)
+    destination_exists = os.path.lexists(destination)
+    temporary_exists = os.path.lexists(temporary)
+    expected_digest = checkpoint_state_digest(state)
+
+    if not destination_exists and not temporary_exists:
+        save_checkpoint_exclusive(state, destination)
+        return
+
+    if destination_exists and temporary_exists:
+        destination_stat = os.lstat(destination)
+        temporary_stat = os.lstat(temporary)
+        if (
+            not stat.S_ISREG(destination_stat.st_mode)
+            or not stat.S_ISREG(temporary_stat.st_mode)
+            or destination_stat.st_nlink != 2
+            or temporary_stat.st_nlink != 2
+            or (destination_stat.st_dev, destination_stat.st_ino)
+            != (temporary_stat.st_dev, temporary_stat.st_ino)
+        ):
+            raise RuntimeError("immutable checkpoint recovery link identity drift")
+        recovered = _load_checkpoint_with_link_count(
+            temporary, state.provenance, link_count=2
+        )
+        if checkpoint_state_digest(recovered) != expected_digest:
+            raise RuntimeError("immutable checkpoint recovery state identity drift")
+        os.unlink(temporary)
+        _fsync_directory(destination.parent)
+    elif temporary_exists:
+        recovered = load_checkpoint_strict(temporary, state.provenance)
+        if checkpoint_state_digest(recovered) != expected_digest:
+            raise RuntimeError("immutable checkpoint recovery state identity drift")
+        try:
+            os.link(temporary, destination, follow_symlinks=False)
+        except FileExistsError:
+            raise FileExistsError(
+                f"immutable checkpoint destination appeared during recovery: {destination}"
+            ) from None
+        _fsync_directory(destination.parent)
+        os.unlink(temporary)
+        _fsync_directory(destination.parent)
+
+    recovered = load_checkpoint_strict(destination, state.provenance)
+    if checkpoint_state_digest(recovered) != expected_digest:
+        raise RuntimeError("immutable checkpoint recovery state identity drift")
+
+
 def _mapping(value: object, label: str) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise RuntimeError(f"checkpoint {label} must be a mapping")
     return value
 
 
-def load_checkpoint_strict(source: Path, expected: Provenance) -> CheckpointState:
-    source = Path(source)
-    if source.is_symlink() or not source.is_file():
-        raise FileNotFoundError(f"checkpoint is missing or unsafe: {source}")
-    temporary = _temporary_path(source)
-    if temporary.exists() or temporary.is_symlink():
-        raise FileExistsError(f"stale checkpoint temporary path exists: {temporary}")
-    if not isinstance(expected, Provenance):
-        raise TypeError("expected provenance must be Provenance")
-    try:
-        payload = torch.load(source, map_location="cpu", weights_only=False)
-    except Exception as error:
-        raise RuntimeError(f"failed to load checkpoint {source}: {error}") from error
+def _checkpoint_state_from_payload(
+    payload: object, expected: Provenance
+) -> CheckpointState:
     if not isinstance(payload, dict) or set(payload) != _CHECKPOINT_KEYS:
         raise RuntimeError("checkpoint root schema mismatch")
     if type(payload["schema_version"]) is not int or payload["schema_version"] != CHECKPOINT_SCHEMA_VERSION:
@@ -668,6 +877,140 @@ def load_checkpoint_strict(source: Path, expected: Provenance) -> CheckpointStat
         )
     except (TypeError, ValueError) as error:
         raise RuntimeError(f"checkpoint field validation failed: {error}") from error
+
+
+def load_checkpoint_strict(source: Path, expected: Provenance) -> CheckpointState:
+    source = Path(source)
+    temporary = _temporary_path(source)
+    if temporary.exists() or temporary.is_symlink():
+        raise FileExistsError(f"stale checkpoint temporary path exists: {temporary}")
+    if not isinstance(expected, Provenance):
+        raise TypeError("expected provenance must be Provenance")
+    try:
+        descriptor = os.open(
+            source,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+    except OSError as error:
+        raise RuntimeError(f"failed to open checkpoint safely {source}: {error}") from error
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                raise RuntimeError(f"checkpoint is not a regular file: {source}")
+            if opened.st_nlink != 1:
+                raise RuntimeError(
+                    f"checkpoint link count must be exactly one: {source}"
+                )
+            try:
+                payload = torch.load(handle, map_location="cpu", weights_only=False)
+            except Exception as error:
+                raise RuntimeError(
+                    f"failed to load checkpoint {source}: {error}"
+                ) from error
+            after = os.fstat(handle.fileno())
+            stable_fields = (
+                "st_dev",
+                "st_ino",
+                "st_mode",
+                "st_nlink",
+                "st_size",
+                "st_mtime_ns",
+                "st_ctime_ns",
+            )
+            if any(
+                getattr(opened, name) != getattr(after, name)
+                for name in stable_fields
+            ):
+                raise RuntimeError(
+                    f"checkpoint identity changed while loading: {source}"
+                )
+            current = os.stat(source, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(current.st_mode)
+                or current.st_nlink != 1
+                or (current.st_dev, current.st_ino)
+                != (opened.st_dev, opened.st_ino)
+            ):
+                raise RuntimeError(
+                    f"checkpoint path identity changed before return: {source}"
+                )
+    except OSError as error:
+        raise RuntimeError(f"failed to load checkpoint safely {source}: {error}") from error
+    return _checkpoint_state_from_payload(payload, expected)
+
+
+def load_checkpoint_strict_with_sha256(
+    source: Path, expected: Provenance
+) -> tuple[CheckpointState, str]:
+    """Load and hash one immutable checkpoint through one verified descriptor."""
+
+    source = Path(source)
+    temporary = _temporary_path(source)
+    if temporary.exists() or temporary.is_symlink():
+        raise FileExistsError(f"stale checkpoint temporary path exists: {temporary}")
+    if not isinstance(expected, Provenance):
+        raise TypeError("expected provenance must be Provenance")
+    try:
+        descriptor = os.open(
+            source,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+    except OSError as error:
+        raise RuntimeError(f"failed to open checkpoint safely {source}: {error}") from error
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                raise RuntimeError(f"checkpoint is not a regular file: {source}")
+            if opened.st_nlink != 1:
+                raise RuntimeError(
+                    f"checkpoint link count must be exactly one: {source}"
+                )
+            try:
+                payload = torch.load(handle, map_location="cpu", weights_only=False)
+            except Exception as error:
+                raise RuntimeError(
+                    f"failed to load checkpoint {source}: {error}"
+                ) from error
+            state = _checkpoint_state_from_payload(payload, expected)
+            digest = hashlib.sha256()
+            handle.seek(0)
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+            after = os.fstat(handle.fileno())
+            stable_fields = (
+                "st_dev",
+                "st_ino",
+                "st_mode",
+                "st_nlink",
+                "st_size",
+                "st_mtime_ns",
+                "st_ctime_ns",
+            )
+            if any(getattr(opened, name) != getattr(after, name) for name in stable_fields):
+                raise RuntimeError(
+                    f"checkpoint identity changed while loading and hashing: {source}"
+                )
+            try:
+                current = os.stat(source, follow_symlinks=False)
+            except OSError as error:
+                raise RuntimeError(
+                    f"checkpoint path identity changed before return: {source}: {error}"
+                ) from error
+            if (
+                not stat.S_ISREG(current.st_mode)
+                or current.st_nlink != 1
+                or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise RuntimeError(
+                    f"checkpoint path identity changed before return: {source}"
+                )
+            return state, digest.hexdigest()
+    except OSError as error:
+        raise RuntimeError(
+            f"failed reading checkpoint securely {source}: {error}"
+        ) from error
 
 
 class _TensorboardWriter(Protocol):
@@ -844,11 +1187,14 @@ class PublicationCoordinator:
         evaluate: Callable[[Boundary], Mapping[str, float]],
         *,
         pending_gradients: int,
+        after_checkpoint: Callable[[CheckpointState], None] | None = None,
     ) -> None:
         if not isinstance(boundary, Boundary):
             raise TypeError("publication boundary must be Boundary")
         if not callable(evaluate):
             raise TypeError("evaluate must be callable")
+        if after_checkpoint is not None and not callable(after_checkpoint):
+            raise TypeError("after_checkpoint must be callable or None")
         pending = _integer(pending_gradients, "publication pending_gradients")
         if pending != 0:
             raise RuntimeError(
@@ -904,6 +1250,8 @@ class PublicationCoordinator:
         ):
             raise RuntimeError("checkpoint cursor does not match publication boundary")
         save_checkpoint_atomic(state, self.checkpoint_path)
+        if after_checkpoint is not None:
+            after_checkpoint(state)
         metrics = self._metrics(evaluate(boundary))
         self._write_tensorboard(
             boundary, metrics, purge_step=tensorboard_purge_step
@@ -974,7 +1322,11 @@ __all__ = [
     "TokenCosineScheduler",
     "TokenWeightedAccumulator",
     "coalesce_boundaries",
+    "checkpoint_state_digest",
     "create_fresh_run_dir_exclusive",
+    "ensure_checkpoint_exclusive",
     "load_checkpoint_strict",
+    "load_checkpoint_strict_with_sha256",
     "save_checkpoint_atomic",
+    "save_checkpoint_exclusive",
 ]

@@ -749,7 +749,9 @@ def _publish_phase2_completion_receipt(
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        os.link(temporary, path, follow_symlinks=False)
+        _fsync_directory(path.parent)
+        os.unlink(temporary)
         _fsync_directory(path.parent)
     except OSError as error:
         raise RuntimeError(
