@@ -214,6 +214,9 @@ Phase 1 largely preserves the verified Gemma short packer semantics：
 - 多个 logical conversations concatenated 到一个 static 8,192-token physical batch。
 - 每个 conversation 拥有独立 `cu_seqlens`，position 从零重新开始，attention 禁止跨 conversation。
 - Physical batch 不足 8K 时添加 dummy slots；dummy eligible/loss masks 全 false。
+- MiniMind corpus 中形如 `[user(system instruction), user, assistant, ...]` 的 published legacy
+  encoding，仅在第二条开始严格交替且最终为 assistant 时，将第一条 role 恢复为 `system`；所有 content
+  保持原样。其他非法 role order 立即失败。
 - Schema error、非法 role order、错误 EOG/template contract 立即失败。
 - Tool samples 与超过 131,072 tokens 的 samples 属于显式统计的 semantic rejections；长度为
   8,193..131,072 的完整 conversations 记入 deferred-long manifest，不进入 Phase 1 teacher/student

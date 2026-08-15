@@ -8,6 +8,10 @@
 8K short training、native-BF16 deferred-long Phase 2/3、10M checkpoint/eval、TensorBoard naming、
 OOB generation、loud failure 和正式训练启动合同。
 
+Short renderer 显式兼容 MiniMind corpus 的 legacy 首条 system-in-user encoding：仅对
+`[user, user, assistant, ...]` 且后缀严格交替的记录恢复首条 `system` role，content 不变；其他异常
+role order 继续 fatal。
+
 正式 Phase 1 由 controller 显式传入 launch identity。CPU student mapping、runtime、tokenizer、
 prompt 与 sampled corpus preflight 全部完成后，trainer 才 exclusive 创建 output，并按
 `resolved_config.json` → `run_manifest.json` 的顺序持久化 launch bundle；manifest 作为 commit

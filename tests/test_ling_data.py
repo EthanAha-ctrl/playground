@@ -192,6 +192,28 @@ def test_renderer_uses_only_official_nonthinking_template_and_strips_private_fie
     assert all("private" not in content and "secret" not in content for call in tokenizer.calls for _, content in call[0])
 
 
+def test_renderer_normalizes_minimind_initial_user_system_prompt(
+    tokenizer: FakeLingTokenizer,
+) -> None:
+    row = {
+        "conversations": [
+            {"role": "user", "content": "You are a precise assistant."},
+            {"role": "user", "content": "Question"},
+            {"role": "assistant", "content": "Answer"},
+        ]
+    }
+
+    rendered = render_training_row(tokenizer, row, physical_row=23)
+
+    assert isinstance(rendered, LogicalConversation)
+    assert rendered.physical_row == 23
+    assert tokenizer.calls[-1][0] == (
+        ("system", "You are a precise assistant."),
+        ("user", "Question"),
+        ("assistant", "Answer"),
+    )
+
+
 @pytest.mark.parametrize(
     ("row", "message"),
     (

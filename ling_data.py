@@ -291,6 +291,13 @@ def _validate_tool_field(value: object, label: str) -> bool:
     raise TypeError(f"{label} must be a list, a JSON-encoded list, or null")
 
 
+def _is_alternating_dialogue(roles: Sequence[str]) -> bool:
+    return bool(roles) and roles[-1] == "assistant" and all(
+        role == ("user" if index % 2 == 0 else "assistant")
+        for index, role in enumerate(roles)
+    )
+
+
 def _messages_for_row(row: object, *, physical_row: int) -> tuple[list[dict[str, str]], bool]:
     if not isinstance(row, dict):
         raise TypeError(f"structured row must be an object, got {type(row).__name__}")
@@ -349,17 +356,23 @@ def _messages_for_row(row: object, *, physical_row: int) -> tuple[list[dict[str,
     if tool_sample:
         return messages, True
     dialogue_start = 1 if roles[0] == "system" else 0
+    if (
+        dialogue_start == 0
+        and len(roles) >= 3
+        and roles[:2] == ["user", "user"]
+        and _is_alternating_dialogue(roles[1:])
+    ):
+        # A source segment in MiniMind's published sft_t2t.jsonl encodes the
+        # leading system instruction as role=user, followed by the real user
+        # turn. Preserve every byte of content while restoring that explicit
+        # structural convention before invoking Ling's official template.
+        roles[0] = "system"
+        messages[0] = {"role": "system", "content": messages[0]["content"]}
+        dialogue_start = 1
     if "system" in roles[dialogue_start:]:
         raise ValueError(f"structured row {physical_row} has invalid role order")
     dialogue = roles[dialogue_start:]
-    if (
-        not dialogue
-        or dialogue[-1] != "assistant"
-        or any(
-            role != ("user" if index % 2 == 0 else "assistant")
-            for index, role in enumerate(dialogue)
-        )
-    ):
+    if not _is_alternating_dialogue(dialogue):
         raise ValueError(f"structured row {physical_row} has invalid role order")
     return messages, False
 
