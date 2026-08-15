@@ -418,6 +418,9 @@ Test suite 必须完整收集且无 error、skip 或 xfail。真实 CUDA/runtime
 /mnt/s8t/scratch-up-llm/playground/runs/ling-router-distill
 ```
 
+启动 tmux 前显式建立并验证 non-symlink `runs` 父目录；formal output child 与 formal log 必须仍然
+不存在。Output child 继续由 controller exclusive 创建，禁止 launcher 预建该 child。
+
 启动正式 Phase 1 two-epoch job。Job 使用持久化 terminal session，session name 固定为
 `ling-router-phase1`。Launch 只有在以下条件全部可观察后才算成功：
 

@@ -911,7 +911,10 @@ Dispatch one reviewer against the canonical design and this plan, then a second 
 
 - [ ] **Step 6: Create the fresh formal run directory through the controller**
 
-Require /mnt/s8t/scratch-up-llm/playground/runs/ling-router-distill to be absent. Run a controller preflight that atomically publishes resolved_config.json and run_manifest.json only after model/runtime/tokenizer/data/output checks pass.
+Create `/mnt/s8t/scratch-up-llm/playground/runs` if the parent is absent, then verify it is a real
+non-symlink directory. Require /mnt/s8t/scratch-up-llm/playground/runs/ling-router-distill and the formal
+log path to be absent. Run a controller preflight that atomically publishes resolved_config.json and
+run_manifest.json only after model/runtime/tokenizer/data/output checks pass.
 
 - [ ] **Step 7: Launch Phase 1 in the fixed persistent session**
 
