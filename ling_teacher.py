@@ -176,6 +176,9 @@ def build_teacher_engine_kwargs(
         )
     request_window = _resolve_max_request_tokens(config, max_request_tokens)
     engine_context = request_window + 1
+    gpu_memory_utilization = (
+        0.35 if request_window == config.schedule.short_tokens else 0.85
+    )
     return {
         "model": str(config.teacher.path),
         "trust_remote_code": True,
@@ -185,7 +188,7 @@ def build_teacher_engine_kwargs(
         "quantization": "fp8",
         "max_model_len": engine_context,
         "max_num_batched_tokens": engine_context,
-        "gpu_memory_utilization": 0.85,
+        "gpu_memory_utilization": gpu_memory_utilization,
         "enforce_eager": True,
         "enable_prefix_caching": False,
         "enable_chunked_prefill": False,

@@ -116,6 +116,7 @@ def test_engine_kwargs_are_the_exact_eager_v1_extraction_contract() -> None:
     assert kwargs["enable_chunked_prefill"] is False
     assert kwargs["max_model_len"] == 8_193
     assert kwargs["max_num_batched_tokens"] == 8_193
+    assert kwargs["gpu_memory_utilization"] == 0.35
     assert kwargs["speculative_config"]["draft_model_config"]["hf_config"][
         "eagle_aux_hidden_state_layer_ids"
     ] == list(LING_AUX_LAYERS)
@@ -140,6 +141,7 @@ def test_long_teacher_engine_covers_complete_deferred_trajectory() -> None:
 
     assert kwargs["max_model_len"] == 131_073
     assert kwargs["max_num_batched_tokens"] == 131_073
+    assert kwargs["gpu_memory_utilization"] == 0.85
     assert teacher_min_free_bytes(131_072, cfg.teacher.hidden_size) == (
         2 * 131_072 * 13 * 1_536 * 2
     )
