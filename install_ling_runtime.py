@@ -709,7 +709,12 @@ def _validate_runtime_snapshot(snapshot: Mapping[str, object], config: LingConfi
         )
 
 
-def tensorboard_cli_smoke(python: Path, expected_version: str) -> None:
+def tensorboard_cli_smoke(
+    python: Path,
+    expected_version: str,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> None:
     if not expected_version:
         raise ValueError("TensorBoard CLI expected version is empty")
     entrypoint = python.parent / "tensorboard"
@@ -768,6 +773,7 @@ def tensorboard_cli_smoke(python: Path, expected_version: str) -> None:
         [entrypoint, "--version"],
         cwd=REPO_ROOT,
         capture=True,
+        env=environment,
     )
     lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
     actual = lines[-1] if lines else None
@@ -978,6 +984,8 @@ def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
 
 
 def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None:
+    venv = Path(venv).absolute()
+    source = Path(source).absolute()
     config = load_config(CONFIG_PATH)
     patch = REPO_ROOT / config.runtime.vllm_patch
     if not patch.is_file():

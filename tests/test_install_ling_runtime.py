@@ -441,6 +441,63 @@ def test_tensorboard_cli_smoke_requires_target_venv_entrypoint(
         installer.tensorboard_cli_smoke(python, "2.20.0")
 
 
+def _real_tensorboard_entrypoint_fixture(tmp_path: Path) -> Path:
+    python = tmp_path / "real-tensorboard-venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text(
+        "#!/bin/sh\n"
+        f"exec {SHARED_PYTHON} \"$@\"\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    entrypoint = python.parent / "tensorboard"
+    entrypoint.write_text(
+        f"#!{python}\n"
+        "import sys\n"
+        "from tensorboard.main import run_main\n"
+        "sys.exit(run_main())\n",
+        encoding="utf-8",
+    )
+    entrypoint.chmod(0o755)
+    return python
+
+
+def test_real_tensorboard_220_entrypoint_passes_with_setuptools_809(
+    tmp_path: Path,
+) -> None:
+    python = _real_tensorboard_entrypoint_fixture(tmp_path)
+
+    installer.tensorboard_cli_smoke(python, "2.20.0")
+
+
+def test_real_tensorboard_220_entrypoint_fails_when_pkg_resources_is_absent(
+    tmp_path: Path,
+) -> None:
+    python = _real_tensorboard_entrypoint_fixture(tmp_path)
+    injection = tmp_path / "block-pkg-resources"
+    injection.mkdir()
+    (injection / "sitecustomize.py").write_text(
+        "import builtins\n"
+        "original_import = builtins.__import__\n"
+        "def blocked_import(name, *args, **kwargs):\n"
+        "    if name == 'pkg_resources':\n"
+        "        raise ModuleNotFoundError(\"No module named 'pkg_resources'\")\n"
+        "    return original_import(name, *args, **kwargs)\n"
+        "builtins.__import__ = blocked_import\n",
+        encoding="utf-8",
+    )
+    environment = {**os.environ, "PYTHONPATH": str(injection)}
+
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        installer.tensorboard_cli_smoke(
+            python,
+            "2.20.0",
+            environment=environment,
+        )
+
+    assert "pkg_resources" in error.value.stderr
+
+
 def test_project_metadata_uses_pins_without_bypassing_custom_installers() -> None:
     payload = tomli.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     dependencies = set(payload["project"]["dependencies"])
@@ -1827,6 +1884,26 @@ def test_install_runtime_real_second_invocation_does_not_reapply_patch(
     assert (repository / "target.txt").read_text(encoding="utf-8") == "after\n"
     assert (venv / cfg.runtime.runtime_receipt).read_bytes() == first_receipt
     assert len(source_apply_calls) == 1
+
+
+def test_install_runtime_accepts_relative_venv_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, repository, _, venv, _ = _idempotent_install_fixture(tmp_path, monkeypatch)
+    observed_python: list[Path] = []
+
+    def tensorboard_smoke(python: Path, expected_version: str) -> None:
+        assert expected_version == "2.20.0"
+        observed_python.append(python)
+
+    monkeypatch.setattr(installer, "tensorboard_cli_smoke", tensorboard_smoke)
+    monkeypatch.chdir(tmp_path)
+
+    install_runtime(Path("venv"), repository, rebuild_xformers=True)
+
+    assert (venv / "ling-runtime.json").is_file()
+    assert observed_python == [venv / "bin" / "python"]
 
 
 def test_installer_holds_runtime_receipt_lock_before_mutation(
