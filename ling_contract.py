@@ -331,7 +331,9 @@ class InstalledDistributionInventory:
     digest: str
 
 
-RUNTIME_RECEIPT_SCHEMA_VERSION = 1
+LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION = 1
+RUNTIME_RECEIPT_SCHEMA_VERSION = 2
+SETUPTOOLS_VERSION = "80.9.0"
 
 
 _TEACHER_METADATA_FILES = (
@@ -1532,6 +1534,7 @@ def _expected_runtime_snapshot(config: LingConfig) -> dict[str, object]:
             "safetensors": config.runtime.safetensors,
             "pyarrow": config.runtime.pyarrow,
             "tensorboard": config.runtime.tensorboard,
+            "setuptools": SETUPTOOLS_VERSION,
             "pytest": config.runtime.pytest,
             "flashinfer-python": config.runtime.flashinfer,
             "apache-tvm-ffi": config.runtime.apache_tvm_ffi,
@@ -2015,6 +2018,7 @@ def validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport
         "safetensors": config.runtime.safetensors,
         "pyarrow": config.runtime.pyarrow,
         "tensorboard": config.runtime.tensorboard,
+        "setuptools": SETUPTOOLS_VERSION,
         "pytest": config.runtime.pytest,
         "flashinfer-python": config.runtime.flashinfer,
         "apache-tvm-ffi": config.runtime.apache_tvm_ffi,

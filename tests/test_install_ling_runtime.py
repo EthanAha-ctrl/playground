@@ -228,6 +228,7 @@ def _runtime_snapshot() -> dict[str, object]:
             "safetensors": "0.8.0",
             "pyarrow": "24.0.0",
             "tensorboard": "2.20.0",
+            "setuptools": "80.9.0",
             "pytest": "8.4.2",
             "flashinfer-python": "0.6.16.post4",
             "apache-tvm-ffi": "0.1.11",
@@ -2040,6 +2041,8 @@ def test_runtime_receipt_validates_its_digest_and_current_build_state(
         cuda_toolkit=expected_cuda_toolkit_snapshot(cfg),
     )
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["schema_version"] == 2
+    assert receipt["payload"]["runtime"]["packages"]["setuptools"] == "80.9.0"
     assert receipt["payload"]["host_compiler"] == _compatible_host_compiler_snapshot(
         cfg
     )
@@ -2061,6 +2064,7 @@ def test_runtime_receipt_validates_its_digest_and_current_build_state(
         "envelope_digest",
         "schema",
         "schema_version_type",
+        "legacy_schema_version",
         "provenance",
         "fla_hash",
         "xformers_commit",
@@ -2069,6 +2073,7 @@ def test_runtime_receipt_validates_its_digest_and_current_build_state(
         "receipt_abi",
         "current_abi",
         "runtime_bool_type",
+        "setuptools_version",
         "host_compiler",
         "cuda_toolkit_receipt",
         "cuda_toolkit_current",
@@ -2104,6 +2109,8 @@ def test_runtime_receipt_or_current_state_drift_is_fatal(
         rehash = False
     elif drift == "schema_version_type":
         receipt["schema_version"] = True
+    elif drift == "legacy_schema_version":
+        receipt["schema_version"] = 1
     elif drift == "provenance":
         receipt["payload"]["provenance_digest"] = "0" * 64
     elif drift == "fla_hash":
@@ -2122,6 +2129,8 @@ def test_runtime_receipt_or_current_state_drift_is_fatal(
         xformers_snapshot = {**xformers_snapshot, "build_cuda": 1208}
     elif drift == "runtime_bool_type":
         receipt["payload"]["runtime"]["cuda_available"] = 1
+    elif drift == "setuptools_version":
+        receipt["payload"]["runtime"]["packages"]["setuptools"] = "84.0.0"
     elif drift == "host_compiler":
         receipt["payload"]["host_compiler"]["cxx_version"] = "16.1.1"
     elif drift == "cuda_toolkit_receipt":
