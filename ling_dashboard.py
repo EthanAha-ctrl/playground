@@ -13,11 +13,12 @@ from pathlib import Path
 from typing import Protocol
 
 
-RAW_SECONDS_TO_FPS = {
-    "performance/teacher_target_seconds": "performance/teacher_target_fps",
-    "performance/student_forward_seconds": "performance/student_forward_fps",
-    "performance/loss_backward_seconds": "performance/loss_backward_fps",
+RAW_SECONDS_TO_TPS = {
+    "performance/teacher_target_seconds": "performance/teacher_target_tokens_per_second",
+    "performance/student_forward_seconds": "performance/student_forward_tokens_per_second",
+    "performance/loss_backward_seconds": "performance/loss_backward_tokens_per_second",
 }
+END_TO_END_TPS = "performance/end_to_end_tokens_per_second"
 
 
 class _ScalarWriter(Protocol):
@@ -46,28 +47,47 @@ def _metric_number(value: object, label: str) -> float:
     return number
 
 
-def project_training_metrics(values: Mapping[str, object]) -> dict[str, float]:
+def project_training_metrics(
+    values: Mapping[str, object],
+    *,
+    eligible_tokens: int,
+    global_tokens: int,
+    elapsed_seconds: float,
+) -> dict[str, float]:
     """Project durable raw metrics into the requested TensorBoard units."""
 
     if not isinstance(values, Mapping) or not values:
         raise TypeError("training metric projection requires a nonempty mapping")
+    eligible = _integer(eligible_tokens, "eligible tokens", minimum=1)
+    global_count = _integer(global_tokens, "global tokens", minimum=1)
+    if eligible > global_count:
+        raise ValueError("eligible tokens cannot exceed global tokens")
+    elapsed_total = _metric_number(elapsed_seconds, "elapsed seconds")
+    if elapsed_total <= 0:
+        raise ValueError("elapsed seconds must be positive")
     projected: dict[str, float] = {}
     for name, value in values.items():
         if not isinstance(name, str) or not name:
             raise ValueError(f"training metric projection name is invalid: {name!r}")
         projected[name] = _metric_number(value, f"training metric {name}")
-    for seconds_name, fps_name in RAW_SECONDS_TO_FPS.items():
+    for seconds_name, tps_name in RAW_SECONDS_TO_TPS.items():
         if seconds_name not in projected:
             continue
-        if fps_name in projected:
+        if tps_name in projected:
             raise ValueError(
                 "training metric projection collision between raw and derived tags: "
-                f"{seconds_name!r}/{fps_name!r}"
+                f"{seconds_name!r}/{tps_name!r}"
             )
         elapsed = projected.pop(seconds_name)
         if elapsed <= 0:
             raise ValueError(f"training metric {seconds_name} must be positive")
-        projected[fps_name] = 1.0 / elapsed
+        projected[tps_name] = eligible / elapsed
+    if END_TO_END_TPS in projected:
+        raise ValueError(
+            "training metric projection collision with derived tag: "
+            f"{END_TO_END_TPS!r}"
+        )
+    projected[END_TO_END_TPS] = global_count / elapsed_total
     return dict(sorted(projected.items()))
 
 
@@ -176,7 +196,7 @@ def rebuild_training_history(
     previous_tokens = 0
     previous_steps = 0
     checkpoint_found = False
-    required_seconds = set(RAW_SECONDS_TO_FPS)
+    required_seconds = set(RAW_SECONDS_TO_TPS)
     lines = encoded.splitlines()
     for line_number, raw_line in enumerate(lines, start=1):
         try:
@@ -249,7 +269,12 @@ def rebuild_training_history(
                     f"line {line_number}"
                 )
             del metrics[norm_name]
-        projected = project_training_metrics(metrics)
+        projected = project_training_metrics(
+            metrics,
+            eligible_tokens=tokens - previous_tokens,
+            global_tokens=tokens,
+            elapsed_seconds=float(tokens),
+        )
         if tokens <= bound:
             retained.append((tokens, projected))
         if tokens == bound:
@@ -290,7 +315,8 @@ def rebuild_training_history(
 
 
 __all__ = [
-    "RAW_SECONDS_TO_FPS",
+    "END_TO_END_TPS",
+    "RAW_SECONDS_TO_TPS",
     "RebuildReport",
     "project_training_metrics",
     "rebuild_training_history",

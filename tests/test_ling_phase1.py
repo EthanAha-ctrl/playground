@@ -770,7 +770,7 @@ def test_training_metric_reconcile_removes_a_torn_tail(tmp_path, monkeypatch):
     publisher.close()
 
 
-def test_training_metric_publish_preserves_raw_seconds_and_projects_fps(
+def test_training_metric_publish_preserves_raw_seconds_and_aggregates_tps_at_2m(
     tmp_path, monkeypatch
 ):
     import ling_phase1
@@ -785,8 +785,10 @@ def test_training_metric_publish_preserves_raw_seconds_and_projects_fps(
         run_dir, _provenance(), purge_step=0
     )
     publisher.publish(
-        global_tokens=8_192,
+        global_tokens=1_000_000,
         optimizer_steps=0,
+        eligible_tokens=1_000_000,
+        elapsed_seconds=100.0,
         metrics={
             "loss/total": 1.0,
             "performance/teacher_target_seconds": 2.0,
@@ -794,19 +796,39 @@ def test_training_metric_publish_preserves_raw_seconds_and_projects_fps(
             "performance/loss_backward_seconds": 0.5,
         },
     )
+    assert writer.scalars == []
+    publisher.publish(
+        global_tokens=2_000_000,
+        optimizer_steps=0,
+        eligible_tokens=1_000_000,
+        elapsed_seconds=200.0,
+        metrics={
+            "loss/total": 0.5,
+            "performance/teacher_target_seconds": 3.0,
+            "performance/student_forward_seconds": 0.75,
+            "performance/loss_backward_seconds": 1.5,
+        },
+    )
     publisher.close()
 
-    record = json.loads((run_dir / "metrics.jsonl").read_text(encoding="utf-8"))
-    raw = record["metrics"]
-    assert raw["performance/teacher_target_seconds"] == 2.0
-    assert raw["performance/student_forward_seconds"] == 0.25
-    assert raw["performance/loss_backward_seconds"] == 0.5
-    assert not any(name.endswith("_fps") for name in raw)
+    records = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert len(records) == 2
+    assert records[0]["metrics"]["performance/teacher_target_seconds"] == 2.0
+    assert records[1]["metrics"]["performance/teacher_target_seconds"] == 3.0
+    assert all(
+        not any(name.endswith("_tokens_per_second") for name in record["metrics"])
+        for record in records
+    )
 
-    scalars = {name: value for name, value, step in writer.scalars if step == 8_192}
-    assert scalars["performance/teacher_target_fps"] == 0.5
-    assert scalars["performance/student_forward_fps"] == 4.0
-    assert scalars["performance/loss_backward_fps"] == 2.0
+    scalars = {name: value for name, value, step in writer.scalars if step == 2_000_000}
+    assert scalars["performance/teacher_target_tokens_per_second"] == 400_000.0
+    assert scalars["performance/student_forward_tokens_per_second"] == 2_000_000.0
+    assert scalars["performance/loss_backward_tokens_per_second"] == 1_000_000.0
+    assert scalars["performance/end_to_end_tokens_per_second"] == 10_000.0
+    assert not any(name.endswith("_fps") for name in scalars)
     assert "performance/teacher_target_seconds" not in scalars
     assert "performance/student_forward_seconds" not in scalars
     assert "performance/loss_backward_seconds" not in scalars
@@ -818,7 +840,10 @@ def test_training_metric_projection_rejects_invalid_elapsed_values(elapsed):
 
     with pytest.raises((TypeError, ValueError, FloatingPointError)):
         project_training_metrics(
-            {"performance/teacher_target_seconds": elapsed}
+            {"performance/teacher_target_seconds": elapsed},
+            eligible_tokens=8_000,
+            global_tokens=8_000,
+            elapsed_seconds=4.0,
         )
 
 
@@ -829,8 +854,11 @@ def test_training_metric_projection_rejects_raw_and_derived_tag_collision():
         project_training_metrics(
             {
                 "performance/teacher_target_seconds": 2.0,
-                "performance/teacher_target_fps": 0.5,
-            }
+                "performance/teacher_target_tokens_per_second": 4_000.0,
+            },
+            eligible_tokens=8_000,
+            global_tokens=8_000,
+            elapsed_seconds=4.0,
         )
 
 
@@ -839,6 +867,7 @@ def test_phase1_emits_gradient_norm_only_on_optimizer_steps(tmp_path, monkeypatc
     from ling_phase1 import run_phase1
 
     context = _context(tmp_path)
+    monkeypatch.setattr(ling_phase1, "TRAINING_TENSORBOARD_INTERVAL_TOKENS", 8_192)
     fixture = _install_fixture(monkeypatch, context)
 
     def batches(path, tokenizer, cursor, **kwargs):
@@ -903,6 +932,8 @@ def test_training_metric_publish_rejects_a_symlink_destination(tmp_path, monkeyp
         publisher.publish(
             global_tokens=1,
             optimizer_steps=0,
+            eligible_tokens=1,
+            elapsed_seconds=1.0,
             metrics={"loss/total": 1.0},
         )
     assert external.read_text(encoding="utf-8") == "untouched"

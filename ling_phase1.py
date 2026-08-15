@@ -51,7 +51,7 @@ from ling_data import (
     verify_deferred_manifest,
     write_deferred_manifest_atomic,
 )
-from ling_dashboard import project_training_metrics
+from ling_dashboard import RAW_SECONDS_TO_TPS, project_training_metrics
 from ling_loss import AlignmentReport, TeacherTargets, alignment_loss
 from ling_launch import (
     LaunchInvocation,
@@ -73,6 +73,7 @@ from run_ling_student_oob import generate_one
 
 DEFERRED_MANIFEST_NAME = "deferred-long.json"
 TRAINING_METRICS_NAME = "metrics.jsonl"
+TRAINING_TENSORBOARD_INTERVAL_TOKENS = 2_000_000
 PHASE1_EPOCH0_CHECKPOINT_NAME = "phase1-epoch-0.pt"
 PHASE1_COMPLETE_CHECKPOINT_NAME = "phase1-complete.pt"
 PHASE1_OOB_NAME = "phase1-oob.json"
@@ -847,6 +848,14 @@ class _TrainingMetricPublisher:
         )
         self.path = self.run_dir / TRAINING_METRICS_NAME
         self.provenance = provenance
+        if type(purge_step) is not int or purge_step < 0:
+            raise ValueError("Phase 1 TensorBoard purge step must be nonnegative")
+        self._last_global_tokens = max(0, purge_step - 1)
+        self._next_tensorboard_tokens = (
+            self._last_global_tokens // TRAINING_TENSORBOARD_INTERVAL_TOKENS + 1
+        ) * TRAINING_TENSORBOARD_INTERVAL_TOKENS
+        self._pending_eligible_tokens = 0
+        self._pending_seconds = {name: 0.0 for name in RAW_SECONDS_TO_TPS}
         self.writer = _make_summary_writer(
             self.run_dir / "tensorboard" / "training", purge_step
         )
@@ -932,9 +941,25 @@ class _TrainingMetricPublisher:
         *,
         global_tokens: int,
         optimizer_steps: int,
+        eligible_tokens: int,
+        elapsed_seconds: float,
         metrics: Mapping[str, object],
     ) -> None:
         values = self._metrics(metrics)
+        if type(global_tokens) is not int or global_tokens <= self._last_global_tokens:
+            raise RuntimeError("Phase 1 training metric global tokens must increase")
+        if (
+            type(eligible_tokens) is not int
+            or eligible_tokens <= 0
+            or global_tokens - self._last_global_tokens != eligible_tokens
+        ):
+            raise RuntimeError("Phase 1 training metric eligible-token delta drift")
+        project_training_metrics(
+            values,
+            eligible_tokens=eligible_tokens,
+            global_tokens=global_tokens,
+            elapsed_seconds=elapsed_seconds,
+        )
         record = {
             "global_tokens": global_tokens,
             "optimizer_steps": optimizer_steps,
@@ -981,9 +1006,29 @@ class _TrainingMetricPublisher:
         finally:
             if descriptor is not None:
                 os.close(descriptor)
-        for name, value in project_training_metrics(values).items():
-            self.writer.add_scalar(name, value, global_tokens)
-        self.writer.flush()
+        self._pending_eligible_tokens += eligible_tokens
+        for name in RAW_SECONDS_TO_TPS:
+            if name in values:
+                self._pending_seconds[name] += values[name]
+        self._last_global_tokens = global_tokens
+        if global_tokens >= self._next_tensorboard_tokens:
+            tensorboard_values = dict(values)
+            for name, elapsed in self._pending_seconds.items():
+                if name in tensorboard_values:
+                    tensorboard_values[name] = elapsed
+            projected = project_training_metrics(
+                tensorboard_values,
+                eligible_tokens=self._pending_eligible_tokens,
+                global_tokens=global_tokens,
+                elapsed_seconds=elapsed_seconds,
+            )
+            for name, value in projected.items():
+                self.writer.add_scalar(name, value, global_tokens)
+            self.writer.flush()
+            self._pending_eligible_tokens = 0
+            self._pending_seconds = {name: 0.0 for name in RAW_SECONDS_TO_TPS}
+            while self._next_tensorboard_tokens <= global_tokens:
+                self._next_tensorboard_tokens += TRAINING_TENSORBOARD_INTERVAL_TOKENS
 
     def close(self) -> None:
         self.writer.flush()
@@ -1625,6 +1670,8 @@ def run_phase1(
                         metric_publisher.publish(
                             global_tokens=observed_tokens,
                             optimizer_steps=cursor.optimizer_steps,
+                            eligible_tokens=batch.eligible_count,
+                            elapsed_seconds=elapsed_seconds(),
                             metrics=metrics,
                         )
                     finally:
