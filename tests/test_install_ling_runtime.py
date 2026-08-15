@@ -360,6 +360,7 @@ def test_runtime_pins_are_exact() -> None:
         "fla-core": "0.5.1",
         "xformers": "0.0.35",
         "safetensors": "0.8.0",
+        "setuptools": "80.9.0",
         "apache-tvm-ffi": "0.1.11",
         "tilelang": "0.1.12",
         "nvidia-cutlass-dsl": "4.6.0",
@@ -377,6 +378,37 @@ def test_runtime_pins_are_exact() -> None:
     assert VLLM_COMMIT == "ba1cdcfcf05f581d1f58cc911644fed62317c8c6"
 
 
+def _fake_tensorboard_python(tmp_path: Path, version: str) -> Path:
+    python = tmp_path / "venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" != \"-m\" ] || [ \"$2\" != \"tensorboard.main\" ] "
+        "|| [ \"$3\" != \"--version\" ]; then\n"
+        "  exit 64\n"
+        "fi\n"
+        f"printf '%s\\n' '{version}'\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    return python
+
+
+def test_tensorboard_cli_smoke_accepts_the_exact_pinned_version(
+    tmp_path: Path,
+) -> None:
+    python = _fake_tensorboard_python(tmp_path, "2.20.0")
+
+    installer.tensorboard_cli_smoke(python)
+
+
+def test_tensorboard_cli_smoke_rejects_version_drift(tmp_path: Path) -> None:
+    python = _fake_tensorboard_python(tmp_path, "2.21.0")
+
+    with pytest.raises(RuntimeError, match="TensorBoard CLI version drift"):
+        installer.tensorboard_cli_smoke(python)
+
+
 def test_project_metadata_uses_pins_without_bypassing_custom_installers() -> None:
     payload = tomli.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
     dependencies = set(payload["project"]["dependencies"])
@@ -387,6 +419,7 @@ def test_project_metadata_uses_pins_without_bypassing_custom_installers() -> Non
         "safetensors==0.8.0",
         "pyarrow==24.0.0",
         "tensorboard==2.20.0",
+        "setuptools==80.9.0",
         "pytest==8.4.2",
         "apache-tvm-ffi==0.1.11",
         "protobuf==6.33.6",
@@ -454,6 +487,7 @@ def test_uv_lock_semantically_matches_metadata_and_has_no_custom_runtime_path() 
     assert package_versions["safetensors"] == {"0.8.0"}
     assert package_versions["pyarrow"] == {"24.0.0"}
     assert package_versions["tensorboard"] == {"2.20.0"}
+    assert package_versions["setuptools"] == {"80.9.0"}
     assert package_versions["pytest"] == {"8.4.2"}
     assert package_versions["apache-tvm-ffi"] == {"0.1.11"}
     assert package_versions["protobuf"] == {"6.33.6"}
@@ -1015,6 +1049,10 @@ def _reuse_install_fixture(
             "torch_cuda": "13.0",
         }
 
+    def tensorboard_smoke(probed_python: Path) -> None:
+        assert probed_python == python
+        events.append("tensorboard")
+
     monkeypatch.setattr(installer, "load_config", lambda _: cfg)
     monkeypatch.setattr(
         installer,
@@ -1026,6 +1064,7 @@ def _reuse_install_fixture(
     monkeypatch.setattr(installer, "_nvcc_compile_link_smoke", nvcc_smoke)
     monkeypatch.setattr(installer, "_patch_preflight", patch_preflight)
     monkeypatch.setattr(installer, "active_torch_snapshot", torch_preflight)
+    monkeypatch.setattr(installer, "tensorboard_cli_smoke", tensorboard_smoke)
     monkeypatch.setattr(installer, "build_provenance", lambda _: provenance)
     monkeypatch.setattr(
         installer,
@@ -1163,6 +1202,7 @@ def _idempotent_install_fixture(
         "_runtime_snapshot",
         lambda _: _runtime_snapshot(),
     )
+    monkeypatch.setattr(installer, "tensorboard_cli_smoke", lambda _: None)
     monkeypatch.setattr(
         installer,
         "validate_host_compiler",
@@ -1708,7 +1748,9 @@ def test_valid_reused_xformers_is_preflighted_once_and_never_rebuilt(
     assert f"packaging=={cfg.runtime.packaging}" in runtime_install
     assert f"pillow=={cfg.runtime.pillow}" in runtime_install
     assert f"fsspec=={cfg.runtime.fsspec}" in runtime_install
+    assert "setuptools==80.9.0" in runtime_install
     assert ("uv", "pip", "check", "--python", str(venv / "bin" / "python")) in commands
+    assert events.count("tensorboard") == 1
     updated_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert updated_receipt["payload"]["xformers_abi"]["build_cuda"] == 1303
 

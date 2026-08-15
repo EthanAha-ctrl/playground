@@ -20,6 +20,8 @@ from ling_contract import (
     CudaToolkitSnapshot,
     HostCompilerSnapshot,
     LingConfig,
+    RUNTIME_RECEIPT_SCHEMA_VERSION,
+    SETUPTOOLS_VERSION,
     build_installed_distribution_inventory,
     build_provenance,
     build_runtime_receipt,
@@ -42,6 +44,7 @@ REQUIRED = {
     "fla-core": "0.5.1",
     "xformers": "0.0.35",
     "safetensors": "0.8.0",
+    "setuptools": SETUPTOOLS_VERSION,
     "apache-tvm-ffi": "0.1.11",
     "tilelang": "0.1.12",
     "nvidia-cutlass-dsl": "4.6.0",
@@ -583,6 +586,7 @@ import torch
 names = (
     "transformers", "triton", "fla-core", "xformers", "safetensors",
     "pyarrow", "tensorboard", "pytest", "flashinfer-python",
+    "setuptools",
     "apache-tvm-ffi",
     "tilelang",
     "nvidia-cutlass-dsl",
@@ -681,6 +685,7 @@ def _validate_runtime_snapshot(snapshot: Mapping[str, object], config: LingConfi
         "safetensors": config.runtime.safetensors,
         "pyarrow": config.runtime.pyarrow,
         "tensorboard": config.runtime.tensorboard,
+        "setuptools": SETUPTOOLS_VERSION,
         "pytest": config.runtime.pytest,
         "flashinfer-python": config.runtime.flashinfer,
         "apache-tvm-ffi": config.runtime.apache_tvm_ffi,
@@ -699,6 +704,21 @@ def _validate_runtime_snapshot(snapshot: Mapping[str, object], config: LingConfi
         raise RuntimeError(
             "installed runtime package versions drift: "
             f"expected {expected_packages!r}, got {packages!r}"
+        )
+
+
+def tensorboard_cli_smoke(python: Path) -> None:
+    result = run(
+        [python, "-m", "tensorboard.main", "--version"],
+        cwd=REPO_ROOT,
+        capture=True,
+    )
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    actual = lines[-1] if lines else None
+    if actual != "2.20.0":
+        raise RuntimeError(
+            "TensorBoard CLI version drift: "
+            f"expected '2.20.0', got {actual!r}"
         )
 
 
@@ -819,7 +839,7 @@ def _load_existing_xformers_receipt(
         raise RuntimeError("prior Ling runtime receipt envelope schema drift")
     if (
         type(envelope["schema_version"]) is not int
-        or envelope["schema_version"] != 1
+        or envelope["schema_version"] != RUNTIME_RECEIPT_SCHEMA_VERSION
         or not isinstance(envelope["payload"], dict)
     ):
         raise RuntimeError("prior Ling runtime receipt schema version drift")
@@ -955,6 +975,7 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
             f"safetensors=={config.runtime.safetensors}",
             f"pyarrow=={config.runtime.pyarrow}",
             f"tensorboard=={config.runtime.tensorboard}",
+            f"setuptools=={SETUPTOOLS_VERSION}",
             f"pytest=={config.runtime.pytest}",
             f"flashinfer-python=={config.runtime.flashinfer}",
             f"apache-tvm-ffi=={config.runtime.apache_tvm_ffi}",
@@ -1029,6 +1050,7 @@ def install_runtime(venv: Path, source: Path, *, rebuild_xformers: bool) -> None
     )
     final_runtime = _runtime_snapshot(python)
     _validate_runtime_snapshot(final_runtime, config)
+    tensorboard_cli_smoke(python)
     provenance = build_provenance(config)
     receipt = build_runtime_receipt(
         config,
