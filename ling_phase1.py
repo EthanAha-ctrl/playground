@@ -51,6 +51,7 @@ from ling_data import (
     verify_deferred_manifest,
     write_deferred_manifest_atomic,
 )
+from ling_dashboard import project_training_metrics
 from ling_loss import AlignmentReport, TeacherTargets, alignment_loss
 from ling_launch import (
     LaunchInvocation,
@@ -980,7 +981,7 @@ class _TrainingMetricPublisher:
         finally:
             if descriptor is not None:
                 os.close(descriptor)
-        for name, value in values.items():
+        for name, value in project_training_metrics(values).items():
             self.writer.add_scalar(name, value, global_tokens)
         self.writer.flush()
 
@@ -1589,7 +1590,7 @@ def run_phase1(
                                     span.physical_row for span in cpu_batch.spans
                                 )
                         learning_rate = float(optimizer.param_groups[0]["lr"])
-                        gradient_norm = 0.0
+                        gradient_norm: float | None = None
                         before_step_tokens = cursor.global_eligible_tokens
                         if accumulation.ready:
                             learning_rate, gradient_norm = optimizer_step(
@@ -1609,7 +1610,6 @@ def run_phase1(
                         metrics.update(
                             {
                                 "optimization/learning_rate": learning_rate,
-                                "optimization/gradient_norm": gradient_norm,
                                 "performance/teacher_target_seconds": teacher_seconds,
                                 "performance/student_forward_seconds": forward_seconds,
                                 "performance/loss_backward_seconds": backward_seconds,
@@ -1620,6 +1620,8 @@ def run_phase1(
                                 "progress/optimizer_steps": cursor.optimizer_steps,
                             }
                         )
+                        if gradient_norm is not None:
+                            metrics["optimization/gradient_norm"] = gradient_norm
                         metric_publisher.publish(
                             global_tokens=observed_tokens,
                             optimizer_steps=cursor.optimizer_steps,

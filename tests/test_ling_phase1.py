@@ -770,6 +770,121 @@ def test_training_metric_reconcile_removes_a_torn_tail(tmp_path, monkeypatch):
     publisher.close()
 
 
+def test_training_metric_publish_preserves_raw_seconds_and_projects_fps(
+    tmp_path, monkeypatch
+):
+    import ling_phase1
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    writer = _Writer()
+    monkeypatch.setattr(
+        ling_phase1, "_make_summary_writer", lambda path, purge_step: writer
+    )
+    publisher = ling_phase1._TrainingMetricPublisher(
+        run_dir, _provenance(), purge_step=0
+    )
+    publisher.publish(
+        global_tokens=8_192,
+        optimizer_steps=0,
+        metrics={
+            "loss/total": 1.0,
+            "performance/teacher_target_seconds": 2.0,
+            "performance/student_forward_seconds": 0.25,
+            "performance/loss_backward_seconds": 0.5,
+        },
+    )
+    publisher.close()
+
+    record = json.loads((run_dir / "metrics.jsonl").read_text(encoding="utf-8"))
+    raw = record["metrics"]
+    assert raw["performance/teacher_target_seconds"] == 2.0
+    assert raw["performance/student_forward_seconds"] == 0.25
+    assert raw["performance/loss_backward_seconds"] == 0.5
+    assert not any(name.endswith("_fps") for name in raw)
+
+    scalars = {name: value for name, value, step in writer.scalars if step == 8_192}
+    assert scalars["performance/teacher_target_fps"] == 0.5
+    assert scalars["performance/student_forward_fps"] == 4.0
+    assert scalars["performance/loss_backward_fps"] == 2.0
+    assert "performance/teacher_target_seconds" not in scalars
+    assert "performance/student_forward_seconds" not in scalars
+    assert "performance/loss_backward_seconds" not in scalars
+
+
+@pytest.mark.parametrize("elapsed", [True, "1.0", 0.0, -1.0, float("nan"), float("inf")])
+def test_training_metric_projection_rejects_invalid_elapsed_values(elapsed):
+    from ling_dashboard import project_training_metrics
+
+    with pytest.raises((TypeError, ValueError, FloatingPointError)):
+        project_training_metrics(
+            {"performance/teacher_target_seconds": elapsed}
+        )
+
+
+def test_training_metric_projection_rejects_raw_and_derived_tag_collision():
+    from ling_dashboard import project_training_metrics
+
+    with pytest.raises(ValueError, match="collision"):
+        project_training_metrics(
+            {
+                "performance/teacher_target_seconds": 2.0,
+                "performance/teacher_target_fps": 0.5,
+            }
+        )
+
+
+def test_phase1_emits_gradient_norm_only_on_optimizer_steps(tmp_path, monkeypatch):
+    import ling_phase1
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    fixture = _install_fixture(monkeypatch, context)
+
+    def batches(path, tokenizer, cursor, **kwargs):
+        del path, tokenizer, kwargs
+        if cursor.epoch_index not in {0, 1}:
+            return
+        for row in range(16):
+            yield pack_short(
+                [_conversation(row, token_count=8_192)],
+                dummy_id=1,
+                epoch_index=cursor.epoch_index,
+                last_row=row,
+            )
+
+    monkeypatch.setattr(ling_phase1, "iter_phase1_batches", batches)
+    result = run_phase1(context, resume=None, launch=_launch(context))
+
+    records = [
+        json.loads(line)
+        for line in (context.run_dir / "metrics.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert len(records) == 32
+    norm_records = [
+        record
+        for record in records
+        if "optimization/gradient_norm" in record["metrics"]
+    ]
+    assert len(norm_records) == result.cursor.optimizer_steps == 2
+    assert all(
+        record["metrics"]["optimization/gradient_norm"] > 0
+        for record in norm_records
+    )
+    assert [record["optimizer_steps"] for record in norm_records] == [1, 2]
+
+    tensorboard_norms = [
+        (value, step)
+        for writer in fixture["writers"]
+        for name, value, step in writer.scalars
+        if name == "optimization/gradient_norm"
+    ]
+    assert len(tensorboard_norms) == 2
+    assert all(value > 0 for value, ignored in tensorboard_norms)
+
+
 def test_training_metric_publish_rejects_a_symlink_destination(tmp_path, monkeypatch):
     import ling_phase1
 
