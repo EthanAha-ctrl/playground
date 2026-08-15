@@ -3,8 +3,14 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import math
-from collections.abc import Mapping
+import os
+import stat
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Protocol
 
 
 RAW_SECONDS_TO_FPS = {
@@ -12,6 +18,23 @@ RAW_SECONDS_TO_FPS = {
     "performance/student_forward_seconds": "performance/student_forward_fps",
     "performance/loss_backward_seconds": "performance/loss_backward_fps",
 }
+
+
+class _ScalarWriter(Protocol):
+    def add_scalar(self, name: str, value: float, step: int) -> None: ...
+
+    def flush(self) -> None: ...
+
+    def close(self) -> None: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class RebuildReport:
+    records_seen: int
+    records_written: int
+    gradient_norm_points: int
+    checkpoint_tokens: int
+    emitted_tags: tuple[str, ...]
 
 
 def _metric_number(value: object, label: str) -> float:
@@ -48,4 +71,227 @@ def project_training_metrics(values: Mapping[str, object]) -> dict[str, float]:
     return dict(sorted(projected.items()))
 
 
-__all__ = ["RAW_SECONDS_TO_FPS", "project_training_metrics"]
+def _reject_symlink_ancestors(path: Path, label: str) -> Path:
+    absolute = Path(path).absolute()
+    current = Path(absolute.anchor)
+    for part in absolute.parts[1:]:
+        current /= part
+        try:
+            metadata = os.lstat(current)
+        except FileNotFoundError:
+            break
+        except OSError as error:
+            raise RuntimeError(
+                f"failed inspecting {label} path component {current}: {error}"
+            ) from error
+        if stat.S_ISLNK(metadata.st_mode):
+            raise RuntimeError(f"{label} has a symlink path component: {current}")
+    return absolute
+
+
+def _read_regular_file(path: Path, label: str) -> bytes:
+    path = _reject_symlink_ancestors(path, label)
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise RuntimeError(f"{label} requires O_NOFOLLOW support")
+    descriptor: int | None = None
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.geteuid()
+            or metadata.st_nlink != 1
+        ):
+            raise RuntimeError(f"{label} is not a safe regular file: {path}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as error:
+        raise RuntimeError(f"failed reading {label} {path}: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _integer(value: object, label: str, *, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise RuntimeError(f"{label} must be an integer at least {minimum}")
+    return value
+
+
+def _default_writer_factory(path: Path, purge_step: int) -> _ScalarWriter:
+    from torch.utils.tensorboard import SummaryWriter
+
+    return SummaryWriter(
+        log_dir=str(path),
+        purge_step=purge_step,
+        max_queue=100,
+        flush_secs=1,
+    )
+
+
+def rebuild_training_history(
+    metrics_path: Path,
+    destination: Path,
+    *,
+    checkpoint_tokens: int,
+    provenance_digest: str,
+    writer_factory: Callable[[Path, int], _ScalarWriter] | None = None,
+) -> RebuildReport:
+    """Strictly rebuild one TensorBoard training stream through a checkpoint."""
+
+    bound = _integer(checkpoint_tokens, "checkpoint tokens", minimum=1)
+    if (
+        not isinstance(provenance_digest, str)
+        or len(provenance_digest) != 64
+        or any(character not in "0123456789abcdef" for character in provenance_digest)
+    ):
+        raise ValueError("rebuild provenance digest must be lowercase SHA-256")
+    source = _reject_symlink_ancestors(Path(metrics_path), "metrics source")
+    destination = _reject_symlink_ancestors(
+        Path(destination), "TensorBoard rebuild destination"
+    )
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(
+            f"TensorBoard rebuild destination already exists: {destination}"
+        )
+    if destination.parent.is_symlink() or not destination.parent.is_dir():
+        raise FileNotFoundError(
+            f"TensorBoard rebuild destination parent is missing or unsafe: "
+            f"{destination.parent}"
+        )
+
+    encoded = _read_regular_file(source, "training metrics")
+    if not encoded or not encoded.endswith(b"\n"):
+        raise RuntimeError("training metrics must end with a complete newline")
+
+    retained: list[tuple[int, dict[str, float]]] = []
+    previous_tokens = 0
+    previous_steps = 0
+    checkpoint_found = False
+    required_seconds = set(RAW_SECONDS_TO_FPS)
+    lines = encoded.splitlines()
+    for line_number, raw_line in enumerate(lines, start=1):
+        try:
+            record = json.loads(raw_line)
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise RuntimeError(
+                f"training metrics line {line_number} is malformed JSON"
+            ) from error
+        expected = {
+            "global_tokens",
+            "optimizer_steps",
+            "metrics",
+            "provenance_digest",
+        }
+        if not isinstance(record, dict) or set(record) != expected:
+            raise RuntimeError(
+                f"training metrics line {line_number} schema mismatch"
+            )
+        if record["provenance_digest"] != provenance_digest:
+            raise RuntimeError(
+                f"training metrics provenance mismatch at line {line_number}"
+            )
+        tokens = _integer(
+            record["global_tokens"],
+            f"training metrics global tokens at line {line_number}",
+            minimum=1,
+        )
+        if tokens <= previous_tokens:
+            raise RuntimeError(
+                f"training metrics global tokens regress at line {line_number}"
+            )
+        steps = _integer(
+            record["optimizer_steps"],
+            f"training metrics optimizer steps at line {line_number}",
+            minimum=0,
+        )
+        if steps not in {previous_steps, previous_steps + 1}:
+            raise RuntimeError(
+                f"training metrics optimizer step discontinuity at line {line_number}"
+            )
+        raw_metrics = record["metrics"]
+        if not isinstance(raw_metrics, Mapping) or not raw_metrics:
+            raise RuntimeError(
+                f"training metrics payload is invalid at line {line_number}"
+            )
+        metrics = dict(raw_metrics)
+        missing_seconds = required_seconds.difference(metrics)
+        if missing_seconds:
+            raise RuntimeError(
+                f"training metrics raw seconds are missing at line {line_number}: "
+                f"{tuple(sorted(missing_seconds))}"
+            )
+        step_increment = steps == previous_steps + 1
+        norm_name = "optimization/gradient_norm"
+        if step_increment:
+            if norm_name not in metrics:
+                raise RuntimeError(
+                    f"optimizer step requires gradient norm at line {line_number}"
+                )
+            norm = _metric_number(metrics[norm_name], norm_name)
+            if norm <= 0:
+                raise ValueError(
+                    f"optimizer step gradient norm must be positive at line {line_number}"
+                )
+        elif norm_name in metrics:
+            norm = _metric_number(metrics[norm_name], norm_name)
+            if norm != 0.0:
+                raise RuntimeError(
+                    f"non-step gradient norm must be absent or legacy zero at "
+                    f"line {line_number}"
+                )
+            del metrics[norm_name]
+        projected = project_training_metrics(metrics)
+        if tokens <= bound:
+            retained.append((tokens, projected))
+        if tokens == bound:
+            checkpoint_found = True
+        previous_tokens = tokens
+        previous_steps = steps
+
+    if not checkpoint_found:
+        raise RuntimeError(
+            f"training metrics do not contain exact checkpoint tokens {bound}"
+        )
+    if not retained:
+        raise RuntimeError("training metrics rebuild retained no records")
+
+    destination.mkdir(mode=0o700)
+    factory = _default_writer_factory if writer_factory is None else writer_factory
+    writer = factory(destination, 0)
+    emitted_tags: set[str] = set()
+    try:
+        for tokens, metrics in retained:
+            for name, value in metrics.items():
+                writer.add_scalar(name, value, tokens)
+                emitted_tags.add(name)
+        writer.flush()
+    finally:
+        writer.close()
+    return RebuildReport(
+        records_seen=len(lines),
+        records_written=len(retained),
+        gradient_norm_points=sum(
+            1
+            for ignored_tokens, metrics in retained
+            if "optimization/gradient_norm" in metrics
+        ),
+        checkpoint_tokens=bound,
+        emitted_tags=tuple(sorted(emitted_tags)),
+    )
+
+
+__all__ = [
+    "RAW_SECONDS_TO_FPS",
+    "RebuildReport",
+    "project_training_metrics",
+    "rebuild_training_history",
+]
