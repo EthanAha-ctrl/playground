@@ -29,6 +29,8 @@ EOG_TOKEN = "<|role_end|>"
 EOG_TOKEN_ID = 156_895
 VOCAB_SIZE = 157_184
 DEFERRED_MANIFEST_SCHEMA_VERSION = 1
+DEFERRED_JOURNAL_SCHEMA_VERSION = 1
+DEFERRED_JOURNAL_SUFFIX = ".journal"
 _SHA256 = re.compile(r"[0-9a-f]{64}", flags=re.ASCII)
 _SEMANTIC_REJECTIONS = frozenset({"tool_sample", "over_max_context"})
 _TOKENIZER_FILES = (
@@ -608,6 +610,539 @@ def _temporary_manifest_path(path: Path) -> Path:
     return path.with_name(path.name + ".tmp")
 
 
+def _deferred_journal_path(manifest_path: Path) -> Path:
+    path = Path(manifest_path)
+    return path.with_name(path.name + DEFERRED_JOURNAL_SUFFIX)
+
+
+def _verify_deferred_ancestors(
+    path: Path,
+    artifact: str,
+    *,
+    allow_missing: bool,
+) -> None:
+    absolute = Path(os.path.abspath(os.fspath(path)))
+    parent = absolute.parent
+    current = Path(parent.anchor)
+    components = parent.parts[1:]
+    candidates = (
+        current,
+        *(
+            current.joinpath(*components[:index])
+            for index in range(1, len(components) + 1)
+        ),
+    )
+    for candidate in candidates:
+        try:
+            metadata = os.lstat(candidate)
+        except FileNotFoundError:
+            if allow_missing:
+                continue
+            raise FileNotFoundError(
+                f"deferred {artifact} ancestor is missing: {candidate}"
+            ) from None
+        except OSError as error:
+            raise RuntimeError(
+                f"failed to inspect deferred {artifact} ancestor {candidate}: {error}"
+            ) from error
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise RuntimeError(
+                f"unsafe deferred {artifact} ancestor: {candidate}"
+            )
+
+
+def _lstat_deferred_path(path: Path, artifact: str) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise RuntimeError(
+            f"failed to inspect deferred {artifact} {path}: {error}"
+        ) from error
+
+
+def _deferred_rows_equal(
+    left: Sequence[DeferredLongRow],
+    right: Sequence[DeferredLongRow],
+) -> bool:
+    return len(left) == len(right) and all(
+        left[index] == right[index] for index in range(len(left))
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _DeferredJournalState:
+    rows: list[DeferredLongRow]
+    row_count: int
+    final_digest: str
+    size_bytes: int
+    device: int
+    inode: int
+
+    def __post_init__(self) -> None:
+        count = _strict_integer(
+            self.row_count,
+            "deferred journal row count",
+            minimum=1,
+        )
+        if self.rows and len(self.rows) != count:
+            raise ValueError("collected deferred journal row count mismatch")
+        previous_row = -1
+        for row in self.rows:
+            if not isinstance(row, DeferredLongRow):
+                raise TypeError("deferred journal rows must be DeferredLongRow values")
+            if row.physical_row <= previous_row:
+                raise ValueError("deferred journal physical rows must be strictly increasing")
+            previous_row = row.physical_row
+        _validate_digest(self.final_digest, "deferred journal final digest")
+        _strict_integer(self.size_bytes, "deferred journal size", minimum=1)
+        _strict_integer(self.device, "deferred journal device", minimum=0)
+        _strict_integer(self.inode, "deferred journal inode", minimum=1)
+
+
+def _journal_header_body(provenance: Provenance) -> dict[str, object]:
+    if not isinstance(provenance, Provenance):
+        raise TypeError("deferred journal provenance must be Provenance")
+    payload = _jsonable(provenance.payload)
+    if not isinstance(payload, dict):
+        raise RuntimeError("deferred journal provenance payload must be an object")
+    return {
+        "schema_version": DEFERRED_JOURNAL_SCHEMA_VERSION,
+        "provenance": {"payload": payload, "digest": provenance.digest},
+    }
+
+
+def _journal_row_body(
+    *,
+    sequence_number: int,
+    previous_digest: str,
+    row: DeferredLongRow,
+) -> dict[str, object]:
+    sequence = _strict_integer(
+        sequence_number,
+        "deferred journal sequence_number",
+        minimum=0,
+    )
+    previous = _validate_digest(previous_digest, "deferred journal previous digest")
+    if not isinstance(row, DeferredLongRow):
+        raise TypeError("deferred journal row must be DeferredLongRow")
+    return {
+        "schema_version": DEFERRED_JOURNAL_SCHEMA_VERSION,
+        "sequence_number": sequence,
+        "previous_digest": previous,
+        "row": _jsonable(row),
+    }
+
+
+def _scan_deferred_journal(
+    path: Path,
+    provenance: Provenance,
+    *,
+    expected_rows: Sequence[DeferredLongRow] | None = None,
+    collect_rows: bool,
+) -> _DeferredJournalState | None:
+    path = Path(path)
+    if not isinstance(provenance, Provenance):
+        raise TypeError("expected deferred journal provenance must be Provenance")
+    _verify_deferred_ancestors(path, "journal", allow_missing=True)
+    metadata = _lstat_deferred_path(path, "journal")
+    if metadata is None:
+        return None
+    if (
+        stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+    ):
+        raise RuntimeError(f"deferred journal is unsafe: {path}")
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise RuntimeError("deferred journal verification requires O_NOFOLLOW support")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_dev != metadata.st_dev
+                or opened.st_ino != metadata.st_ino
+            ):
+                raise RuntimeError(
+                    f"deferred journal identity changed during verification: {path}"
+                )
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                header_encoded = handle.readline()
+                if not header_encoded:
+                    raise RuntimeError(f"deferred journal is empty/truncated: {path}")
+                if not header_encoded.endswith(b"\n"):
+                    raise RuntimeError(
+                        f"deferred journal has a truncated header record: {path}"
+                    )
+                try:
+                    header = json.loads(header_encoded)
+                except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                    raise RuntimeError("deferred journal header is malformed") from error
+                header_keys = {"schema_version", "provenance", "digest"}
+                if not isinstance(header, dict) or set(header) != header_keys:
+                    raise RuntimeError("deferred journal header schema is invalid")
+                if (
+                    type(header["schema_version"]) is not int
+                    or header["schema_version"] != DEFERRED_JOURNAL_SCHEMA_VERSION
+                ):
+                    raise RuntimeError("deferred journal schema version is unsupported")
+                provenance_payload = header["provenance"]
+                if not isinstance(provenance_payload, dict) or set(
+                    provenance_payload
+                ) != {"payload", "digest"}:
+                    raise RuntimeError("deferred journal provenance schema is invalid")
+                try:
+                    actual_provenance = Provenance(
+                        payload=provenance_payload["payload"],
+                        digest=provenance_payload["digest"],
+                    )
+                except (TypeError, ValueError, RuntimeError) as error:
+                    raise RuntimeError("deferred journal provenance is invalid") from error
+                if (
+                    actual_provenance.digest != provenance.digest
+                    or _jsonable(actual_provenance.payload)
+                    != _jsonable(provenance.payload)
+                ):
+                    raise RuntimeError("deferred journal provenance mismatch")
+                header_body = {
+                    key: header[key] for key in header_keys if key != "digest"
+                }
+                header_digest = _validate_digest(
+                    header["digest"],
+                    "deferred journal header digest",
+                )
+                expected_header_digest = hashlib.sha256(
+                    _canonical_bytes(header_body)
+                ).hexdigest()
+                if header_digest != expected_header_digest:
+                    raise RuntimeError(
+                        "deferred journal header content digest mismatch"
+                    )
+
+                rows: list[DeferredLongRow] = []
+                previous_digest = header_digest
+                previous_physical_row = -1
+                size_bytes = len(header_encoded)
+                row_keys = {field.name for field in dataclasses.fields(DeferredLongRow)}
+                record_keys = {
+                    "schema_version",
+                    "sequence_number",
+                    "previous_digest",
+                    "row",
+                    "digest",
+                }
+                row_count = 0
+                for expected_sequence, encoded in enumerate(handle):
+                    size_bytes += len(encoded)
+                    if encoded == b"\n":
+                        raise RuntimeError(
+                            "deferred journal contains an empty record at sequence "
+                            f"{expected_sequence}"
+                        )
+                    if not encoded.endswith(b"\n"):
+                        raise RuntimeError(
+                            "deferred journal has a truncated final record at sequence "
+                            f"{expected_sequence}"
+                        )
+                    try:
+                        payload = json.loads(encoded)
+                    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                        raise RuntimeError(
+                            f"deferred journal record {expected_sequence} is malformed"
+                        ) from error
+                    if not isinstance(payload, dict) or set(payload) != record_keys:
+                        raise RuntimeError(
+                            f"deferred journal record {expected_sequence} schema is invalid"
+                        )
+                    if (
+                        type(payload["schema_version"]) is not int
+                        or payload["schema_version"]
+                        != DEFERRED_JOURNAL_SCHEMA_VERSION
+                    ):
+                        raise RuntimeError(
+                            "deferred journal schema version is unsupported"
+                        )
+                    if (
+                        type(payload["sequence_number"]) is not int
+                        or payload["sequence_number"] != expected_sequence
+                    ):
+                        raise RuntimeError(
+                            "deferred journal sequence is not a continuous prefix: "
+                            f"expected {expected_sequence}, "
+                            f"got {payload['sequence_number']!r}"
+                        )
+                    if payload["previous_digest"] != previous_digest:
+                        raise RuntimeError(
+                            "deferred journal digest chain mismatch at sequence "
+                            f"{expected_sequence}"
+                        )
+                    row_payload = payload["row"]
+                    if not isinstance(row_payload, dict) or set(row_payload) != row_keys:
+                        raise RuntimeError(
+                            "deferred journal row schema is invalid at sequence "
+                            f"{expected_sequence}"
+                        )
+                    try:
+                        row = DeferredLongRow(**row_payload)
+                    except (TypeError, ValueError) as error:
+                        raise RuntimeError(
+                            "deferred journal row is invalid at sequence "
+                            f"{expected_sequence}"
+                        ) from error
+                    if row.physical_row <= previous_physical_row:
+                        raise RuntimeError(
+                            "deferred journal physical rows are duplicate or out of order at "
+                            f"sequence {expected_sequence}"
+                        )
+                    body = {
+                        key: payload[key] for key in record_keys if key != "digest"
+                    }
+                    digest = _validate_digest(
+                        payload["digest"],
+                        f"deferred journal record {expected_sequence} digest",
+                    )
+                    expected_digest = hashlib.sha256(
+                        _canonical_bytes(body)
+                    ).hexdigest()
+                    if digest != expected_digest:
+                        raise RuntimeError(
+                            "deferred journal record "
+                            f"{expected_sequence} content digest mismatch"
+                        )
+                    if expected_rows is not None:
+                        if (
+                            expected_sequence >= len(expected_rows)
+                            or row != expected_rows[expected_sequence]
+                        ):
+                            raise RuntimeError(
+                                "deferred journal rows changed before compact cleanup"
+                            )
+                    if collect_rows:
+                        rows.append(row)
+                    row_count += 1
+                    previous_physical_row = row.physical_row
+                    previous_digest = digest
+                if row_count == 0:
+                    raise RuntimeError(
+                        f"deferred journal contains no row records: {path}"
+                    )
+                if expected_rows is not None and row_count != len(expected_rows):
+                    raise RuntimeError(
+                        "deferred journal rows changed before compact cleanup"
+                    )
+                finished = os.fstat(descriptor)
+                if (
+                    finished.st_dev != opened.st_dev
+                    or finished.st_ino != opened.st_ino
+                    or finished.st_size != size_bytes
+                ):
+                    raise RuntimeError(
+                        f"deferred journal changed during verification: {path}"
+                    )
+        finally:
+            os.close(descriptor)
+    except OSError as error:
+        raise RuntimeError(f"failed reading deferred journal {path}: {error}") from error
+    return _DeferredJournalState(
+        rows=rows,
+        row_count=row_count,
+        final_digest=previous_digest,
+        size_bytes=size_bytes,
+        device=opened.st_dev,
+        inode=opened.st_ino,
+    )
+
+
+def _load_deferred_journal(
+    path: Path,
+    provenance: Provenance,
+) -> _DeferredJournalState | None:
+    return _scan_deferred_journal(
+        path,
+        provenance,
+        collect_rows=True,
+    )
+
+
+def _fsync_deferred_directory(path: Path) -> None:
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise RuntimeError("deferred directory fsync requires O_NOFOLLOW support")
+    _verify_deferred_ancestors(path, "directory", allow_missing=False)
+    try:
+        expected = os.lstat(path)
+        if stat.S_ISLNK(expected.st_mode) or not stat.S_ISDIR(expected.st_mode):
+            raise RuntimeError(f"deferred directory is unsafe: {path}")
+        directory_fd = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | os.O_NOFOLLOW,
+        )
+        try:
+            opened = os.fstat(directory_fd)
+            if (
+                not stat.S_ISDIR(opened.st_mode)
+                or opened.st_dev != expected.st_dev
+                or opened.st_ino != expected.st_ino
+            ):
+                raise RuntimeError(
+                    f"deferred directory identity changed during fsync: {path}"
+                )
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError as error:
+        raise RuntimeError(f"failed to fsync deferred directory {path}: {error}") from error
+
+
+def _append_deferred_journal(
+    path: Path,
+    row: DeferredLongRow,
+    provenance: Provenance,
+    *,
+    sequence_number: int,
+    previous_digest: str,
+    expected_size: int,
+) -> tuple[str, int]:
+    path = Path(path)
+    size = _strict_integer(expected_size, "deferred journal expected size", minimum=0)
+    supplied_previous = _validate_digest(
+        previous_digest,
+        "deferred journal previous digest",
+    )
+    header_encoded = b""
+    chained_previous = supplied_previous
+    if size == 0:
+        if sequence_number != 0 or supplied_previous != "0" * 64:
+            raise RuntimeError(
+                "new deferred journal must start at sequence zero with the zero digest"
+            )
+        header_body = _journal_header_body(provenance)
+        header_digest = hashlib.sha256(_canonical_bytes(header_body)).hexdigest()
+        header_encoded = _canonical_bytes(
+            {**header_body, "digest": header_digest}
+        ) + b"\n"
+        chained_previous = header_digest
+    body = _journal_row_body(
+        sequence_number=sequence_number,
+        previous_digest=chained_previous,
+        row=row,
+    )
+    digest = hashlib.sha256(_canonical_bytes(body)).hexdigest()
+    encoded = (
+        header_encoded
+        + _canonical_bytes({**body, "digest": digest})
+        + b"\n"
+    )
+    _verify_deferred_ancestors(path, "journal", allow_missing=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise RuntimeError(
+            f"failed to create deferred journal directory {path.parent}: {error}"
+        ) from error
+    _verify_deferred_ancestors(path, "journal", allow_missing=False)
+    try:
+        parent_stat = os.lstat(path.parent)
+    except OSError as error:
+        raise RuntimeError(
+            f"failed to inspect deferred journal directory {path.parent}: {error}"
+        ) from error
+    if stat.S_ISLNK(parent_stat.st_mode) or not stat.S_ISDIR(parent_stat.st_mode):
+        raise RuntimeError(f"deferred journal directory is unsafe: {path.parent}")
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise RuntimeError("deferred journal append requires O_NOFOLLOW support")
+    flags = (
+        os.O_WRONLY
+        | os.O_APPEND
+        | os.O_CREAT
+        | getattr(os, "O_CLOEXEC", 0)
+        | os.O_NOFOLLOW
+    )
+    try:
+        descriptor = os.open(path, flags, 0o600)
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                raise RuntimeError(f"deferred journal file is unsafe: {path}")
+            if metadata.st_size != size:
+                raise RuntimeError(
+                    "deferred journal size changed concurrently: "
+                    f"expected {size}, got {metadata.st_size}"
+                )
+            written = 0
+            while written < len(encoded):
+                count = os.write(descriptor, encoded[written:])
+                if count <= 0:
+                    raise RuntimeError("deferred journal append made no forward progress")
+                written += count
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if size == 0:
+            _fsync_deferred_directory(path.parent)
+    except OSError as error:
+        raise RuntimeError(f"failed appending deferred journal {path}: {error}") from error
+    return digest, size + len(encoded)
+
+
+def _remove_deferred_journal(
+    path: Path,
+    *,
+    expected_rows: Sequence[DeferredLongRow],
+    expected_digest: str,
+    expected_size: int,
+    provenance: Provenance,
+) -> None:
+    path = Path(path)
+    verified = _scan_deferred_journal(
+        path,
+        provenance,
+        expected_rows=expected_rows,
+        collect_rows=False,
+    )
+    if verified is None:
+        raise FileNotFoundError(
+            f"deferred journal disappeared before compact cleanup: {path}"
+        )
+    if (
+        verified.row_count != len(expected_rows)
+        or verified.final_digest != expected_digest
+        or verified.size_bytes != expected_size
+    ):
+        raise RuntimeError(
+            "deferred journal identity/content changed before compact cleanup"
+        )
+    _verify_deferred_ancestors(path, "journal", allow_missing=False)
+    try:
+        metadata = os.lstat(path)
+    except FileNotFoundError as error:
+        raise FileNotFoundError(
+            f"deferred journal disappeared before compact cleanup: {path}"
+        ) from error
+    except OSError as error:
+        raise RuntimeError(f"failed to inspect deferred journal {path}: {error}") from error
+    if (
+        stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+        or metadata.st_dev != verified.device
+        or metadata.st_ino != verified.inode
+        or metadata.st_size != verified.size_bytes
+    ):
+        raise RuntimeError(f"refusing to remove unsafe deferred journal: {path}")
+    try:
+        path.unlink()
+        _fsync_deferred_directory(path.parent)
+    except OSError as error:
+        raise RuntimeError(f"failed removing compacted deferred journal {path}: {error}") from error
+
+
 def write_deferred_manifest_atomic(
     path: Path,
     rows: Sequence[DeferredLongRow],
@@ -624,11 +1159,18 @@ def write_deferred_manifest_atomic(
     )
     del provisional
     temporary = _temporary_manifest_path(path)
-    if temporary.exists() or temporary.is_symlink():
+    _verify_deferred_ancestors(path, "manifest", allow_missing=True)
+    temporary_metadata = _lstat_deferred_path(temporary, "manifest temporary")
+    if temporary_metadata is not None:
         raise FileExistsError(f"stale deferred-manifest temporary path exists: {temporary}")
-    if path.is_symlink() or (path.exists() and not path.is_file()):
+    target_metadata = _lstat_deferred_path(path, "manifest")
+    if target_metadata is not None and (
+        stat.S_ISLNK(target_metadata.st_mode)
+        or not stat.S_ISREG(target_metadata.st_mode)
+        or target_metadata.st_nlink != 1
+    ):
         raise RuntimeError(f"deferred manifest target is unsafe: {path}")
-    if path.exists():
+    if target_metadata is not None:
         existing = verify_deferred_manifest(path, provenance)
         if len(records) < len(existing.rows) or records[: len(existing.rows)] != existing.rows:
             raise RuntimeError("deferred manifest update violates the immutable continuous prefix")
@@ -638,8 +1180,7 @@ def write_deferred_manifest_atomic(
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as error:
         raise RuntimeError(f"failed to create deferred manifest directory {path.parent}: {error}") from error
-    if path.parent.is_symlink() or not path.parent.is_dir():
-        raise RuntimeError(f"deferred manifest directory is unsafe: {path.parent}")
+    _verify_deferred_ancestors(path, "manifest", allow_missing=False)
 
     body = _manifest_body(records, provenance)
     digest = hashlib.sha256(_canonical_bytes(body)).hexdigest()
@@ -650,23 +1191,25 @@ def write_deferred_manifest_atomic(
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        _fsync_deferred_directory(path.parent)
     except OSError as error:
         raise RuntimeError(f"failed to publish deferred manifest {path}: {error}") from error
 
 
-def verify_deferred_manifest(path: Path, provenance: Provenance) -> DeferredManifest:
+def _verify_deferred_manifest_file(
+    path: Path,
+    provenance: Provenance,
+) -> DeferredManifest:
     path = Path(path)
     if not isinstance(provenance, Provenance):
         raise TypeError("expected deferred manifest provenance must be Provenance")
-    temporary = _temporary_manifest_path(path)
-    if temporary.exists() or temporary.is_symlink():
-        raise FileExistsError(f"stale deferred-manifest temporary path exists: {temporary}")
-    if path.is_symlink() or not path.is_file():
+    _verify_deferred_ancestors(path, "manifest", allow_missing=True)
+    metadata = _lstat_deferred_path(path, "manifest")
+    if metadata is None or (
+        stat.S_ISLNK(metadata.st_mode)
+        or not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+    ):
         raise FileNotFoundError(f"deferred manifest is missing or unsafe: {path}")
     try:
         raw = path.read_bytes()
@@ -714,6 +1257,17 @@ def verify_deferred_manifest(path: Path, provenance: Provenance) -> DeferredMani
         rows=rows,
         digest=digest,
     )
+
+
+def verify_deferred_manifest(path: Path, provenance: Provenance) -> DeferredManifest:
+    path = Path(path)
+    _verify_deferred_ancestors(path, "manifest", allow_missing=True)
+    temporary = _temporary_manifest_path(path)
+    if _lstat_deferred_path(temporary, "manifest temporary") is not None:
+        raise FileExistsError(
+            f"stale deferred-manifest temporary path exists: {temporary}"
+        )
+    return _verify_deferred_manifest_file(path, provenance)
 
 
 def sample_offsets(file_size: int, count: int) -> tuple[int, ...]:
@@ -876,6 +1430,63 @@ def _deferred_row(conversation: LogicalConversation) -> DeferredLongRow:
     )
 
 
+def _reconcile_epoch0_deferred_compaction(
+    manifest_path: Path,
+    journal_path: Path,
+    journal_state: _DeferredJournalState | None,
+    provenance: Provenance,
+) -> _DeferredJournalState | None:
+    if journal_state is None:
+        return None
+    _verify_deferred_ancestors(manifest_path, "manifest", allow_missing=True)
+    if _lstat_deferred_path(manifest_path, "manifest") is None:
+        return journal_state
+
+    manifest = _verify_deferred_manifest_file(manifest_path, provenance)
+    temporary = _temporary_manifest_path(manifest_path)
+    if _lstat_deferred_path(temporary, "manifest temporary") is not None:
+        if manifest.rows:
+            raise RuntimeError(
+                "compact temporary cannot coexist with a compact nonempty manifest"
+            )
+        try:
+            staged = _verify_deferred_manifest_file(temporary, provenance)
+        except (FileNotFoundError, RuntimeError, TypeError, ValueError) as error:
+            raise RuntimeError(
+                f"compact temporary is invalid and cannot be reconciled: {temporary}"
+            ) from error
+        if not _deferred_rows_equal(staged.rows, journal_state.rows):
+            raise RuntimeError("compact temporary does not match deferred journal")
+        try:
+            os.replace(temporary, manifest_path)
+            _fsync_deferred_directory(manifest_path.parent)
+        except OSError as error:
+            raise RuntimeError(
+                f"failed completing deferred manifest compact replace: {error}"
+            ) from error
+        _remove_deferred_journal(
+            journal_path,
+            expected_rows=journal_state.rows,
+            expected_digest=journal_state.final_digest,
+            expected_size=journal_state.size_bytes,
+            provenance=provenance,
+        )
+        return None
+
+    if manifest.rows:
+        if not _deferred_rows_equal(manifest.rows, journal_state.rows):
+            raise RuntimeError("compact manifest does not match deferred journal")
+        _remove_deferred_journal(
+            journal_path,
+            expected_rows=journal_state.rows,
+            expected_digest=journal_state.final_digest,
+            expected_size=journal_state.size_bytes,
+            provenance=provenance,
+        )
+        return None
+    return journal_state
+
+
 def _validate_phase1_cursor(cursor: TrainingCursor) -> None:
     if not isinstance(cursor, TrainingCursor):
         raise TypeError("phase1 cursor must be a TrainingCursor")
@@ -897,8 +1508,22 @@ def _load_manifest_for_epoch(
     provenance: Provenance,
     cursor: TrainingCursor,
 ) -> DeferredManifest:
-    if path.exists() or path.is_symlink():
+    _verify_deferred_ancestors(path, "manifest", allow_missing=True)
+    if _lstat_deferred_path(path, "manifest") is not None:
         return verify_deferred_manifest(path, provenance)
+    journal_path = _deferred_journal_path(path)
+    try:
+        journal_metadata = os.lstat(journal_path)
+    except FileNotFoundError:
+        journal_metadata = None
+    except OSError as error:
+        raise RuntimeError(
+            f"failed to inspect orphan deferred journal {journal_path}: {error}"
+        ) from error
+    if journal_metadata is not None:
+        raise FileExistsError(
+            f"orphan deferred journal exists without its manifest: {journal_path}"
+        )
     if cursor.epoch_index == 0 and cursor.physical_row == -1:
         write_deferred_manifest_atomic(path, (), provenance)
         return verify_deferred_manifest(path, provenance)
@@ -921,13 +1546,36 @@ def iter_phase1_batches(
     path = Path(path)
     if path.is_symlink() or not path.is_file():
         raise FileNotFoundError(f"structured corpus is missing or unsafe: {path}")
-    if cursor.epoch_index == 2:
-        verify_deferred_manifest(deferred_manifest_path, provenance)
-        return
-    _strict_integer(dummy_id, "dummy_id", minimum=0)
     manifest_path = Path(deferred_manifest_path)
+    journal_path = _deferred_journal_path(manifest_path)
+    journal_state = _load_deferred_journal(journal_path, provenance)
+    if cursor.epoch_index in {1, 2} and journal_state is not None:
+        raise RuntimeError(
+            f"epoch {cursor.epoch_index} refuses residual deferred journal: {journal_path}"
+        )
+    if cursor.epoch_index == 2:
+        verify_deferred_manifest(manifest_path, provenance)
+        return
+    journal_state = _reconcile_epoch0_deferred_compaction(
+        manifest_path,
+        journal_path,
+        journal_state,
+        provenance,
+    )
+    _strict_integer(dummy_id, "dummy_id", minimum=0)
     manifest = _load_manifest_for_epoch(manifest_path, provenance, cursor)
-    manifest_rows = list(manifest.rows)
+    if journal_state is not None and manifest.rows:
+        raise RuntimeError(
+            "residual deferred journal cannot coexist with a compact nonempty manifest"
+        )
+    manifest_rows = (
+        journal_state.rows if journal_state is not None else list(manifest.rows)
+    )
+    journal_previous_digest = (
+        journal_state.final_digest if journal_state is not None else "0" * 64
+    )
+    journal_size = journal_state.size_bytes if journal_state is not None else 0
+    journal_append_allowed = not manifest.rows
     manifest_index = sum(row.physical_row <= cursor.physical_row for row in manifest_rows)
     pending: list[LogicalConversation] = []
     pending_tokens = 0
@@ -973,8 +1621,21 @@ def iter_phase1_batches(
                                 f"expected {expected!r}, got {actual!r}"
                             )
                     elif cursor.epoch_index == 0:
+                        if not journal_append_allowed:
+                            raise RuntimeError(
+                                "compact deferred manifest cannot be extended during epoch 0 resume"
+                            )
+                        journal_previous_digest, journal_size = (
+                            _append_deferred_journal(
+                                journal_path,
+                                actual,
+                                provenance,
+                                sequence_number=len(manifest_rows),
+                                previous_digest=journal_previous_digest,
+                                expected_size=journal_size,
+                            )
+                        )
                         manifest_rows.append(actual)
-                        write_deferred_manifest_atomic(manifest_path, manifest_rows, provenance)
                     else:
                         raise RuntimeError(
                             f"unexpected deferred row {physical_row} during epoch 1 verification"
@@ -1029,6 +1690,18 @@ def iter_phase1_batches(
         expected = manifest_rows[manifest_index]
         raise RuntimeError(
             f"expected deferred row {expected.physical_row} before corpus EOF"
+        )
+    if cursor.epoch_index == 0 and journal_size > 0:
+        write_deferred_manifest_atomic(manifest_path, manifest_rows, provenance)
+        compact = verify_deferred_manifest(manifest_path, provenance)
+        if compact.rows != tuple(manifest_rows):
+            raise RuntimeError("deferred manifest compact verification row drift")
+        _remove_deferred_journal(
+            journal_path,
+            expected_rows=manifest_rows,
+            expected_digest=journal_previous_digest,
+            expected_size=journal_size,
+            provenance=provenance,
         )
     if pending:
         yield pack_short(
