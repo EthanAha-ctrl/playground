@@ -2116,6 +2116,8 @@ def test_runtime_receipt_validates_its_digest_and_current_build_state(
         "current_abi",
         "runtime_bool_type",
         "setuptools_version",
+        "setuptools_missing",
+        "setuptools_extra",
         "host_compiler",
         "cuda_toolkit_receipt",
         "cuda_toolkit_current",
@@ -2173,6 +2175,10 @@ def test_runtime_receipt_or_current_state_drift_is_fatal(
         receipt["payload"]["runtime"]["cuda_available"] = 1
     elif drift == "setuptools_version":
         receipt["payload"]["runtime"]["packages"]["setuptools"] = "84.0.0"
+    elif drift == "setuptools_missing":
+        del receipt["payload"]["runtime"]["packages"]["setuptools"]
+    elif drift == "setuptools_extra":
+        receipt["payload"]["runtime"]["packages"]["setuptools-extra"] = "80.9.0"
     elif drift == "host_compiler":
         receipt["payload"]["host_compiler"]["cxx_version"] = "16.1.1"
     elif drift == "cuda_toolkit_receipt":

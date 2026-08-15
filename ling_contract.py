@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -1520,43 +1521,56 @@ def validate_xformers_snapshot(
     )
 
 
-def _expected_runtime_snapshot(config: LingConfig) -> dict[str, object]:
+def _expected_runtime_snapshot(
+    config: LingConfig,
+    *,
+    schema_version: int = RUNTIME_RECEIPT_SCHEMA_VERSION,
+) -> dict[str, object]:
+    if schema_version not in {
+        LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION,
+        RUNTIME_RECEIPT_SCHEMA_VERSION,
+    }:
+        raise RuntimeError(
+            f"unsupported runtime receipt schema version: {schema_version!r}"
+        )
+    packages = {
+        "transformers": config.runtime.transformers,
+        "triton": config.runtime.triton,
+        "fla-core": config.runtime.fla_core,
+        "xformers": config.runtime.xformers,
+        "safetensors": config.runtime.safetensors,
+        "pyarrow": config.runtime.pyarrow,
+        "tensorboard": config.runtime.tensorboard,
+        "pytest": config.runtime.pytest,
+        "flashinfer-python": config.runtime.flashinfer,
+        "apache-tvm-ffi": config.runtime.apache_tvm_ffi,
+        "tilelang": config.runtime.tilelang,
+        "nvidia-cutlass-dsl": config.runtime.nvidia_cutlass_dsl,
+        "nvidia-cutlass-dsl-libs-base": (
+            config.runtime.nvidia_cutlass_dsl_libs_base
+        ),
+        "nvidia-cutlass-dsl-libs-core": (
+            config.runtime.nvidia_cutlass_dsl_libs_core
+        ),
+        "nvidia-cutlass-dsl-libs-cu12": (
+            config.runtime.nvidia_cutlass_dsl_libs_cu12
+        ),
+        "nvidia-cutlass-dsl-libs-cu13": (
+            config.runtime.nvidia_cutlass_dsl_libs_cu13
+        ),
+        "protobuf": config.runtime.protobuf,
+        "packaging": config.runtime.packaging,
+        "pillow": config.runtime.pillow,
+        "fsspec": config.runtime.fsspec,
+    }
+    if schema_version == RUNTIME_RECEIPT_SCHEMA_VERSION:
+        packages["setuptools"] = SETUPTOOLS_VERSION
     return {
         "python": config.runtime.python,
         "torch": config.runtime.torch,
         "torch_cuda": config.runtime.torch_cuda,
         "cuda_available": True,
-        "packages": {
-            "transformers": config.runtime.transformers,
-            "triton": config.runtime.triton,
-            "fla-core": config.runtime.fla_core,
-            "xformers": config.runtime.xformers,
-            "safetensors": config.runtime.safetensors,
-            "pyarrow": config.runtime.pyarrow,
-            "tensorboard": config.runtime.tensorboard,
-            "setuptools": SETUPTOOLS_VERSION,
-            "pytest": config.runtime.pytest,
-            "flashinfer-python": config.runtime.flashinfer,
-            "apache-tvm-ffi": config.runtime.apache_tvm_ffi,
-            "tilelang": config.runtime.tilelang,
-            "nvidia-cutlass-dsl": config.runtime.nvidia_cutlass_dsl,
-            "nvidia-cutlass-dsl-libs-base": (
-                config.runtime.nvidia_cutlass_dsl_libs_base
-            ),
-            "nvidia-cutlass-dsl-libs-core": (
-                config.runtime.nvidia_cutlass_dsl_libs_core
-            ),
-            "nvidia-cutlass-dsl-libs-cu12": (
-                config.runtime.nvidia_cutlass_dsl_libs_cu12
-            ),
-            "nvidia-cutlass-dsl-libs-cu13": (
-                config.runtime.nvidia_cutlass_dsl_libs_cu13
-            ),
-            "protobuf": config.runtime.protobuf,
-            "packaging": config.runtime.packaging,
-            "pillow": config.runtime.pillow,
-            "fsspec": config.runtime.fsspec,
-        },
+        "packages": packages,
     }
 
 
@@ -1689,6 +1703,7 @@ def _validate_runtime_receipt_payload(
     xformers_snapshot: Mapping[str, object],
     installed_inventories: Mapping[str, InstalledDistributionInventory],
     cuda_toolkit: Mapping[str, object] | CudaToolkitSnapshot,
+    schema_version: int = RUNTIME_RECEIPT_SCHEMA_VERSION,
 ) -> None:
     _require_receipt_keys(
         payload,
@@ -1818,7 +1833,7 @@ def _validate_runtime_receipt_payload(
     runtime = payload["runtime"]
     _require_runtime_receipt_exact(
         runtime,
-        _expected_runtime_snapshot(config),
+        _expected_runtime_snapshot(config, schema_version=schema_version),
         "runtime receipt installed package snapshot",
     )
 
@@ -1975,6 +1990,232 @@ def validate_runtime_receipt(
     if not isinstance(vllm_patch, dict):
         raise RuntimeError("runtime receipt vLLM patch section is malformed")
     _validate_current_vllm_state(config, vllm_patch)
+
+
+def _runtime_receipt_identity(path: Path) -> tuple[int, int, int, int, int]:
+    try:
+        metadata = os.lstat(path)
+    except OSError as error:
+        raise RuntimeError(f"failed inspecting runtime receipt {path}: {error}") from error
+    if stat.S_ISLNK(metadata.st_mode):
+        raise RuntimeError(f"runtime receipt is an unsafe symlink: {path}")
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise RuntimeError(f"runtime receipt is unsafe: {path}")
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_nlink,
+    )
+
+
+def _runtime_receipt_fstat_identity(
+    metadata: os.stat_result,
+) -> tuple[int, int, int, int, int]:
+    return (
+        metadata.st_dev,
+        metadata.st_ino,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_nlink,
+    )
+
+
+def _read_all_descriptor(descriptor: int) -> bytes:
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(descriptor, 1024 * 1024)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
+def _validate_receipt_envelope_digest(
+    envelope: object,
+    *,
+    expected_schema_version: int,
+) -> Mapping[str, object]:
+    if not isinstance(envelope, dict):
+        raise RuntimeError("runtime receipt root is not an object")
+    _require_receipt_keys(
+        envelope,
+        {"schema_version", "payload", "digest"},
+        "envelope",
+    )
+    schema_version = envelope["schema_version"]
+    if type(schema_version) is not int or schema_version != expected_schema_version:
+        raise RuntimeError(
+            "runtime receipt schema version drift: "
+            f"expected {expected_schema_version}, got {schema_version!r}"
+        )
+    payload = envelope["payload"]
+    digest = envelope["digest"]
+    if not isinstance(payload, dict) or not isinstance(digest, str):
+        raise RuntimeError("runtime receipt payload or digest is malformed")
+    expected_digest = _canonical_digest(
+        {"schema_version": schema_version, "payload": payload}
+    )
+    if digest != expected_digest:
+        raise RuntimeError(
+            f"runtime receipt digest mismatch: expected {expected_digest}, got {digest!r}"
+        )
+    return payload
+
+
+def migrate_runtime_receipt_v1_to_v2(
+    config: LingConfig,
+    receipt_path: Path,
+    *,
+    provenance: Provenance,
+    xformers_snapshot: Mapping[str, object],
+    installed_inventories: Mapping[str, InstalledDistributionInventory],
+    cuda_toolkit: Mapping[str, object] | CudaToolkitSnapshot,
+    runtime_snapshot: Mapping[str, object],
+) -> Mapping[str, object]:
+    """Atomically migrate one exact legacy runtime receipt to schema v2."""
+
+    path = Path(receipt_path).absolute()
+    temporary = path.with_name(path.name + ".v2.tmp")
+    initial_identity = _runtime_receipt_identity(path)
+    source_descriptor: int | None = None
+    temporary_descriptor: int | None = None
+    temporary_created = False
+    published = False
+    try:
+        source_descriptor = os.open(
+            path,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+        if _runtime_receipt_fstat_identity(os.fstat(source_descriptor)) != initial_identity:
+            raise RuntimeError("runtime receipt source identity changed while opening")
+        source_bytes = _read_all_descriptor(source_descriptor)
+        if _runtime_receipt_fstat_identity(os.fstat(source_descriptor)) != initial_identity:
+            raise RuntimeError("runtime receipt source identity changed while reading")
+        try:
+            legacy_envelope = json.loads(source_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise RuntimeError("legacy runtime receipt is malformed") from error
+        legacy_payload = _validate_receipt_envelope_digest(
+            legacy_envelope,
+            expected_schema_version=LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION,
+        )
+        _validate_runtime_receipt_payload(
+            legacy_payload,
+            config,
+            provenance=provenance,
+            xformers_snapshot=xformers_snapshot,
+            installed_inventories=installed_inventories,
+            cuda_toolkit=cuda_toolkit,
+            schema_version=LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION,
+        )
+        legacy_vllm_patch = legacy_payload["vllm_patch"]
+        if not isinstance(legacy_vllm_patch, dict):
+            raise RuntimeError("legacy runtime receipt vLLM patch is malformed")
+        _validate_current_vllm_state(config, legacy_vllm_patch)
+        _require_runtime_receipt_exact(
+            dict(runtime_snapshot),
+            _expected_runtime_snapshot(config),
+            "current runtime snapshot for receipt migration",
+        )
+
+        migrated_payload = copy.deepcopy(dict(legacy_payload))
+        migrated_runtime = migrated_payload.get("runtime")
+        if not isinstance(migrated_runtime, dict):
+            raise RuntimeError("legacy runtime receipt runtime section is malformed")
+        migrated_packages = migrated_runtime.get("packages")
+        if not isinstance(migrated_packages, dict):
+            raise RuntimeError("legacy runtime receipt package section is malformed")
+        migrated_packages["setuptools"] = SETUPTOOLS_VERSION
+        _validate_runtime_receipt_payload(
+            migrated_payload,
+            config,
+            provenance=provenance,
+            xformers_snapshot=xformers_snapshot,
+            installed_inventories=installed_inventories,
+            cuda_toolkit=cuda_toolkit,
+        )
+        migrated_vllm_patch = migrated_payload["vllm_patch"]
+        if not isinstance(migrated_vllm_patch, dict):
+            raise RuntimeError("migrated runtime receipt vLLM patch is malformed")
+        _validate_current_vllm_state(config, migrated_vllm_patch)
+
+        envelope_body = {
+            "schema_version": RUNTIME_RECEIPT_SCHEMA_VERSION,
+            "payload": migrated_payload,
+        }
+        migrated_envelope: dict[str, object] = {
+            **envelope_body,
+            "digest": _canonical_digest(envelope_body),
+        }
+        encoded = (
+            json.dumps(
+                migrated_envelope,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode("utf-8")
+            + b"\n"
+        )
+        try:
+            temporary_descriptor = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                stat.S_IMODE(os.fstat(source_descriptor).st_mode),
+            )
+        except FileExistsError:
+            raise FileExistsError(
+                f"runtime receipt migration temporary already exists: {temporary}"
+            ) from None
+        temporary_created = True
+        offset = 0
+        while offset < len(encoded):
+            written = os.write(temporary_descriptor, encoded[offset:])
+            if written <= 0:
+                raise RuntimeError("runtime receipt migration temporary write stalled")
+            offset += written
+        os.fsync(temporary_descriptor)
+
+        if _runtime_receipt_identity(path) != initial_identity:
+            raise RuntimeError("runtime receipt source identity changed before replace")
+        current_source = _read_all_descriptor(source_descriptor)
+        if (
+            _runtime_receipt_fstat_identity(os.fstat(source_descriptor))
+            != initial_identity
+            or hashlib.sha256(current_source).digest()
+            != hashlib.sha256(source_bytes).digest()
+        ):
+            raise RuntimeError("runtime receipt source identity changed before replace")
+        temporary_identity = _runtime_receipt_fstat_identity(
+            os.fstat(temporary_descriptor)
+        )
+        if _runtime_receipt_identity(temporary) != temporary_identity:
+            raise RuntimeError("runtime receipt migration temporary identity changed")
+
+        os.replace(temporary, path)
+        published = True
+        parent_descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(parent_descriptor)
+        finally:
+            os.close(parent_descriptor)
+        validate_runtime_receipt(
+            config,
+            path,
+            provenance=provenance,
+            xformers_snapshot=xformers_snapshot,
+            installed_inventories=installed_inventories,
+            cuda_toolkit=cuda_toolkit,
+        )
+        return migrated_envelope
+    finally:
+        if temporary_descriptor is not None:
+            os.close(temporary_descriptor)
+        if source_descriptor is not None:
+            os.close(source_descriptor)
+        if temporary_created and not published and os.path.lexists(temporary):
+            os.unlink(temporary)
 
 
 def _current_xformers_snapshot() -> dict[str, object]:
