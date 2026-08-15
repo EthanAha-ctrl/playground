@@ -28,9 +28,15 @@ CONNECTOR_PATH = Path(
     "vllm/distributed/kv_transfer/kv_connector/v1/"
     "example_hidden_states_connector.py"
 )
+KV_CACHE_UTILS_PATH = Path("vllm/v1/core/kv_cache_utils.py")
+ATTN_UTILS_PATH = Path("vllm/v1/worker/gpu/attn_utils.py")
+GPU_MODEL_RUNNER_PATH = Path("vllm/v1/worker/gpu_model_runner.py")
 PREIMAGES = {
     MODEL_PATH: "da00743087b350e5c9f734df7f957e5d19c3309362587e4868914612d55c4aa9",
     CONNECTOR_PATH: "f7addcd445c0e55581d475beba99351f67d1539608ff73d1d5b158db84f160a7",
+    KV_CACHE_UTILS_PATH: "7789a6c9f1f0663f2d0a199909ee9699d045c08782cd7f9c978ad0d6ed0ac7da",
+    ATTN_UTILS_PATH: "5f889b6694eb83cdfa1f2d099e646e2c985d5213a68168edc821038de58946a0",
+    GPU_MODEL_RUNNER_PATH: "36dc040b14a00ee787243082f6596f33fb631f89ed85acf06e1822a531d55c9a",
 }
 
 
@@ -148,6 +154,313 @@ def connector_module(patched_vllm_tree: Path):
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture(scope="session")
+def kv_cache_utils_module(patched_vllm_tree: Path):
+    module_name = "vllm.v1.core._ling_kv_cache_contract_test"
+    spec = importlib.util.spec_from_file_location(
+        module_name, patched_vllm_tree / KV_CACHE_UTILS_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="session")
+def attn_utils_module(patched_vllm_tree: Path):
+    module_name = "vllm.v1.worker.gpu._ling_attn_utils_contract_test"
+    spec = importlib.util.spec_from_file_location(
+        module_name, patched_vllm_tree / ATTN_UTILS_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="session")
+def gpu_model_runner_module(patched_vllm_tree: Path, attn_utils_module):
+    module_name = "vllm.v1.worker._ling_gpu_model_runner_contract_test"
+    spec = importlib.util.spec_from_file_location(
+        module_name, patched_vllm_tree / GPU_MODEL_RUNNER_PATH
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    canonical_attn_utils = "vllm.v1.worker.gpu.attn_utils"
+    previous_attn_utils = sys.modules.get(canonical_attn_utils)
+    sys.modules[canonical_attn_utils] = attn_utils_module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if previous_attn_utils is None:
+            del sys.modules[canonical_attn_utils]
+        else:
+            sys.modules[canonical_attn_utils] = previous_attn_utils
+    return module
+
+
+def _tiny_packed_mamba_geometry():
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    page_size_bytes = 8
+    block_stride = 24
+    num_blocks = 3
+    layer_names = ("mamba.0", "mamba.1")
+    spec = MambaSpec(
+        block_size=1,
+        shapes=((page_size_bytes,),),
+        dtypes=(torch.int8,),
+        mamba_cache_mode="none",
+    )
+    group = SimpleNamespace(
+        kv_cache_group_id=0,
+        kv_cache_spec=spec,
+        backend=None,
+        layer_names=list(layer_names),
+    )
+    kv_cache_config = SimpleNamespace(
+        kv_cache_tensors=[
+            SimpleNamespace(
+                block_stride=block_stride,
+                offset=offset,
+                shared_by=[layer_name],
+            )
+            for offset, layer_name in zip((0, 8), layer_names)
+        ]
+    )
+    backing = torch.zeros(num_blocks * block_stride, dtype=torch.int8)
+    raw_tensors = {layer_name: backing for layer_name in layer_names}
+    return group, kv_cache_config, raw_tensors
+
+
+def _assert_two_layer_packed_mamba_views(views) -> None:
+    layer_a = views["mamba.0"]
+    layer_b = views["mamba.1"]
+    assert layer_a.shape == (3, 1, 1, 8)
+    assert layer_b.shape == (3, 1, 1, 8)
+    assert layer_a.stride(0) == 24
+    assert layer_b.stride(0) == 24
+    assert layer_a.storage_offset() == 0
+    assert layer_b.storage_offset() == 8
+    for block in range(3):
+        layer_a[block].fill_(11 + block)
+        layer_b[block].fill_(21 + block)
+    physical = layer_a.untyped_storage()
+    assert physical.nbytes() == 72
+    backing = torch.empty(0, dtype=torch.int8).set_(physical, 0, (3, 24))
+    for block in range(3):
+        assert torch.equal(
+            backing[block, :8],
+            torch.full((8,), 11 + block, dtype=torch.int8),
+        )
+        assert torch.equal(
+            backing[block, 8:16],
+            torch.full((8,), 21 + block, dtype=torch.int8),
+        )
+        assert torch.count_nonzero(backing[block, 16:]) == 0
+
+
+def test_packed_mamba_views_keep_layers_and_blocks_disjoint(
+    attn_utils_module,
+) -> None:
+    num_blocks = 3
+    page_size_bytes = 8
+    block_stride = 24
+    backing = torch.zeros(num_blocks * block_stride, dtype=torch.int8)
+
+    layer_a = attn_utils_module._reshape_mamba_kv_cache(
+        backing,
+        page_size_bytes,
+        num_blocks,
+        packing=(0, block_stride),
+    )
+    layer_b = attn_utils_module._reshape_mamba_kv_cache(
+        backing,
+        page_size_bytes,
+        num_blocks,
+        packing=(8, block_stride),
+    )
+
+    assert layer_a.shape == (num_blocks, 1, 1, page_size_bytes)
+    assert layer_b.shape == (num_blocks, 1, 1, page_size_bytes)
+    assert layer_a.stride(0) == block_stride
+    assert layer_b.stride(0) == block_stride
+    assert layer_a.storage_offset() == 0
+    assert layer_b.storage_offset() == 8
+
+    for block in range(num_blocks):
+        layer_a[block].fill_(11 + block)
+        layer_b[block].fill_(21 + block)
+
+    physical = backing.view(num_blocks, block_stride)
+    for block in range(num_blocks):
+        assert torch.equal(
+            physical[block, :8],
+            torch.full((8,), 11 + block, dtype=torch.int8),
+        )
+        assert torch.equal(
+            physical[block, 8:16],
+            torch.full((8,), 21 + block, dtype=torch.int8),
+        )
+        assert torch.count_nonzero(physical[block, 16:]) == 0
+
+
+def test_both_worker_paths_apply_packed_mamba_geometry(
+    attn_utils_module,
+    gpu_model_runner_module,
+) -> None:
+    group, kv_cache_config, raw_tensors = _tiny_packed_mamba_geometry()
+    standalone_views = attn_utils_module._reshape_kv_cache(
+        [group],
+        raw_tensors,
+        cache_dtype="auto",
+        kernel_block_sizes=[1],
+        shared_kv_cache_layers={},
+        kv_cache_config=kv_cache_config,
+    )
+    _assert_two_layer_packed_mamba_views(standalone_views)
+
+    group, kv_cache_config, raw_tensors = _tiny_packed_mamba_geometry()
+    runner = SimpleNamespace(
+        kv_cache_config=kv_cache_config,
+        runner_only_attn_layers=set(),
+        _kv_cache_spec_attn_group_iterator=lambda: iter((group,)),
+    )
+    legacy_views = gpu_model_runner_module.GPUModelRunner._reshape_kv_cache_tensors(
+        runner,
+        raw_tensors,
+        kernel_block_sizes=[1],
+    )
+    _assert_two_layer_packed_mamba_views(legacy_views)
+
+
+def test_packed_mamba_view_rejects_page_crossing_block_stride(
+    attn_utils_module,
+) -> None:
+    backing = torch.zeros(48, dtype=torch.int8)
+
+    with pytest.raises(ValueError, match="exceeds packed block stride"):
+        attn_utils_module._reshape_mamba_kv_cache(
+            backing,
+            page_size_bytes=9,
+            num_blocks=2,
+            packing=(16, 24),
+        )
+
+
+def test_packed_mamba_view_rejects_backing_size_drift(
+    attn_utils_module,
+) -> None:
+    backing = torch.zeros(49, dtype=torch.int8)
+
+    with pytest.raises(ValueError, match="backing size does not match"):
+        attn_utils_module._reshape_mamba_kv_cache(
+            backing,
+            page_size_bytes=8,
+            num_blocks=2,
+            packing=(0, 24),
+        )
+
+
+def _ling_cache_config(max_model_len: int):
+    return SimpleNamespace(
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+        speculative_config=SimpleNamespace(),
+        kv_transfer_config=SimpleNamespace(
+            kv_connector_extra_config={"enable_cross_layers_blocks": True}
+        ),
+        cache_config=SimpleNamespace(
+            mamba_cache_mode="none",
+            num_gpu_blocks_override=None,
+            block_size=1_024,
+            enable_prefix_caching=False,
+            prefix_match_unit=None,
+        ),
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+        model_config=SimpleNamespace(max_model_len=max_model_len),
+    )
+
+
+def _ling_cache_specs(max_model_len: int):
+    from vllm.v1.kv_cache_interface import (
+        HiddenStateCacheSpec,
+        MLAAttentionSpec,
+        MambaSpec,
+    )
+
+    common_page = 1_179_648
+    specs = {}
+    for layer in range(24):
+        if (layer + 1) % 4:
+            specs[f"kda.{layer}"] = MambaSpec(
+                block_size=max_model_len,
+                shapes=((1,),),
+                dtypes=(torch.bfloat16,),
+                page_size_padded=common_page,
+                mamba_cache_mode="none",
+            )
+        else:
+            specs[f"mla.{layer}"] = MLAAttentionSpec(
+                block_size=1_024,
+                num_kv_heads=1,
+                head_size=576,
+                dtype=torch.bfloat16,
+            )
+    specs["hidden"] = HiddenStateCacheSpec(
+        block_size=1_024,
+        num_kv_heads=13,
+        head_size=1_536,
+        dtype=torch.bfloat16,
+    )
+    return specs
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "expected_memory", "expected_scheduler_block"),
+    (
+        (8_193, 421_724_160, 8_389_632),
+        (131_073, 6_249_185_280, 134_218_752),
+    ),
+)
+def test_ling_hidden_cache_uses_memory_optimal_packed_pages(
+    kv_cache_utils_module,
+    max_model_len: int,
+    expected_memory: int,
+    expected_scheduler_block: int,
+) -> None:
+    config = _ling_cache_config(max_model_len)
+
+    groups = kv_cache_utils_module.get_kv_cache_groups(
+        config,
+        _ling_cache_specs(max_model_len),
+    )
+
+    assert [len(group.layer_names) for group in groups] == [6, 6, 6, 6, 1]
+    hidden_group = groups[-1]
+    assert hidden_group.kv_cache_spec.block_size == 192
+    assert hidden_group.kv_cache_spec.page_size_padded is None
+    assert hidden_group.kv_cache_spec.page_size_bytes == 192 * 13 * 1_536 * 2
+    assert kv_cache_utils_module._use_packed_kv_cache_config(config, groups)
+    required = kv_cache_utils_module._max_memory_usage_bytes_from_groups(
+        config,
+        groups,
+    )
+    assert required == expected_memory
+    cache_config = kv_cache_utils_module.get_kv_cache_config_from_groups(
+        config,
+        groups,
+        80 * 1024**3,
+    )
+    assert cache_config.num_blocks == 11_202
+    assert kv_cache_utils_module.resolve_kv_cache_block_sizes(
+        cache_config,
+        config,
+    ) == (expected_scheduler_block, expected_scheduler_block)
 
 
 class _IdentityInputNorm(torch.nn.Module):
@@ -683,6 +996,16 @@ def test_custom_request_filename_is_rejected_instead_of_ignored(
 def test_nonzero_tp_rank_is_fatal(connector_module) -> None:
     with pytest.raises(RuntimeError, match="TP rank zero"):
         connector_module._require_ling_tp_rank_zero(1)
+
+
+@pytest.mark.parametrize("drift", [False, None, 1, "true"])
+def test_packed_cross_layer_cache_requires_literal_true(
+    connector_module,
+    drift,
+) -> None:
+    with pytest.raises(RuntimeError, match="packed cross-layer blocks"):
+        connector_module._require_ling_packed_cache(drift)
+    connector_module._require_ling_packed_cache(True)
 
 
 def test_request_id_cannot_escape_strict_storage_directory(connector_module) -> None:

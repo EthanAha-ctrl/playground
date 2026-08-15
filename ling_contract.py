@@ -531,6 +531,9 @@ _CANONICAL_PAYLOAD: dict[str, object] = {
         "vllm_patch_preimages": {
             "vllm/model_executor/models/bailing_moe_v3.py": "da00743087b350e5c9f734df7f957e5d19c3309362587e4868914612d55c4aa9",
             "vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py": "f7addcd445c0e55581d475beba99351f67d1539608ff73d1d5b158db84f160a7",
+            "vllm/v1/core/kv_cache_utils.py": "7789a6c9f1f0663f2d0a199909ee9699d045c08782cd7f9c978ad0d6ed0ac7da",
+            "vllm/v1/worker/gpu/attn_utils.py": "5f889b6694eb83cdfa1f2d099e646e2c985d5213a68168edc821038de58946a0",
+            "vllm/v1/worker/gpu_model_runner.py": "36dc040b14a00ee787243082f6596f33fb631f89ed85acf06e1822a531d55c9a",
         },
         "allowed_dirty_files": {
             "requirements/cuda.txt": "b9e6be351509b7a05a0411338f25763a23315d3fef821c9476766b14e386f732",
