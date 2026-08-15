@@ -172,6 +172,8 @@ def test_real_combined_teacher_student_8192_step_checkpoint_resume(
         publisher.publish(
             global_tokens=8192,
             optimizer_steps=1,
+            eligible_tokens=8192,
+            elapsed_seconds=1.0,
             metrics={
                 "loss/total": report.total,
                 "performance/teacher_target_seconds": teacher_target_seconds,

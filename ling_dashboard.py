@@ -51,20 +51,27 @@ def project_training_metrics(
     values: Mapping[str, object],
     *,
     eligible_tokens: int,
-    global_tokens: int,
-    elapsed_seconds: float,
+    global_tokens: int | None = None,
+    elapsed_seconds: float | None = None,
 ) -> dict[str, float]:
     """Project durable raw metrics into the requested TensorBoard units."""
 
     if not isinstance(values, Mapping) or not values:
         raise TypeError("training metric projection requires a nonempty mapping")
     eligible = _integer(eligible_tokens, "eligible tokens", minimum=1)
-    global_count = _integer(global_tokens, "global tokens", minimum=1)
-    if eligible > global_count:
-        raise ValueError("eligible tokens cannot exceed global tokens")
-    elapsed_total = _metric_number(elapsed_seconds, "elapsed seconds")
-    if elapsed_total <= 0:
-        raise ValueError("elapsed seconds must be positive")
+    if (global_tokens is None) != (elapsed_seconds is None):
+        raise ValueError(
+            "global tokens and elapsed seconds must be provided together"
+        )
+    global_count: int | None = None
+    elapsed_total: float | None = None
+    if global_tokens is not None and elapsed_seconds is not None:
+        global_count = _integer(global_tokens, "global tokens", minimum=1)
+        if eligible > global_count:
+            raise ValueError("eligible tokens cannot exceed global tokens")
+        elapsed_total = _metric_number(elapsed_seconds, "elapsed seconds")
+        if elapsed_total <= 0:
+            raise ValueError("elapsed seconds must be positive")
     projected: dict[str, float] = {}
     for name, value in values.items():
         if not isinstance(name, str) or not name:
@@ -87,7 +94,8 @@ def project_training_metrics(
             "training metric projection collision with derived tag: "
             f"{END_TO_END_TPS!r}"
         )
-    projected[END_TO_END_TPS] = global_count / elapsed_total
+    if global_count is not None and elapsed_total is not None:
+        projected[END_TO_END_TPS] = global_count / elapsed_total
     return dict(sorted(projected.items()))
 
 
@@ -162,12 +170,20 @@ def rebuild_training_history(
     destination: Path,
     *,
     checkpoint_tokens: int,
+    checkpoint_elapsed_seconds: float,
+    interval_tokens: int = 2_000_000,
     provenance_digest: str,
     writer_factory: Callable[[Path, int], _ScalarWriter] | None = None,
 ) -> RebuildReport:
     """Strictly rebuild one TensorBoard training stream through a checkpoint."""
 
     bound = _integer(checkpoint_tokens, "checkpoint tokens", minimum=1)
+    interval = _integer(interval_tokens, "TensorBoard interval tokens", minimum=1)
+    checkpoint_elapsed = _metric_number(
+        checkpoint_elapsed_seconds, "checkpoint elapsed seconds"
+    )
+    if checkpoint_elapsed <= 0:
+        raise ValueError("checkpoint elapsed seconds must be positive")
     if (
         not isinstance(provenance_digest, str)
         or len(provenance_digest) != 64
@@ -197,6 +213,11 @@ def rebuild_training_history(
     previous_steps = 0
     checkpoint_found = False
     required_seconds = set(RAW_SECONDS_TO_TPS)
+    next_emit_tokens = interval
+    bucket_tokens = 0
+    bucket_seconds = {name: 0.0 for name in RAW_SECONDS_TO_TPS}
+    bucket_latest_metrics: dict[str, object] | None = None
+    bucket_latest_norm: float | None = None
     lines = encoded.splitlines()
     for line_number, raw_line in enumerate(lines, start=1):
         try:
@@ -228,6 +249,7 @@ def rebuild_training_history(
             raise RuntimeError(
                 f"training metrics global tokens regress at line {line_number}"
             )
+        token_delta = tokens - previous_tokens
         steps = _integer(
             record["optimizer_steps"],
             f"training metrics optimizer steps at line {line_number}",
@@ -249,6 +271,13 @@ def rebuild_training_history(
                 f"training metrics raw seconds are missing at line {line_number}: "
                 f"{tuple(sorted(missing_seconds))}"
             )
+        for seconds_name in RAW_SECONDS_TO_TPS:
+            seconds = _metric_number(metrics[seconds_name], seconds_name)
+            if seconds <= 0:
+                raise ValueError(
+                    f"training metric {seconds_name} must be positive at "
+                    f"line {line_number}"
+                )
         step_increment = steps == previous_steps + 1
         norm_name = "optimization/gradient_norm"
         if step_increment:
@@ -269,14 +298,33 @@ def rebuild_training_history(
                     f"line {line_number}"
                 )
             del metrics[norm_name]
-        projected = project_training_metrics(
-            metrics,
-            eligible_tokens=tokens - previous_tokens,
-            global_tokens=tokens,
-            elapsed_seconds=float(tokens),
-        )
+        project_training_metrics(metrics, eligible_tokens=token_delta)
         if tokens <= bound:
-            retained.append((tokens, projected))
+            bucket_tokens += token_delta
+            for seconds_name in RAW_SECONDS_TO_TPS:
+                bucket_seconds[seconds_name] += float(metrics[seconds_name])
+            bucket_latest_metrics = metrics
+            if norm_name in metrics:
+                bucket_latest_norm = float(metrics[norm_name])
+            if tokens >= next_emit_tokens or tokens == bound:
+                aggregated = dict(bucket_latest_metrics)
+                for seconds_name, seconds in bucket_seconds.items():
+                    aggregated[seconds_name] = seconds
+                if bucket_latest_norm is not None:
+                    aggregated[norm_name] = bucket_latest_norm
+                projected = project_training_metrics(
+                    aggregated,
+                    eligible_tokens=bucket_tokens,
+                    global_tokens=(tokens if tokens == bound else None),
+                    elapsed_seconds=(checkpoint_elapsed if tokens == bound else None),
+                )
+                retained.append((tokens, projected))
+                bucket_tokens = 0
+                bucket_seconds = {name: 0.0 for name in RAW_SECONDS_TO_TPS}
+                bucket_latest_metrics = None
+                bucket_latest_norm = None
+                while next_emit_tokens <= tokens:
+                    next_emit_tokens += interval
         if tokens == bound:
             checkpoint_found = True
         previous_tokens = tokens

@@ -64,6 +64,8 @@ def _rebuild(
     records: list[dict[str, object]],
     *,
     checkpoint_tokens: int,
+    checkpoint_elapsed_seconds: float = 10.0,
+    interval_tokens: int = 2_000_000,
 ):
     metrics_path = tmp_path / "metrics.jsonl"
     original = _write(metrics_path, records)
@@ -79,28 +81,33 @@ def _rebuild(
         metrics_path,
         destination,
         checkpoint_tokens=checkpoint_tokens,
+        checkpoint_elapsed_seconds=checkpoint_elapsed_seconds,
+        interval_tokens=interval_tokens,
         provenance_digest=PROVENANCE,
         writer_factory=writer_factory,
     )
     return report, writer, factory_calls, metrics_path, original, destination
 
 
-def test_rebuild_projects_fps_removes_legacy_zero_and_truncates_to_checkpoint(
+def test_rebuild_aggregates_tps_removes_legacy_zero_and_truncates_to_checkpoint(
     tmp_path,
 ):
     records = [
-        _record(8_192, 0, norm=0.0),
-        _record(16_384, 1, norm=0.75),
-        _record(24_576, 1, norm=0.0),
+        _record(1_000_000, 0, norm=0.0),
+        _record(2_000_000, 1, norm=0.75),
+        _record(2_500_000, 1, norm=0.0),
     ]
     report, writer, calls, metrics_path, original, destination = _rebuild(
-        tmp_path, records, checkpoint_tokens=16_384
+        tmp_path,
+        records,
+        checkpoint_tokens=2_000_000,
+        checkpoint_elapsed_seconds=800.0,
     )
 
     assert report.records_seen == 3
-    assert report.records_written == 2
+    assert report.records_written == 1
     assert report.gradient_norm_points == 1
-    assert report.checkpoint_tokens == 16_384
+    assert report.checkpoint_tokens == 2_000_000
     assert calls == [(destination, 0)]
     assert destination.is_dir()
     assert writer.flushed >= 1
@@ -110,16 +117,18 @@ def test_rebuild_projects_fps_removes_legacy_zero_and_truncates_to_checkpoint(
     by_step: dict[int, dict[str, float]] = {}
     for name, value, step in writer.scalars:
         by_step.setdefault(step, {})[name] = value
-    assert set(by_step) == {8_192, 16_384}
-    assert by_step[8_192]["performance/teacher_target_fps"] == 0.5
-    assert by_step[8_192]["performance/student_forward_fps"] == 4.0
-    assert by_step[8_192]["performance/loss_backward_fps"] == 2.0
-    assert "optimization/gradient_norm" not in by_step[8_192]
-    assert by_step[16_384]["optimization/gradient_norm"] == 0.75
+    assert set(by_step) == {2_000_000}
+    point = by_step[2_000_000]
+    assert point["performance/teacher_target_tokens_per_second"] == 500_000.0
+    assert point["performance/student_forward_tokens_per_second"] == 4_000_000.0
+    assert point["performance/loss_backward_tokens_per_second"] == 2_000_000.0
+    assert point["performance/end_to_end_tokens_per_second"] == 2_500.0
+    assert point["optimization/gradient_norm"] == 0.75
+    assert not any(name.endswith("_fps") for name in point)
     assert not any(
         name.endswith("_seconds") for name, ignored_value, ignored_step in writer.scalars
     )
-    assert all(step <= 16_384 for ignored_name, ignored_value, step in writer.scalars)
+    assert all(step <= 2_000_000 for ignored_name, ignored_value, step in writer.scalars)
 
 
 @pytest.mark.parametrize(
@@ -162,6 +171,7 @@ def test_rebuild_rejects_inconsistent_history(tmp_path, records, match):
             metrics_path,
             tmp_path / "rebuilt",
             checkpoint_tokens=16_384,
+            checkpoint_elapsed_seconds=10.0,
             provenance_digest=PROVENANCE,
             writer_factory=lambda path, purge_step: _Writer(),
         )
@@ -177,6 +187,7 @@ def test_rebuild_rejects_nonpositive_elapsed_value(tmp_path):
             metrics_path,
             tmp_path / "rebuilt",
             checkpoint_tokens=8_192,
+            checkpoint_elapsed_seconds=10.0,
             provenance_digest=PROVENANCE,
             writer_factory=lambda path, purge_step: _Writer(),
         )
@@ -196,6 +207,7 @@ def test_rebuild_rejects_torn_jsonl_tail(tmp_path):
             metrics_path,
             tmp_path / "rebuilt",
             checkpoint_tokens=8_192,
+            checkpoint_elapsed_seconds=10.0,
             provenance_digest=PROVENANCE,
             writer_factory=lambda path, purge_step: _Writer(),
         )
@@ -213,6 +225,7 @@ def test_rebuild_rejects_symlink_destination(tmp_path):
             metrics_path,
             destination,
             checkpoint_tokens=8_192,
+            checkpoint_elapsed_seconds=10.0,
             provenance_digest=PROVENANCE,
             writer_factory=lambda path, purge_step: _Writer(),
         )
