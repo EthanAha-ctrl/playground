@@ -1,0 +1,811 @@
+from __future__ import annotations
+
+import dataclasses
+import gc
+import hashlib
+import json
+import math
+import weakref
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+
+import ling_checkpoint
+from ling_checkpoint import MILESTONE_INTERVAL_TOKENS
+from ling_contract import Provenance, RunContext, load_config
+from ling_data import CorpusEstimate, LogicalConversation, pack_short, sample_offsets
+from ling_loss import AlignmentReport, TeacherTargets
+from ling_student import StudentForward
+
+
+def _provenance() -> Provenance:
+    payload = {"fixture": "phase1"}
+    encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+    return Provenance(payload, hashlib.sha256(encoded).hexdigest())
+
+
+def _context(tmp_path: Path) -> RunContext:
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text('{"fixture":true}\n', encoding="utf-8")
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text('{"fixture":true}\n', encoding="utf-8")
+    config = load_config(Path("configs/ling_router_distillation.json"))
+    config = dataclasses.replace(
+        config,
+        paths=dataclasses.replace(
+            config.paths,
+            structured_corpus=corpus,
+            eval_prompts=prompts,
+            output_root=tmp_path / "run",
+        ),
+    )
+    return RunContext(config, config.paths.output_root, _provenance())
+
+
+def _conversation(row: int, token_count: int = 12) -> LogicalConversation:
+    return LogicalConversation(
+        input_ids=tuple(range(10, 10 + token_count)),
+        valid_mask=(True,) * token_count,
+        eligible_mask=(True,) * token_count,
+        assistant_prefix_ids=(7,),
+        physical_row=row,
+    )
+
+
+class _TinyStudent(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.tensor(0.5, dtype=torch.bfloat16))
+
+    def forward(self, input_ids, attention, *, return_logits=False):
+        del attention, return_logits
+        hidden = self.weight.expand(input_ids.numel(), 1)
+        return StudentForward((hidden,) * 12, hidden, None)
+
+
+class _Writer:
+    def __init__(self) -> None:
+        self.scalars: list[tuple[str, float, int]] = []
+        self.flushed = 0
+        self.closed = 0
+
+    def add_scalar(self, name: str, value: float, step: int) -> None:
+        self.scalars.append((name, value, step))
+
+    def flush(self) -> None:
+        self.flushed += 1
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class _Teacher:
+    instances: list["_Teacher"] = []
+
+    def __init__(self, config) -> None:
+        self.config = config
+        self.requests: list[tuple[tuple[int, ...], ...]] = []
+        self.target_refs: list[weakref.ReferenceType[TeacherTargets]] = []
+        self.closed = False
+        self.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        self.closed = True
+
+    def collect(self, requests):
+        streams = tuple(tuple(request.token_ids) for request in requests)
+        self.requests.append(streams)
+        targets = []
+        for stream in streams:
+            token_ids = torch.tensor(stream, dtype=torch.int64)
+            hidden = tuple(
+                torch.full((len(stream), 1), 0.25, dtype=torch.bfloat16)
+                for _ in range(12)
+            )
+            target = TeacherTargets(
+                hidden,
+                torch.full((len(stream), 1), 0.25, dtype=torch.bfloat16),
+                token_ids,
+            )
+            self.target_refs.append(weakref.ref(target))
+            targets.append(target)
+        return tuple(targets)
+
+
+def _assemble_width_one(batch, logical):
+    storage = torch.zeros((13, batch.input_ids.numel(), 1), dtype=torch.bfloat16)
+    for span, target in zip(batch.spans, logical, strict=True):
+        for slot, hidden in enumerate(target.router_inputs):
+            storage[slot, span.start : span.stop].copy_(hidden)
+        storage[-1, span.start : span.stop].copy_(target.final_output)
+    assembled = TeacherTargets(
+        tuple(storage[index] for index in range(12)),
+        storage[-1],
+        batch.input_ids.clone(),
+    )
+    _ASSEMBLED_REFS.append(weakref.ref(assembled))
+    return assembled
+
+
+_ASSEMBLED_REFS: list[weakref.ReferenceType[TeacherTargets]] = []
+
+
+def _loss(teacher, student, mask):
+    del teacher
+    total = (student.final_output[mask].float() - 1.0).square().mean()
+    metric = total.detach()
+    return AlignmentReport(
+        total=total,
+        component_mse=(metric,) * 13,
+        component_cosine_loss=(metric,) * 13,
+        metrics={"loss/total": metric},
+    )
+
+
+def _install_fixture(monkeypatch, context: RunContext, *, trace_rows: bool = True):
+    import ling_phase1
+
+    _Teacher.instances.clear()
+    _ASSEMBLED_REFS.clear()
+    estimate_calls: list[tuple[Path, int]] = []
+    writers: list[_Writer] = []
+    students: list[_TinyStudent] = []
+    optimizers: list[torch.optim.Optimizer] = []
+
+    monkeypatch.setenv("FLA_FLASH_KDA", "0")
+    monkeypatch.setenv("FLA_TILELANG", "0")
+    monkeypatch.setenv("FLA_CONV_BACKEND", "triton")
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    monkeypatch.setattr(ling_phase1, "validate_runtime", lambda config, require_cuda: object())
+    monkeypatch.setattr(ling_phase1, "build_provenance", lambda config: context.provenance)
+    class Tokenizer:
+        bos_token_id = 1
+
+    monkeypatch.setattr(ling_phase1, "_load_official_tokenizer", lambda config: Tokenizer())
+
+    def estimate(path, tokenizer, sample_count):
+        del tokenizer
+        estimate_calls.append((Path(path), sample_count))
+        stat = Path(path).stat()
+        return CorpusEstimate(
+            file_size=stat.st_size,
+            mtime_ns=stat.st_mtime_ns,
+            offsets=sample_offsets(stat.st_size, 1),
+            sampled_rows=1,
+            accepted_short_rows=1,
+            deferred_rows=0,
+            semantic_rejections={},
+            token_quantiles={"p0": 12, "p25": 12, "p50": 12, "p75": 12, "p100": 12},
+            estimated_epoch_eligible_tokens=12,
+            tokenizer_hashes={"tokenizer.json": "0" * 64},
+        )
+
+    monkeypatch.setattr(ling_phase1, "estimate_epoch_tokens", estimate)
+    def build_student(config, device):
+        del config
+        student = _TinyStudent().to(device)
+        students.append(student)
+        return student
+
+    monkeypatch.setattr(ling_phase1, "_build_initialized_student", build_student)
+    real_build_optimizer = ling_phase1._build_optimizer
+
+    def build_optimizer(config, parameters):
+        optimizer = real_build_optimizer(config, parameters)
+        optimizers.append(optimizer)
+        return optimizer
+
+    monkeypatch.setattr(ling_phase1, "_build_optimizer", build_optimizer)
+    monkeypatch.setattr(ling_phase1, "LingTeacher", _Teacher)
+    monkeypatch.setattr(ling_phase1, "_load_phase1_eval_prompts", lambda *args: (object(),))
+    monkeypatch.setattr(ling_phase1, "assemble_physical_targets", _assemble_width_one)
+    monkeypatch.setattr(ling_phase1, "alignment_loss", _loss)
+    monkeypatch.setattr(ling_phase1, "_require_cuda_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(ling_phase1, "_cuda_synchronize", lambda device: None)
+    monkeypatch.setattr(ling_phase1, "_cuda_memory", lambda device: (0, 0))
+    monkeypatch.setattr(
+        ling_phase1,
+        "_evaluate_live",
+        lambda student, prompts, teacher: {"eval/non_finite_count": 0.0},
+    )
+
+    def writer_factory(path, purge_step):
+        del path, purge_step
+        writer = _Writer()
+        writers.append(writer)
+        return writer
+
+    monkeypatch.setattr(ling_phase1, "_make_summary_writer", writer_factory)
+
+    def batches(path, tokenizer, cursor, **kwargs):
+        del path, tokenizer, kwargs
+        if cursor.epoch_index in {0, 1}:
+            yield pack_short(
+                [_conversation(0)],
+                dummy_id=1,
+                epoch_index=cursor.epoch_index,
+                last_row=0,
+            )
+
+    monkeypatch.setattr(ling_phase1, "iter_phase1_batches", batches)
+
+    def oob(student, tokenizer, prompts, destination, provenance):
+        del student, tokenizer, prompts
+        payload = {"provenance_digest": provenance.digest, "status": "complete"}
+        if destination.exists():
+            assert json.loads(destination.read_text()) == payload
+            return destination
+        destination.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        return destination
+
+    monkeypatch.setattr(ling_phase1, "_run_phase1_oob", oob)
+    if trace_rows:
+        monkeypatch.setattr(
+            ling_phase1,
+            "_new_test_row_trace",
+            lambda: {0: [], 1: []},
+            raising=False,
+        )
+    return {
+        "estimate_calls": estimate_calls,
+        "writers": writers,
+        "students": students,
+        "optimizers": optimizers,
+    }
+
+
+def _assert_tree_equal(actual, expected):
+    if isinstance(expected, torch.Tensor):
+        torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+        return
+    if isinstance(expected, dict):
+        assert set(actual) == set(expected)
+        for key in expected:
+            _assert_tree_equal(actual[key], expected[key])
+        return
+    if isinstance(expected, (list, tuple)):
+        assert len(actual) == len(expected)
+        for actual_value, expected_value in zip(actual, expected, strict=True):
+            _assert_tree_equal(actual_value, expected_value)
+        return
+    assert actual == expected
+
+
+def test_environment_contract_rejects_every_missing_or_drifted_value(monkeypatch):
+    from ling_phase1 import validate_phase1_environment
+
+    required = {
+        "FLA_FLASH_KDA": "0",
+        "FLA_TILELANG": "0",
+        "FLA_CONV_BACKEND": "triton",
+        "VLLM_USE_V2_MODEL_RUNNER": "0",
+        "VLLM_USE_FLASHINFER_SAMPLER": "0",
+    }
+    for name, value in required.items():
+        monkeypatch.setenv(name, value)
+    validate_phase1_environment()
+    for name in required:
+        monkeypatch.delenv(name)
+        with pytest.raises(RuntimeError, match=name):
+            validate_phase1_environment()
+        monkeypatch.setenv(name, required[name])
+    monkeypatch.setenv("FLA_CONV_BACKEND", "eager")
+    with pytest.raises(RuntimeError, match="FLA_CONV_BACKEND"):
+        validate_phase1_environment()
+
+
+def test_kda_fp32_parameters_use_native_bf16_adamw_moments():
+    import ling_phase1
+
+    class Attention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.A_log = nn.Parameter(torch.tensor([0.25], dtype=torch.float32))
+            self.dt_bias = nn.Parameter(torch.tensor([0.5], dtype=torch.float32))
+
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attention = Attention()
+            self.weight = nn.Parameter(torch.tensor([0.75], dtype=torch.bfloat16))
+
+    class Student(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.ModuleList([Block()])
+
+    student = Student()
+    parameters = ling_phase1._trainable_parameters(student)
+    config = load_config(Path("configs/ling_router_distillation.json"))
+    optimizer = ling_phase1._build_optimizer(config, parameters)
+    before = tuple(parameter.detach().clone() for parameter in parameters)
+    gradients = tuple(2.0 * parameter.detach().float() for parameter in parameters)
+    loss = sum(parameter.float().square().sum() for parameter in parameters)
+    accumulator = ling_checkpoint.TokenWeightedAccumulator(1, 100.0)
+    accumulator.backward(loss, valid_positions=1, eligible_tokens=1)
+    accumulator.step(optimizer, parameters)
+    beta1, beta2 = config.optimizer.betas
+    for parameter, old, gradient in zip(parameters, before, gradients, strict=True):
+        state = optimizer.state[parameter]
+        native_gradient = gradient.to(parameter.dtype)
+        expected_first = torch.zeros_like(old, dtype=torch.bfloat16)
+        expected_second = torch.zeros_like(old, dtype=torch.bfloat16)
+        if parameter.dtype is torch.bfloat16:
+            expected_first.lerp_(native_gradient, 1.0 - beta1)
+            expected_second.mul_(beta2).addcmul_(
+                native_gradient,
+                native_gradient,
+                value=1.0 - beta2,
+            )
+            denominator = expected_second.sqrt().div(math.sqrt(1.0 - beta2))
+            denominator.add_(config.optimizer.eps)
+            expected_parameter = old.clone().mul_(
+                1.0 - config.optimizer.peak_lr * config.optimizer.weight_decay
+            )
+            expected_parameter.addcdiv_(
+                expected_first,
+                denominator,
+                value=-(config.optimizer.peak_lr / (1.0 - beta1)),
+            )
+        else:
+            first_float = expected_first.float().mul_(beta1)
+            first_float.add_(native_gradient, alpha=1.0 - beta1)
+            expected_first.copy_(first_float)
+            second_float = expected_second.float().mul_(beta2)
+            second_float.addcmul_(
+                native_gradient, native_gradient, value=1.0 - beta2
+            )
+            expected_second.copy_(second_float)
+            denominator = expected_second.float().sqrt().div(
+                math.sqrt(1.0 - beta2)
+            )
+            denominator.add_(config.optimizer.eps)
+            expected_parameter = old.clone().mul_(
+                1.0 - config.optimizer.peak_lr * config.optimizer.weight_decay
+            )
+            expected_parameter.addcdiv_(
+                expected_first.float(),
+                denominator,
+                value=-(config.optimizer.peak_lr / (1.0 - beta1)),
+            )
+        torch.testing.assert_close(parameter, expected_parameter, rtol=0, atol=0)
+        torch.testing.assert_close(state["exp_avg"], expected_first, rtol=0, atol=0)
+        torch.testing.assert_close(state["exp_avg_sq"], expected_second, rtol=0, atol=0)
+        assert state["exp_avg"].dtype is torch.bfloat16
+        assert state["exp_avg_sq"].dtype is torch.bfloat16
+        assert state["step"].device.type == "cpu"
+        if parameter.dtype is torch.float32:
+            assert state["step"].dtype is torch.int64
+        else:
+            assert state["step"].dtype is torch.float32
+        assert state["step"].item() == 1
+        assert torch.isfinite(state["exp_avg"]).all()
+        assert torch.isfinite(state["exp_avg_sq"]).all()
+    optimizer_state = optimizer.state_dict()
+    assert optimizer_state["body_indices"] == tuple(
+        index
+        for index, parameter in enumerate(parameters)
+        if parameter.dtype is torch.bfloat16
+    )
+    assert optimizer_state["fp32_indices"] == tuple(
+        index
+        for index, parameter in enumerate(parameters)
+        if parameter.dtype is torch.float32
+    )
+    scheduler = ling_checkpoint.TokenCosineScheduler(100, 0.1, 1e-3, 0.1)
+    learning_rate = scheduler.apply(optimizer, 17)
+    assert {group["lr"] for group in optimizer.param_groups} == {learning_rate}
+    optimizer_state = optimizer.state_dict()
+    resumed_student = Student()
+    resumed_parameters = ling_phase1._trainable_parameters(resumed_student)
+    resumed_optimizer = ling_phase1._build_optimizer(config, resumed_parameters)
+    resumed_optimizer.load_state_dict(optimizer_state)
+    _assert_tree_equal(resumed_optimizer.state_dict(), optimizer_state)
+    for parameter in resumed_parameters:
+        assert resumed_optimizer.state[parameter]["exp_avg"].dtype is torch.bfloat16
+        assert resumed_optimizer.state[parameter]["exp_avg_sq"].dtype is torch.bfloat16
+
+
+def test_logical_teacher_requests_preserve_spans_and_exclude_dummy():
+    from ling_phase1 import logical_teacher_requests
+
+    first = _conversation(4, 3)
+    second = _conversation(9, 2)
+    batch = pack_short([first, second], dummy_id=1, epoch_index=0, last_row=9)
+    requests = logical_teacher_requests(batch)
+    assert tuple(request.token_ids for request in requests) == (
+        first.input_ids,
+        second.input_ids,
+    )
+    assert sum(len(request.token_ids) for request in requests) == 5
+
+
+def test_persisted_census_detects_corpus_and_tokenizer_drift(tmp_path):
+    from ling_phase1 import verify_persisted_census
+
+    corpus = tmp_path / "corpus.jsonl"
+    corpus.write_text("{}\n", encoding="utf-8")
+    tokenizer_root = tmp_path / "tokenizer"
+    tokenizer_root.mkdir()
+    tokenizer_file = tokenizer_root / "tokenizer.json"
+    tokenizer_file.write_bytes(b"tokenizer")
+    digest = hashlib.sha256(b"tokenizer").hexdigest()
+    stat = corpus.stat()
+    estimate = CorpusEstimate(
+        file_size=stat.st_size,
+        mtime_ns=stat.st_mtime_ns,
+        offsets=sample_offsets(stat.st_size, 1),
+        sampled_rows=1,
+        accepted_short_rows=1,
+        deferred_rows=0,
+        semantic_rejections={},
+        token_quantiles={"p0": 1, "p25": 1, "p50": 1, "p75": 1, "p100": 1},
+        estimated_epoch_eligible_tokens=1,
+        tokenizer_hashes={"tokenizer.json": digest},
+    )
+
+    class Tokenizer:
+        name_or_path = str(tokenizer_root)
+
+    verify_persisted_census(corpus, Tokenizer(), estimate)
+    tokenizer_file.write_bytes(b"drift")
+    with pytest.raises(RuntimeError, match="tokenizer hash drift"):
+        verify_persisted_census(corpus, Tokenizer(), estimate)
+    tokenizer_file.write_bytes(b"tokenizer")
+    corpus.write_text("{}\n{}\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="corpus census drift"):
+        verify_persisted_census(corpus, Tokenizer(), estimate)
+
+
+def test_training_metric_reconcile_removes_a_torn_tail(tmp_path, monkeypatch):
+    import ling_phase1
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    writer = _Writer()
+    monkeypatch.setattr(
+        ling_phase1, "_make_summary_writer", lambda path, purge_step: writer
+    )
+    publisher = ling_phase1._TrainingMetricPublisher(
+        run_dir, _provenance(), purge_step=0
+    )
+    valid = {
+        "global_tokens": 0,
+        "optimizer_steps": 0,
+        "metrics": {"loss/total": 1.0},
+        "provenance_digest": _provenance().digest,
+    }
+    expected = (
+        json.dumps(valid, separators=(",", ":"), sort_keys=True) + "\n"
+    ).encode()
+    publisher.path.write_bytes(expected + b'{"torn":')
+    publisher.reconcile(0)
+    assert publisher.path.read_bytes() == expected
+    publisher.close()
+
+
+def test_training_metric_publish_rejects_a_symlink_destination(tmp_path, monkeypatch):
+    import ling_phase1
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    external = tmp_path / "external.jsonl"
+    external.write_text("untouched", encoding="utf-8")
+    (run_dir / "metrics.jsonl").symlink_to(external)
+    monkeypatch.setattr(
+        ling_phase1, "_make_summary_writer", lambda path, purge_step: _Writer()
+    )
+    publisher = ling_phase1._TrainingMetricPublisher(
+        run_dir, _provenance(), purge_step=0
+    )
+    with pytest.raises(RuntimeError, match="unsafe"):
+        publisher.publish(
+            global_tokens=1,
+            optimizer_steps=0,
+            metrics={"loss/total": 1.0},
+        )
+    assert external.read_text(encoding="utf-8") == "untouched"
+    publisher.close()
+
+
+def test_tensorboard_and_output_ancestor_symlinks_are_fatal(tmp_path, monkeypatch):
+    import ling_phase1
+
+    real_parent = tmp_path / "real"
+    real_parent.mkdir()
+    linked_parent = tmp_path / "linked"
+    linked_parent.symlink_to(real_parent, target_is_directory=True)
+    with pytest.raises(RuntimeError, match="symlink"):
+        ling_phase1._require_no_symlink_ancestors(
+            linked_parent / "run", "Phase 1 output"
+        )
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    external = tmp_path / "external-tensorboard"
+    external.mkdir()
+    (run_dir / "tensorboard").symlink_to(external, target_is_directory=True)
+    monkeypatch.setattr(
+        ling_phase1, "_make_summary_writer", lambda path, purge_step: _Writer()
+    )
+    with pytest.raises(RuntimeError, match="TensorBoard.*symlink"):
+        ling_phase1._TrainingMetricPublisher(run_dir, _provenance(), purge_step=0)
+
+
+def test_output_component_lstat_error_is_fatal(tmp_path, monkeypatch):
+    import ling_phase1
+
+    original = ling_phase1.os.lstat
+
+    def fail(path):
+        if Path(path) == tmp_path:
+            raise PermissionError("denied")
+        return original(path)
+
+    monkeypatch.setattr(ling_phase1.os, "lstat", fail)
+    with pytest.raises(RuntimeError, match="failed to inspect"):
+        ling_phase1._require_no_symlink_ancestors(
+            tmp_path / "run", "Phase 1 output"
+        )
+
+
+def test_phase1_visits_two_epochs_uses_online_targets_and_publishes_only_at_steps(
+    tmp_path, monkeypatch
+):
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    fixture = _install_fixture(monkeypatch, context)
+    monkeypatch.setattr(ling_phase1 := __import__("ling_phase1"), "MILESTONE_INTERVAL_TOKENS", 10)
+    monkeypatch.setattr(ling_checkpoint, "MILESTONE_INTERVAL_TOKENS", 10)
+
+    result = run_phase1(context, resume=None)
+
+    assert result.row_counts_by_epoch == {0: 1, 1: 1}
+    assert result.last_rows_by_epoch == {0: 0, 1: 0}
+    assert result.test_rows_by_epoch == {0: [0], 1: [0]}
+    assert result.actual_tokens == 24
+    assert result.cursor.epoch_index == 2
+    assert result.cursor.physical_row == -1
+    assert result.cursor.target_shard_index == -1
+    assert result.cursor.global_eligible_tokens == result.actual_tokens
+    assert result.cursor.phase_eligible_tokens == result.actual_tokens
+    assert result.cursor.optimizer_steps == 2
+    assert [publication.boundary.kind for publication in result.publications] == [
+        "milestone+epoch",
+        "milestone+phase_complete",
+    ]
+    assert all(publication.pending_gradients == 0 for publication in result.publications)
+    assert fixture["estimate_calls"] == [(context.config.paths.structured_corpus, 4096)]
+    assert not list(context.run_dir.rglob("*.parquet"))
+    assert (context.run_dir / "deferred-long.json").is_file()
+    assert (context.run_dir / "phase1-epoch-0.pt").is_file()
+    assert (context.run_dir / "phase1-complete.pt").is_file()
+    assert (context.run_dir / "phase1-oob.json").is_file()
+    assert (context.run_dir / "metrics.jsonl").is_file()
+    assert fixture["writers"] and all(writer.flushed for writer in fixture["writers"])
+    assert all(writer.closed == 1 for writer in fixture["writers"])
+    assert all(teacher.closed for teacher in _Teacher.instances)
+    gc.collect()
+    assert all(reference() is None for reference in _ASSEMBLED_REFS)
+    assert all(
+        reference() is None
+        for teacher in _Teacher.instances
+        for reference in teacher.target_refs
+    )
+
+
+def test_complete_resume_reuses_persisted_estimate_and_exact_cursor(tmp_path, monkeypatch):
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    fixture = _install_fixture(monkeypatch, context)
+    first = run_phase1(context, resume=None)
+    assert len(fixture["estimate_calls"]) == 1
+
+    monkeypatch.setattr(
+        __import__("ling_phase1"),
+        "verify_persisted_census",
+        lambda path, tokenizer, estimate: None,
+    )
+    resumed = run_phase1(context, resume=context.run_dir / "rolling.pt")
+    assert len(fixture["estimate_calls"]) == 1
+    assert resumed.cursor == first.cursor
+    assert resumed.row_counts_by_epoch == {0: 0, 1: 0}
+    assert resumed.test_rows_by_epoch == {0: [], 1: []}
+    assert resumed.actual_tokens == first.actual_tokens
+    checkpoint = torch.load(
+        context.run_dir / "rolling.pt", map_location="cpu", weights_only=False
+    )
+    _assert_tree_equal(fixture["students"][-1].state_dict(), checkpoint["model"])
+    _assert_tree_equal(fixture["optimizers"][-1].state_dict(), checkpoint["optimizer"])
+
+
+def test_fresh_output_preflight_happens_before_student_build(tmp_path, monkeypatch):
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    context.run_dir.mkdir()
+    fixture = _install_fixture(monkeypatch, context)
+
+    with pytest.raises(FileExistsError, match="already exists"):
+        run_phase1(context, resume=None)
+
+    assert fixture["students"] == []
+    assert _Teacher.instances == []
+
+
+def test_resume_reconciles_then_strictly_verifies_before_gpu_build(
+    tmp_path, monkeypatch
+):
+    import ling_phase1
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    fixture = _install_fixture(monkeypatch, context)
+    run_phase1(context, resume=None)
+    fixture["students"].clear()
+    _Teacher.instances.clear()
+    monkeypatch.setattr(
+        ling_phase1,
+        "verify_persisted_census",
+        lambda path, tokenizer, estimate: None,
+    )
+    events: list[str] = []
+
+    def reconcile(*args, **kwargs):
+        del args, kwargs
+        events.append("reconcile")
+
+    def strict_verify(*args, **kwargs):
+        del args, kwargs
+        events.append("strict_verify")
+        raise RuntimeError("strict deferred verification failed")
+
+    def require_device():
+        events.append("device")
+        return torch.device("cpu")
+
+    monkeypatch.setattr(
+        ling_phase1,
+        "reconcile_phase1_deferred_artifacts",
+        reconcile,
+        raising=False,
+    )
+    monkeypatch.setattr(ling_phase1, "verify_deferred_manifest", strict_verify)
+    monkeypatch.setattr(ling_phase1, "_require_cuda_device", require_device)
+
+    with pytest.raises(RuntimeError, match="strict deferred verification failed"):
+        run_phase1(context, resume=context.run_dir / "rolling.pt")
+
+    assert events == ["reconcile", "strict_verify"]
+    assert fixture["students"] == []
+    assert _Teacher.instances == []
+
+
+def test_invalid_resume_path_is_rejected_before_student_build(tmp_path, monkeypatch):
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    fixture = _install_fixture(monkeypatch, context)
+
+    with pytest.raises(RuntimeError, match="exact rolling checkpoint"):
+        run_phase1(context, resume=context.run_dir / "wrong.pt")
+
+    assert fixture["students"] == []
+    assert _Teacher.instances == []
+
+
+def test_malformed_rolling_checkpoint_is_rejected_before_student_build(
+    tmp_path, monkeypatch
+):
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    context.run_dir.mkdir()
+    rolling = context.run_dir / "rolling.pt"
+    rolling.write_bytes(b"not a checkpoint")
+    fixture = _install_fixture(monkeypatch, context)
+
+    with pytest.raises(RuntimeError, match="failed to load checkpoint"):
+        run_phase1(context, resume=rolling)
+
+    assert fixture["students"] == []
+    assert _Teacher.instances == []
+
+
+def test_corpus_estimate_failure_happens_before_student_build(tmp_path, monkeypatch):
+    import ling_phase1
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    fixture = _install_fixture(monkeypatch, context)
+    monkeypatch.setattr(
+        ling_phase1,
+        "estimate_epoch_tokens",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            RuntimeError("census preflight failed")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="census preflight failed"):
+        run_phase1(context, resume=None)
+
+    assert fixture["students"] == []
+    assert _Teacher.instances == []
+
+
+def test_production_result_keeps_only_constant_space_row_counters(tmp_path, monkeypatch):
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    _install_fixture(monkeypatch, context, trace_rows=False)
+    result = run_phase1(context, resume=None)
+    assert result.row_counts_by_epoch == {0: 1, 1: 1}
+    assert result.last_rows_by_epoch == {0: 0, 1: 0}
+    assert result.test_rows_by_epoch is None
+
+
+def test_mid_epoch_resume_starts_at_exact_next_row(tmp_path, monkeypatch):
+    import ling_phase1
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    fixture = _install_fixture(monkeypatch, context)
+    monkeypatch.setattr(ling_phase1, "MILESTONE_INTERVAL_TOKENS", 10)
+    monkeypatch.setattr(ling_checkpoint, "MILESTONE_INTERVAL_TOKENS", 10)
+    real_accumulator = ling_checkpoint.TokenWeightedAccumulator
+    monkeypatch.setattr(
+        ling_phase1,
+        "TokenWeightedAccumulator",
+        lambda valid_tokens_per_step, grad_clip: real_accumulator(1, grad_clip),
+    )
+
+    def batches(path, tokenizer, cursor, **kwargs):
+        del path, tokenizer, kwargs
+        if cursor.epoch_index not in {0, 1}:
+            return
+        for row in range(cursor.physical_row + 1, 3):
+            yield pack_short(
+                [_conversation(row)],
+                dummy_id=1,
+                epoch_index=cursor.epoch_index,
+                last_row=row,
+            )
+
+    monkeypatch.setattr(ling_phase1, "iter_phase1_batches", batches)
+    original_collect = _Teacher.collect
+    collect_calls = 0
+
+    def fail_after_first_boundary(self, requests):
+        nonlocal collect_calls
+        collect_calls += 1
+        if collect_calls == 2:
+            raise RuntimeError("injected mid-epoch crash")
+        return original_collect(self, requests)
+
+    monkeypatch.setattr(_Teacher, "collect", fail_after_first_boundary)
+    with pytest.raises(RuntimeError, match="injected mid-epoch crash"):
+        run_phase1(context, resume=None)
+    checkpoint = torch.load(
+        context.run_dir / "rolling.pt", map_location="cpu", weights_only=False
+    )
+    assert checkpoint["cursor"]["epoch_index"] == 0
+    assert checkpoint["cursor"]["physical_row"] == 0
+
+    monkeypatch.setattr(_Teacher, "collect", original_collect)
+    monkeypatch.setattr(
+        ling_phase1,
+        "verify_persisted_census",
+        lambda path, tokenizer, estimate: None,
+    )
+    resumed = run_phase1(context, resume=context.run_dir / "rolling.pt")
+    assert resumed.test_rows_by_epoch[0] == [1, 2]
+    assert resumed.test_rows_by_epoch[1] == [0, 1, 2]
+    assert len(fixture["estimate_calls"]) == 1

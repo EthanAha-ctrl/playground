@@ -857,6 +857,82 @@ def test_epoch0_resume_removes_matching_journal_after_compact_replace_crash(
     assert len(verify_deferred_manifest(manifest_path, expected_provenance).rows) == 2
 
 
+def test_artifact_reconcile_finishes_valid_compact_temporary_without_opening_corpus(
+    tmp_path: Path,
+) -> None:
+    manifest_path = tmp_path / "deferred.json"
+    expected_provenance = provenance()
+    rows = [deferred(0), deferred(3, "1")]
+    write_deferred_manifest_atomic(manifest_path, (), expected_provenance)
+    journal_path = _write_journal(manifest_path, rows, expected_provenance)
+    temporary = manifest_path.with_name(manifest_path.name + ".tmp")
+    write_deferred_manifest_atomic(temporary, rows, expected_provenance)
+
+    reconciled = ling_data.reconcile_phase1_deferred_artifacts(
+        manifest_path,
+        expected_provenance,
+        cursor(epoch=0, row=3),
+    )
+
+    assert reconciled.rows == tuple(rows)
+    assert verify_deferred_manifest(manifest_path, expected_provenance).rows == tuple(rows)
+    assert not temporary.exists()
+    assert not journal_path.exists()
+
+
+def test_artifact_reconcile_removes_matching_journal_after_compact_replace(
+    tmp_path: Path,
+) -> None:
+    manifest_path = tmp_path / "deferred.json"
+    expected_provenance = provenance()
+    rows = [deferred(0), deferred(3, "1")]
+    write_deferred_manifest_atomic(manifest_path, (), expected_provenance)
+    journal_path = _write_journal(manifest_path, rows, expected_provenance)
+    write_deferred_manifest_atomic(manifest_path, rows, expected_provenance)
+
+    reconciled = ling_data.reconcile_phase1_deferred_artifacts(
+        manifest_path,
+        expected_provenance,
+        cursor(epoch=0, row=3),
+    )
+
+    assert reconciled.rows == tuple(rows)
+    assert not journal_path.exists()
+
+
+def test_artifact_reconcile_rejects_temporary_that_does_not_match_journal(
+    tmp_path: Path,
+) -> None:
+    manifest_path = tmp_path / "deferred.json"
+    expected_provenance = provenance()
+    write_deferred_manifest_atomic(manifest_path, (), expected_provenance)
+    _write_journal(manifest_path, [deferred(0)], expected_provenance)
+    temporary = manifest_path.with_name(manifest_path.name + ".tmp")
+    write_deferred_manifest_atomic(temporary, [deferred(1, "1")], expected_provenance)
+
+    with pytest.raises(RuntimeError, match="compact temporary does not match"):
+        ling_data.reconcile_phase1_deferred_artifacts(
+            manifest_path,
+            expected_provenance,
+            cursor(epoch=0, row=0),
+        )
+
+
+def test_artifact_reconcile_does_not_silently_initialize_a_missing_manifest(
+    tmp_path: Path,
+) -> None:
+    manifest_path = tmp_path / "deferred.json"
+
+    with pytest.raises(FileNotFoundError, match="deferred manifest"):
+        ling_data.reconcile_phase1_deferred_artifacts(
+            manifest_path,
+            provenance(),
+            cursor(epoch=0, row=-1),
+        )
+
+    assert not manifest_path.exists()
+
+
 @pytest.mark.parametrize("damage", ("truncated", "mismatch"))
 def test_epoch0_resume_rejects_unproven_compact_temporary_recovery(
     tmp_path: Path,

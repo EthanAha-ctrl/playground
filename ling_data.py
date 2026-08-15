@@ -1532,6 +1532,53 @@ def _load_manifest_for_epoch(
     )
 
 
+def reconcile_phase1_deferred_artifacts(
+    manifest_path: Path,
+    provenance: Provenance,
+    cursor: TrainingCursor,
+    *,
+    allow_initialize: bool = False,
+) -> DeferredManifest:
+    """Reconcile only Phase-1 deferred artifacts, without opening corpus/model state."""
+
+    _validate_phase1_cursor(cursor)
+    path = Path(manifest_path)
+    journal_path = _deferred_journal_path(path)
+    journal_state = _load_deferred_journal(journal_path, provenance)
+    journal_state = _reconcile_epoch0_deferred_compaction(
+        path,
+        journal_path,
+        journal_state,
+        provenance,
+    )
+    if cursor.epoch_index in {1, 2} and journal_state is not None:
+        raise RuntimeError(
+            f"epoch {cursor.epoch_index} refuses residual deferred journal: {journal_path}"
+        )
+    if _lstat_deferred_path(path, "manifest") is None:
+        if journal_state is not None:
+            raise FileExistsError(
+                f"orphan deferred journal exists without its manifest: {journal_path}"
+            )
+        if (
+            allow_initialize
+            and cursor.epoch_index == 0
+            and cursor.physical_row == -1
+        ):
+            write_deferred_manifest_atomic(path, (), provenance)
+        else:
+            raise FileNotFoundError(
+                "deferred manifest is required for Phase 1 artifact reconciliation: "
+                f"{path}"
+            )
+    manifest = verify_deferred_manifest(path, provenance)
+    if journal_state is not None and manifest.rows:
+        raise RuntimeError(
+            "residual deferred journal cannot coexist with a compact nonempty manifest"
+        )
+    return manifest
+
+
 def iter_phase1_batches(
     path: Path,
     tokenizer: Any,
@@ -1548,26 +1595,16 @@ def iter_phase1_batches(
         raise FileNotFoundError(f"structured corpus is missing or unsafe: {path}")
     manifest_path = Path(deferred_manifest_path)
     journal_path = _deferred_journal_path(manifest_path)
-    journal_state = _load_deferred_journal(journal_path, provenance)
-    if cursor.epoch_index in {1, 2} and journal_state is not None:
-        raise RuntimeError(
-            f"epoch {cursor.epoch_index} refuses residual deferred journal: {journal_path}"
-        )
-    if cursor.epoch_index == 2:
-        verify_deferred_manifest(manifest_path, provenance)
-        return
-    journal_state = _reconcile_epoch0_deferred_compaction(
+    manifest = reconcile_phase1_deferred_artifacts(
         manifest_path,
-        journal_path,
-        journal_state,
         provenance,
+        cursor,
+        allow_initialize=True,
     )
+    journal_state = _load_deferred_journal(journal_path, provenance)
+    if cursor.epoch_index == 2:
+        return
     _strict_integer(dummy_id, "dummy_id", minimum=0)
-    manifest = _load_manifest_for_epoch(manifest_path, provenance, cursor)
-    if journal_state is not None and manifest.rows:
-        raise RuntimeError(
-            "residual deferred journal cannot coexist with a compact nonempty manifest"
-        )
     manifest_rows = (
         journal_state.rows if journal_state is not None else list(manifest.rows)
     )
