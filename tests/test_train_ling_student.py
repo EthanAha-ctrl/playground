@@ -46,6 +46,12 @@ class _Runtime(ControllerRuntime):
         self.events.append("preflight")
         return RunContext(config, output, _provenance())
 
+    def build_profile_context(self, config_path: Path, output: Path) -> RunContext:
+        assert config_path == CONFIG_PATH
+        assert output == self.output.absolute()
+        self.events.append("profile-preflight")
+        return RunContext(load_config(CONFIG_PATH), output, _provenance())
+
     def run_phase1(
         self,
         context: RunContext,
@@ -64,6 +70,26 @@ class _Runtime(ControllerRuntime):
         else:
             assert resume == context.run_dir / "rolling.pt"
         return SimpleNamespace()
+
+    def run_phase1_profile(
+        self,
+        context: RunContext,
+        *,
+        resume: Path | None,
+        launch: LaunchInvocation | None,
+    ):
+        self.events.append("phase1-profile")
+        self.launches.append(launch)
+        if resume is not None:
+            raise AssertionError("profile runtime received resume")
+        if not isinstance(launch, LaunchInvocation):
+            raise AssertionError("profile runtime received no launch identity")
+        context.run_dir.mkdir()
+        profile_dir = context.run_dir / "profiles"
+        profile_dir.mkdir()
+        receipt = profile_dir / "serial-baseline-20-microbatches.json"
+        receipt.write_text("profile")
+        return receipt
 
     def run_phase2(
         self,
@@ -120,11 +146,12 @@ def test_controller_rejects_unknown_stage() -> None:
 
 def test_controller_phase3_path_stays_teacher_free_and_dispatches_explicit_artifacts(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     output = tmp_path / "run"
     _phase3_artifacts(output)
     runtime = _Runtime(output)
-    sys.modules.pop("ling_teacher", None)
+    monkeypatch.delitem(sys.modules, "ling_teacher", raising=False)
 
     assert (
         main(
@@ -157,6 +184,108 @@ def test_controller_fresh_phase1_output_collision_is_fatal(tmp_path: Path) -> No
         )
 
     assert runtime.events == ["preflight"]
+
+
+def test_controller_profile_flag_dispatches_only_fresh_isolated_profile(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "profile-run"
+    runtime = _Runtime(output)
+
+    assert main(
+        [
+            "--stage",
+            "phase1",
+            "--profile-20-microbatches",
+            "--config",
+            str(CONFIG_PATH),
+            "--output",
+            str(output),
+        ],
+        runtime=runtime,
+    ) == 0
+
+    assert runtime.events == ["profile-preflight", "phase1-profile"]
+    assert len(runtime.launches) == 1
+    assert isinstance(runtime.launches[0], LaunchInvocation)
+    assert runtime.launches[0].config_path == CONFIG_PATH
+    assert not (output / "rolling.pt").exists()
+    assert not (output / "phase1-complete.pt").exists()
+    assert not (output / "metrics.jsonl").exists()
+    assert not (output / "tensorboard").exists()
+
+
+def test_production_profile_context_keeps_canonical_config_for_runtime_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import train_ling_student
+
+    canonical = load_config(CONFIG_PATH)
+    profile_output = (tmp_path / "arbitrary-profile-output").absolute()
+    validated = []
+    monkeypatch.setattr(train_ling_student, "load_config", lambda path: canonical)
+    monkeypatch.setattr(
+        train_ling_student,
+        "validate_runtime",
+        lambda config, *, require_cuda: validated.append((config, require_cuda)),
+    )
+    monkeypatch.setattr(
+        train_ling_student,
+        "build_provenance",
+        lambda config: _provenance(),
+    )
+    for name, expected in train_ling_student._REQUIRED_ENVIRONMENT.items():
+        monkeypatch.setenv(name, expected)
+
+    context = ProductionControllerRuntime().build_profile_context(
+        CONFIG_PATH,
+        profile_output,
+    )
+
+    assert context.config is canonical
+    assert context.config.paths.output_root == canonical.paths.output_root
+    assert context.run_dir == profile_output
+    assert validated == [(canonical, True)]
+
+
+def test_controller_profile_flag_rejects_resume_and_non_phase1_stage(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "profile-run"
+    runtime = _Runtime(output)
+    with pytest.raises(RuntimeError, match="profile.*resume"):
+        main(
+            [
+                "--stage",
+                "phase1",
+                "--profile-20-microbatches",
+                "--config",
+                str(CONFIG_PATH),
+                "--output",
+                str(output),
+                "--resume",
+                str(output / "rolling.pt"),
+            ],
+            runtime=runtime,
+        )
+    assert runtime.events == ["profile-preflight"]
+
+    second = _Runtime(tmp_path / "other")
+    with pytest.raises(RuntimeError, match="profile.*phase1"):
+        main(
+            [
+                "--stage",
+                "phase2",
+                "--profile-20-microbatches",
+                "--config",
+                str(CONFIG_PATH),
+                "--output",
+                str(tmp_path / "other"),
+            ],
+            runtime=second,
+        )
+    assert second.events == ["profile-preflight"]
 
 
 def test_controller_all_stops_immediately_on_first_failure(tmp_path: Path) -> None:
@@ -242,13 +371,12 @@ def test_production_controller_forwards_explicit_launch_to_phase1_seam(
         json.dumps(resolved_config_payload(config), ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    cmdline = tuple(
-        __import__("os").fsdecode(value)
-        for value in Path("/proc/self/cmdline").read_bytes().split(b"\0")
-        if value
-    )
+    argv = ("--config", str(source_config.absolute()))
+    cmdline = (str(Path(sys.executable).absolute()), *argv)
+    raw = b"\0".join(__import__("os").fsencode(value) for value in cmdline) + b"\0"
+    monkeypatch.setattr("ling_launch._process_cmdline", lambda pid: (raw, cmdline))
     launch = capture_launch_invocation(
-        cmdline[1:],
+        argv,
         executable=Path(sys.executable),
         config_path=source_config,
         expected_config=config,

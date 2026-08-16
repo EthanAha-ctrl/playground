@@ -24,16 +24,84 @@ semantics.
 
 ## 3. Correct Measurement Before Optimization
 
-A dedicated 20-microbatch profile runs after two warmups and before any optimized production launch. It
-records CUDA-event GPU time and host wall time for:
+A dedicated 20-microbatch profile runs after two warmups and before any optimized production launch.
+Every same-process CUDA component records CUDA-event GPU time and enclosing host wall time. CPU and
+durability components record host wall time only. The serial baseline's vLLM EngineCore executes the
+teacher in a child process, so `teacher_forward_hidden` records host wall time while its CUDA-event time
+and MFU remain explicitly unavailable with the child-process boundary named in the receipt. A parent
+process empty-stream event is invalid. Task 3 runner-side instrumentation supplies the first valid
+teacher CUDA-event evidence. The serial profile wraps the real production boundaries. The teacher host
+timer includes the blocking RPC; a nested optional observer on `LingTeacher.collect` measures actual
+artifact load, validation, and cleanup separately, while physical target assembly has its own
+`target_assembly` wall component. The metric durability timer invokes the real Phase 1 metric publisher
+in an ephemeral work directory, including validation, token/s projection, JSON encoding, safe append,
+and file/directory `fsync`; that directory is removed before the independent profile receipt is
+published. The profile covers:
 
 - each teacher forward and hidden extraction;
 - each D2H and H2D transfer;
 - student forward/loss, AOTAutograd backward, gradient clipping, and optimizer step;
-- tokenization/packing, queue wait, finite checks, metrics durability, checkpoint, and evaluation.
+- tokenization/packing, queue wait, per-microbatch scalar-loss finite checks, optimizer-boundary full
+  parameter-gradient finite checks, metrics durability, checkpoint, and evaluation.
+
+The profile reuses `TokenWeightedAccumulator` directly: scalar loss finiteness and backward execute for
+every microbatch; full gradient scan, clipping, and optimizer step execute only when the production token
+accumulator reaches a boundary. The formal token scheduler is applied to accumulated eligible tokens
+immediately before that optimizer step. The 20 measured samples must contain exactly one complete
+optimizer boundary; zero or multiple boundaries invalidate either profile schema.
 
 The profile reports physical tokens and eligible tokens separately. Hardware throughput uses physical
 tokens; training progress uses eligible tokens.
+
+The profile CLI keeps the source configuration canonical. Its isolated `RunContext.run_dir` may differ
+from canonical `paths.output_root`, while every production Phase 1 context must still match that output
+contract exactly. Runtime-receipt and provenance validation always use the unchanged canonical config.
+The CLI captures a complete `LaunchInvocation` but publishes no training launch bundle.
+
+The independent profile identity and envelope bind the canonical provenance digest, launch
+argv/executable/source-config digest, required environment snapshot, and exact physical CUDA identity.
+The private issuance snapshot retains the exact `LingConfig` and context digest; every identity
+validation and publication re-runs source-config semantics plus `build_provenance`, and publication
+rejects a context digest that differs from the signed identity. Serial baseline
+admission requires exactly one visible GPU, whose active logical device resolves through the public
+`torch.cuda.get_device_properties(logical).uuid` property to the RTX 6000 Ada UUID. The UUID is
+rendered safely with `str()` to support Torch's `_CUuuid`, then normalized only by adding the missing
+`GPU-` prefix and checked against the strict canonical UUID regex; device name and compute capability
+are also bound.
+Profile receipt publication records the temporary inode from its creation file descriptor and requires
+the linked destination to retain that exact device/inode through post-write validation. Failure cleanup
+only unlinks regular, non-symlink paths that still match the recorded identity, then fsyncs the profile
+directory. Replaced temporary or destination paths are preserved and produce an explicit rollback error
+chained from the publication failure. After byte and digest validation through the read descriptor, a
+final pathname `lstat` must still match the same regular device/inode before success can be returned.
+The future three-GPU envelope requires exactly two fixed 5070 Ti UUIDs in the explicit `teacher_0` and
+`teacher_1` roles plus the fixed RTX 6000 Ada UUID in the `student` role. Missing properties, an extra
+visible device, role swapping, environment drift, or a missing launch identity is fatal.
+Execution identities can only be issued by the public capture factory backed by a module-private
+authority and immutable issuance registry. Receipt publication revalidates that exact snapshot; caller
+construction, copying/resealing, or mutation of UUID/name/compute-capability/launch/environment fields
+is fatal. Identity validation and publication also re-read every fixed environment-contract key and
+require the live values to equal both the signed identity and private issuance snapshot; missing or
+drifted values fail before publication creates its output directory. After all 20 measured
+microbatches, Phase 1 re-captures the live launch and provenance, checks
+both against their initial values, and supplies that fresh final launch to the second hardware/environment
+capture before publication.
+
+`validate_live_launch_invocation` is the single live-process authority used by profile capture,
+identity validation, receipt publication, and the standard training launch publisher. It requires the
+recorded PID to equal `os.getpid()`, exact process start ticks, full `/proc` cmdline digest and an exact
+nonnegative argv tail offset. The argv tail must contain one `--config` whose absolute path equals the
+captured source path. The captured executable must resolve to `/proc/self/exe`; mutable
+`sys.executable` is not an authority. The source config must be a safe regular single-link file whose
+current SHA-256 and parsed Ling semantics equal the expected config. Standard launch publication reads
+the source a second time before writing either artifact and repeats both digest and semantic checks.
+A launch-bundle publication tracks the exact `(st_dev, st_ino)` of each artifact it creates. Any later
+write or final-verification failure removes those artifacts in reverse order and fsyncs the run
+directory. Rollback only unlinks a current regular path with the same recorded inode; a replacement,
+symlink, or other unsafe path is preserved and raises an explicit rollback failure chained from the
+original error.
+A syntactically valid caller-created `LaunchInvocation` therefore cannot receive a profile identity
+signature.
 
 MFU is never aggregated across heterogeneous GPUs or mixed precision. Versioned FLOP accounting reports:
 
@@ -50,6 +118,9 @@ MFU is never aggregated across heterogeneous GPUs or mixed precision. Versioned 
 
 Unknown custom-kernel FLOPs or an unverified peak denominator invalidate MFU publication. The profiler
 must fail instead of substituting `6N`, AI TOPS, sparsity peaks, or eligible-token throughput silently.
+The Task 2 serial receipt therefore publishes explicit unavailable reasons and rejects caller-supplied
+MFU floats. A later controlled path may publish MFU only after binding exact component FLOPs,
+runner-side CUDA-event evidence, device UUID, precision, and verified peak in one validation step.
 
 ## 4. Fixed Student Graph ABI
 

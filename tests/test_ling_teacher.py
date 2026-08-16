@@ -258,6 +258,83 @@ def test_collect_validates_every_artifact_before_cleanup(monkeypatch) -> None:
     assert lease.release_calls == 1
 
 
+def test_collect_profile_observer_wraps_real_artifact_load_and_cleanup_boundary(
+    monkeypatch,
+) -> None:
+    cfg = load_config(CONFIG_PATH)
+    paths = [
+        LING_STORAGE_PATH / "request-a-a1b2c3d4.safetensors",
+        LING_STORAGE_PATH / "request-b-b2c3d4e5.safetensors",
+    ]
+    engine = _FakeEngine(
+        [_output((1, 2), paths[0]), _output((3, 4), paths[1])]
+    )
+    payloads = {
+        paths[0]: _artifact((1, 2), hidden_size=cfg.teacher.hidden_size),
+        paths[1]: _artifact((3, 4), hidden_size=cfg.teacher.hidden_size),
+    }
+    events: list[tuple[str, Path | None]] = []
+
+    def load(path: Path):
+        events.append(("load", path))
+        return payloads[path]
+
+    def cleanup(path: Path) -> None:
+        events.append(("cleanup", path))
+
+    def observe(operation):
+        events.append(("observer-start", None))
+        result = operation()
+        events.append(("observer-end", None))
+        return result
+
+    monkeypatch.setattr("ling_teacher.validate_teacher_storage", lambda **_: None)
+    teacher = LingTeacher(
+        cfg,
+        engine_factory=lambda **_: engine,
+        artifact_loader=load,
+        artifact_cleanup=cleanup,
+        artifact_wall_observer=observe,
+        storage_lease_factory=_FakeLease,
+    )
+
+    targets = teacher.collect([_Request((1, 2)), _Request((3, 4))])
+    teacher.close()
+
+    assert [target.token_ids.tolist() for target in targets] == [[1, 2], [3, 4]]
+    assert events == [
+        ("observer-start", None),
+        ("load", paths[0]),
+        ("load", paths[1]),
+        ("cleanup", paths[0]),
+        ("cleanup", paths[1]),
+        ("observer-end", None),
+    ]
+
+
+def test_invalid_artifact_observer_fails_before_lease_or_engine_acquisition() -> None:
+    cfg = load_config(CONFIG_PATH)
+    events: list[str] = []
+
+    def acquire_lease():
+        events.append("lease")
+        return _FakeLease()
+
+    def build_engine(**_):
+        events.append("engine")
+        return _FakeEngine([])
+
+    with pytest.raises(TypeError, match="artifact wall observer"):
+        LingTeacher(
+            cfg,
+            engine_factory=build_engine,
+            artifact_wall_observer=object(),  # type: ignore[arg-type]
+            storage_lease_factory=acquire_lease,
+        )
+
+    assert events == []
+
+
 def test_close_does_not_shutdown_engine_twice_when_lease_release_retries(
     monkeypatch,
 ) -> None:

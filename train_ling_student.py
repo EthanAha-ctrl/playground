@@ -18,6 +18,7 @@ from ling_contract import (
     validate_runtime,
 )
 from ling_launch import LaunchInvocation, capture_launch_invocation
+from ling_observability import PROFILE_REQUIRED_ENVIRONMENT
 
 
 PHASE1_COMPLETE_CHECKPOINT_NAME = "phase1-complete.pt"
@@ -28,18 +29,15 @@ EVAL_ORACLE_NAME = "eval-oracle.safetensors"
 PHASE2_COMPLETION_RECEIPT_NAME = "phase2-completion.json"
 PHASE3_COMPLETE_CHECKPOINT_NAME = "phase3-complete.pt"
 PHASE3_OOB_NAME = "phase3-oob.json"
-_REQUIRED_ENVIRONMENT = {
-    "FLA_FLASH_KDA": "0",
-    "FLA_TILELANG": "0",
-    "FLA_CONV_BACKEND": "triton",
-    "VLLM_USE_V2_MODEL_RUNNER": "0",
-    "VLLM_USE_FLASHINFER_SAMPLER": "0",
-}
+PHASE1_PROFILE_RECEIPT = Path("profiles/serial-baseline-20-microbatches.json")
+_REQUIRED_ENVIRONMENT = PROFILE_REQUIRED_ENVIRONMENT
 
 
 @runtime_checkable
 class ControllerRuntime(Protocol):
     def build_context(self, config_path: Path, output: Path) -> RunContext: ...
+
+    def build_profile_context(self, config_path: Path, output: Path) -> RunContext: ...
 
     def run_phase1(
         self,
@@ -48,6 +46,14 @@ class ControllerRuntime(Protocol):
         resume: Path | None,
         launch: LaunchInvocation | None,
     ) -> object: ...
+
+    def run_phase1_profile(
+        self,
+        context: RunContext,
+        *,
+        resume: Path | None,
+        launch: LaunchInvocation | None,
+    ) -> Path: ...
 
     def run_phase2(
         self,
@@ -89,6 +95,18 @@ class ProductionControllerRuntime:
         provenance = build_provenance(config)
         return RunContext(config=config, run_dir=output, provenance=provenance)
 
+    def build_profile_context(self, config_path: Path, output: Path) -> RunContext:
+        for name, expected in _REQUIRED_ENVIRONMENT.items():
+            actual = os.environ.get(name)
+            if actual != expected:
+                raise RuntimeError(
+                    f"profile environment requires {name}={expected}, got {actual!r}"
+                )
+        config = load_config(config_path)
+        validate_runtime(config, require_cuda=True)
+        provenance = build_provenance(config)
+        return RunContext(config=config, run_dir=output, provenance=provenance)
+
     def run_phase1(
         self,
         context: RunContext,
@@ -99,6 +117,17 @@ class ProductionControllerRuntime:
         from ling_phase1 import run_phase1
 
         return run_phase1(context, resume=resume, launch=launch)
+
+    def run_phase1_profile(
+        self,
+        context: RunContext,
+        *,
+        resume: Path | None,
+        launch: LaunchInvocation | None,
+    ) -> Path:
+        from ling_phase1 import run_phase1_profile
+
+        return run_phase1_profile(context, resume=resume, launch=launch)
 
     def run_phase2(
         self,
@@ -188,6 +217,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--resume", type=Path)
+    parser.add_argument(
+        "--profile-20-microbatches",
+        action="store_true",
+        help="run one fresh isolated serial Phase-1 profile and exit",
+    )
     return parser
 
 
@@ -207,10 +241,19 @@ def main(
     selected: ControllerRuntime = (
         ProductionControllerRuntime() if runtime is None else runtime
     )
-    context = selected.build_context(config_path, output)
+    context = (
+        selected.build_profile_context(config_path, output)
+        if arguments.profile_20_microbatches
+        else selected.build_context(config_path, output)
+    )
     if not isinstance(context, RunContext):
         raise TypeError("controller runtime returned an invalid RunContext")
-    if context.run_dir != output or Path(context.config.paths.output_root) != output:
+    if context.run_dir != output:
+        raise RuntimeError("controller RunContext output identity drift")
+    if (
+        not arguments.profile_20_microbatches
+        and Path(context.config.paths.output_root) != output
+    ):
         raise RuntimeError("controller RunContext output identity drift")
 
     phase1_checkpoint = output / PHASE1_COMPLETE_CHECKPOINT_NAME
@@ -232,12 +275,39 @@ def main(
             config_path=config_path,
             expected_config=context.config,
         )
-        if arguments.stage in {"phase1", "all"} and resume is None
+        if (
+            arguments.stage in {"phase1", "all"}
+            and resume is None
+        )
         else None
     )
 
+    if arguments.profile_20_microbatches and arguments.stage != "phase1":
+        raise RuntimeError("profile-20-microbatches is only valid for phase1")
+    if arguments.profile_20_microbatches and resume is not None:
+        raise RuntimeError("profile-20-microbatches does not accept resume")
+
     if arguments.stage == "all" and resume is not None:
         raise RuntimeError("controller all stage does not accept resume")
+
+    if arguments.profile_20_microbatches:
+        if output.exists() or output.is_symlink():
+            raise FileExistsError(
+                f"fresh Phase 1 profile output already exists: {output}"
+            )
+        result = selected.run_phase1_profile(
+            context,
+            resume=None,
+            launch=launch,
+        )
+        expected_receipt = output / PHASE1_PROFILE_RECEIPT
+        if Path(result).absolute() != expected_receipt:
+            raise RuntimeError(
+                "Phase 1 profile runtime returned the wrong receipt path: "
+                f"expected {expected_receipt}, got {result}"
+            )
+        _require_file(expected_receipt, "Phase 1 profile receipt")
+        return 0
 
     if arguments.stage == "phase1":
         if resume is None:

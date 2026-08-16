@@ -10,6 +10,7 @@ import math
 import os
 import random
 import stat
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,8 +56,17 @@ from ling_dashboard import RAW_SECONDS_TO_TPS, project_training_metrics
 from ling_loss import AlignmentReport, TeacherTargets, alignment_loss
 from ling_launch import (
     LaunchInvocation,
+    capture_launch_invocation,
     publish_launch_bundle_atomic,
     verify_launch_bundle,
+)
+from ling_observability import (
+    PROFILE_REQUIRED_ENVIRONMENT,
+    ProfileReceipt,
+    TwentyMicrobatchProfiler,
+    capture_profile_execution_identity,
+    publish_profile_receipt_atomic,
+    run_twenty_microbatch_profile,
 )
 from ling_student import (
     IndexedSafetensorReader,
@@ -78,13 +88,7 @@ PHASE1_EPOCH0_CHECKPOINT_NAME = "phase1-epoch-0.pt"
 PHASE1_COMPLETE_CHECKPOINT_NAME = "phase1-complete.pt"
 PHASE1_OOB_NAME = "phase1-oob.json"
 PHASE1_OOB_MAX_NEW_TOKENS = 256
-_ENVIRONMENT = {
-    "FLA_FLASH_KDA": "0",
-    "FLA_TILELANG": "0",
-    "FLA_CONV_BACKEND": "triton",
-    "VLLM_USE_V2_MODEL_RUNNER": "0",
-    "VLLM_USE_FLASHINFER_SAMPLER": "0",
-}
+_ENVIRONMENT = PROFILE_REQUIRED_ENVIRONMENT
 
 
 @dataclass(frozen=True)
@@ -319,7 +323,11 @@ def logical_teacher_requests(batch: PhysicalBatch) -> tuple[LogicalTeacherReques
     return tuple(requests)
 
 
-def _validate_context(context: RunContext) -> None:
+def _validate_context(
+    context: RunContext,
+    *,
+    profile_output: bool = False,
+) -> None:
     if not isinstance(context, RunContext):
         raise TypeError("run_phase1 context must be RunContext")
     if not isinstance(context.provenance, Provenance):
@@ -328,7 +336,7 @@ def _validate_context(context: RunContext) -> None:
     if not isinstance(config, LingConfig):
         raise TypeError("run_phase1 context config must be LingConfig")
     run_dir = _require_no_symlink_ancestors(context.run_dir, "Phase 1 output")
-    if run_dir != Path(config.paths.output_root).absolute():
+    if not profile_output and run_dir != Path(config.paths.output_root).absolute():
         raise RuntimeError("Phase 1 run directory differs from the resolved output contract")
     if (
         config.schedule.epochs != 2
@@ -1309,6 +1317,337 @@ def _new_test_row_trace() -> dict[int, list[int]] | None:
     return None
 
 
+def _profile_cuda_stream(device: torch.device):
+    if device.type != "cuda":
+        raise RuntimeError(f"profile CUDA stream requires CUDA device, got {device}")
+    return torch.cuda.current_stream(device)
+
+
+def _execute_serial_baseline_profile(context: RunContext) -> ProfileReceipt:
+    """Execute the current serial Phase-1 microbatch path in an isolated run."""
+
+    tokenizer = _load_official_tokenizer(context.config)
+    estimate = estimate_epoch_tokens(
+        context.config.paths.structured_corpus,
+        tokenizer,
+        sample_count=context.config.schedule.census_sample_rows,
+    )
+    if estimate.estimated_epoch_eligible_tokens <= 0:
+        raise RuntimeError("Phase 1 profile sample estimated zero eligible short tokens")
+    verify_persisted_census(
+        context.config.paths.structured_corpus,
+        tokenizer,
+        estimate,
+    )
+    device = _require_cuda_device()
+    student = _build_initialized_student(context.config, device)
+    student.train()
+    parameters = _trainable_parameters(student)
+    optimizer = _build_optimizer(context.config, parameters)
+    scheduler = TokenCosineScheduler(
+        estimate.estimated_epoch_eligible_tokens,
+        context.config.schedule.warmup_fraction,
+        context.config.optimizer.peak_lr,
+        context.config.schedule.final_lr_fraction,
+    )
+    scheduler.apply(optimizer, 0)
+    accumulation = TokenWeightedAccumulator(
+        context.config.schedule.valid_tokens_per_step,
+        context.config.optimizer.grad_clip,
+    )
+    stream = _profile_cuda_stream(device)
+    local_cursor = TrainingCursor("phase1", 0, -1, -1, 0, 0, 0)
+
+    with tempfile.TemporaryDirectory(
+        prefix=".profile-work-",
+        dir=context.run_dir,
+    ) as raw_work_dir:
+        work_dir = Path(raw_work_dir)
+        deferred_manifest = work_dir / DEFERRED_MANIFEST_NAME
+        write_deferred_manifest_atomic(deferred_manifest, (), context.provenance)
+        batches = iter(
+            iter_phase1_batches(
+                context.config.paths.structured_corpus,
+                tokenizer,
+                local_cursor,
+                deferred_manifest_path=deferred_manifest,
+                provenance=context.provenance,
+                dummy_id=tokenizer.bos_token_id,
+            )
+        )
+        metric_publisher = _TrainingMetricPublisher(
+            work_dir,
+            context.provenance,
+            purge_step=0,
+        )
+        profile_started = time.monotonic()
+        profile_global_tokens = 0
+        optimizer_eligible_tokens = 0
+        optimizer_steps = 0
+        active_profiler: TwentyMicrobatchProfiler | None = None
+
+        def observe_artifact_boundary(operation):
+            if active_profiler is None:
+                raise RuntimeError(
+                    "teacher artifact profile observer has no active microbatch"
+                )
+            return active_profiler.record("teacher_artifact_load", None, operation)
+
+        try:
+            with LingTeacher(
+                context.config,
+                artifact_wall_observer=observe_artifact_boundary,
+            ) as teacher:
+
+                def run_one(
+                    invocation_index: int,
+                    profiler: TwentyMicrobatchProfiler,
+                ) -> None:
+                    nonlocal active_profiler
+                    nonlocal optimizer_eligible_tokens, optimizer_steps
+                    nonlocal profile_global_tokens
+
+                    def load_batch() -> tuple[
+                        PhysicalBatch,
+                        tuple[LogicalTeacherRequest, ...],
+                    ]:
+                        try:
+                            batch = next(batches)
+                        except StopIteration as error:
+                            raise RuntimeError(
+                                "serial baseline corpus produced fewer than 22 physical "
+                                "microbatches"
+                            ) from error
+                        return batch, logical_teacher_requests(batch)
+
+                    cpu_batch, requests = profiler.record(
+                        "tokenize_pack",
+                        None,
+                        load_batch,
+                    )
+                    profiler.set_token_counts(
+                        physical_tokens=int(cpu_batch.input_ids.numel()),
+                        eligible_tokens=cpu_batch.eligible_count,
+                    )
+                    active_profiler = profiler
+                    try:
+                        logical_targets = profiler.record(
+                            "teacher_forward_hidden",
+                            None,
+                            lambda: teacher.collect(requests),
+                        )
+                    finally:
+                        active_profiler = None
+                    physical_targets = profiler.record(
+                        "target_assembly",
+                        None,
+                        lambda: assemble_physical_targets(
+                            cpu_batch,
+                            logical_targets,
+                        ),
+                    )
+
+                    def transfer_to_student() -> tuple[
+                        TeacherTargets,
+                        PhysicalBatch,
+                    ]:
+                        return (
+                            _targets_to_device(physical_targets, device),
+                            cpu_batch.to(device),
+                        )
+
+                    device_targets, batch = profiler.record(
+                        "student_target_h2d",
+                        stream,
+                        transfer_to_student,
+                    )
+                    attention = PackedAttention(
+                        batch.cu_seqlens,
+                        batch.positions,
+                        batch.max_seqlen,
+                    )
+
+                    def forward_and_loss() -> tuple[StudentForward, AlignmentReport]:
+                        output = student(
+                            batch.input_ids,
+                            attention,
+                            return_logits=False,
+                        )
+                        if not isinstance(output, StudentForward):
+                            raise TypeError("profile student must return StudentForward")
+                        report = alignment_loss(
+                            device_targets,
+                            output,
+                            batch.eligible_mask,
+                        )
+                        if not isinstance(report, AlignmentReport):
+                            raise TypeError("profile loss must return AlignmentReport")
+                        return output, report
+
+                    output, report = profiler.record(
+                        "student_forward_loss",
+                        stream,
+                        forward_and_loss,
+                    )
+
+                    class ProfileAccumulationObserver:
+                        @staticmethod
+                        def record(name, operation):
+                            return profiler.record(name, stream, operation)
+
+                    observer = ProfileAccumulationObserver()
+                    accumulation.backward(
+                        report.total,
+                        valid_positions=batch.valid_count,
+                        eligible_tokens=batch.eligible_count,
+                        observer=observer,
+                    )
+                    gradient_norm: float | None = None
+                    if accumulation.ready:
+                        next_optimizer_tokens = (
+                            optimizer_eligible_tokens
+                            + accumulation.eligible_tokens
+                        )
+                        scheduler.apply(optimizer, next_optimizer_tokens)
+                        step_result = accumulation.step(
+                            optimizer,
+                            parameters,
+                            observer=observer,
+                        )
+                        if step_result.eligible_tokens != (
+                            next_optimizer_tokens - optimizer_eligible_tokens
+                        ):
+                            raise RuntimeError(
+                                "profile accumulator eligible-token drift"
+                            )
+                        optimizer_eligible_tokens = next_optimizer_tokens
+                        optimizer_steps += 1
+                        gradient_norm = step_result.gradient_norm
+                    else:
+                        profiler.record_absent("finite_checks")
+                        profiler.record_absent("gradient_clip")
+                        profiler.record_absent("optimizer_step")
+
+                    profile_global_tokens += batch.eligible_count
+                    metric_values: dict[str, object] = dict(report.metrics)
+                    metric_values.update(
+                        {
+                            "optimization/learning_rate": float(
+                                optimizer.param_groups[0]["lr"]
+                            ),
+                            "performance/teacher_target_seconds": 1.0,
+                            "performance/student_forward_seconds": 1.0,
+                            "performance/loss_backward_seconds": 1.0,
+                            "memory/allocated_bytes": _cuda_memory(device)[0],
+                            "memory/reserved_bytes": _cuda_memory(device)[1],
+                            "progress/global_eligible_tokens": profile_global_tokens,
+                            "progress/phase_eligible_tokens": profile_global_tokens,
+                            "progress/optimizer_steps": optimizer_steps,
+                        }
+                    )
+                    if gradient_norm is not None:
+                        metric_values["optimization/gradient_norm"] = gradient_norm
+
+                    def publish_profile_metric() -> None:
+                        metric_publisher.publish(
+                            global_tokens=profile_global_tokens,
+                            optimizer_steps=optimizer_steps,
+                            eligible_tokens=batch.eligible_count,
+                            elapsed_seconds=time.monotonic() - profile_started,
+                            metrics=metric_values,
+                        )
+
+                    profiler.record(
+                        "metrics_fsync",
+                        None,
+                        publish_profile_metric,
+                    )
+                    profiler.record_absent("checkpoint")
+                    profiler.record_absent("evaluation")
+                    del output, report, batch, device_targets
+                    del physical_targets, logical_targets, cpu_batch
+
+                return run_twenty_microbatch_profile(
+                    run_one,
+                    profile_kind="serial_baseline",
+                )
+        finally:
+            metric_publisher.close()
+
+
+def run_phase1_profile(
+    context: RunContext,
+    *,
+    resume: Path | None = None,
+    launch: LaunchInvocation | None = None,
+) -> Path:
+    """Run the isolated 2-warmup + 20-sample serial baseline and exit."""
+
+    if resume is not None:
+        raise RuntimeError("Phase 1 profile mode does not accept resume")
+    if not isinstance(launch, LaunchInvocation):
+        raise TypeError("Phase 1 profile requires a launch identity")
+    validate_phase1_environment()
+    _validate_context(context, profile_output=True)
+    validate_runtime(context.config, require_cuda=True)
+    current_provenance = build_provenance(context.config)
+    if not _same_provenance(current_provenance, context.provenance):
+        raise RuntimeError(
+            "Phase 1 profile context provenance drift: expected "
+            f"{current_provenance.digest}, got {context.provenance.digest}"
+        )
+    current_launch = capture_launch_invocation(
+        launch.argv,
+        executable=launch.executable,
+        config_path=launch.config_path,
+        expected_config=context.config,
+    )
+    if current_launch != launch:
+        raise RuntimeError("Phase 1 profile launch identity drift")
+    run_dir = Path(context.run_dir).absolute()
+    if run_dir.exists() or run_dir.is_symlink():
+        raise FileExistsError(
+            f"fresh Phase 1 profile output already exists: {run_dir}"
+        )
+    execution_identity = capture_profile_execution_identity(
+        "serial_baseline",
+        launch=current_launch,
+        expected_config=context.config,
+        context_digest=current_provenance.digest,
+    )
+    create_fresh_run_dir_exclusive(run_dir)
+    receipt = _execute_serial_baseline_profile(context)
+    if not isinstance(receipt, ProfileReceipt):
+        raise TypeError("Phase 1 profile executor returned an invalid receipt")
+    final_launch = capture_launch_invocation(
+        launch.argv,
+        executable=launch.executable,
+        config_path=launch.config_path,
+        expected_config=context.config,
+    )
+    final_provenance = build_provenance(context.config)
+    if final_launch != current_launch:
+        raise RuntimeError("Phase 1 profile launch identity drifted during the run")
+    if not _same_provenance(final_provenance, current_provenance) or not (
+        _same_provenance(final_provenance, context.provenance)
+    ):
+        raise RuntimeError("Phase 1 profile provenance drifted during the run")
+    final_identity = capture_profile_execution_identity(
+        "serial_baseline",
+        launch=final_launch,
+        expected_config=context.config,
+        context_digest=final_provenance.digest,
+    )
+    if final_identity != execution_identity:
+        raise RuntimeError("Phase 1 profile execution identity drifted during the run")
+    return publish_profile_receipt_atomic(
+        run_dir,
+        receipt,
+        context_digest=context.provenance.digest,
+        execution_identity=execution_identity,
+    )
+
+
 def run_phase1(
     context: RunContext,
     *,
@@ -1778,6 +2117,7 @@ __all__ = [
     "Phase1Result",
     "logical_teacher_requests",
     "run_phase1",
+    "run_phase1_profile",
     "validate_phase1_environment",
     "verify_persisted_census",
 ]

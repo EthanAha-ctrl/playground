@@ -11,7 +11,7 @@ import os
 import stat
 import struct
 from pathlib import Path
-from typing import Callable, Iterable, Mapping, Protocol, Sequence
+from typing import Callable, Iterable, Mapping, Protocol, Sequence, TypeVar
 
 import torch
 import numpy as np
@@ -38,6 +38,7 @@ _CORPUS_ESTIMATE_KEYS = {
 }
 _TOKEN_QUANTILE_KEYS = ("p0", "p25", "p50", "p75", "p100")
 _SEMANTIC_REJECTION_KEYS = frozenset({"tool_sample", "over_max_context"})
+_OBSERVED_T = TypeVar("_OBSERVED_T")
 
 
 def _integer(value: object, label: str, *, minimum: int = 0) -> int:
@@ -322,6 +323,27 @@ class AccumulationStep:
     gradient_norm: float
 
 
+class AccumulationObserver(Protocol):
+    def record(
+        self,
+        name: str,
+        operation: Callable[[], _OBSERVED_T],
+    ) -> _OBSERVED_T: ...
+
+
+def _observed(
+    observer: AccumulationObserver | None,
+    name: str,
+    operation: Callable[[], _OBSERVED_T],
+) -> _OBSERVED_T:
+    if observer is None:
+        return operation()
+    record = getattr(observer, "record", None)
+    if not callable(record):
+        raise TypeError("token accumulator observer must expose callable record")
+    return record(name, operation)
+
+
 class TokenWeightedAccumulator:
     """Backpropagate valid-position weighted means and step on token boundaries."""
 
@@ -350,6 +372,8 @@ class TokenWeightedAccumulator:
         loss: Tensor,
         valid_positions: int,
         eligible_tokens: int,
+        *,
+        observer: AccumulationObserver | None = None,
     ) -> None:
         if not isinstance(loss, Tensor) or loss.numel() != 1:
             raise TypeError("loss must be a scalar torch.Tensor")
@@ -357,9 +381,16 @@ class TokenWeightedAccumulator:
         eligible = _integer(eligible_tokens, "eligible_tokens")
         if eligible > valid:
             raise ValueError("eligible_tokens cannot exceed valid_positions")
-        if not bool(torch.isfinite(loss.detach().float()).all().item()):
-            raise FloatingPointError("loss is non-finite")
-        (loss * (valid / self.valid_tokens_per_step)).backward()
+        def require_finite_loss() -> None:
+            if not bool(torch.isfinite(loss.detach().float()).all().item()):
+                raise FloatingPointError("loss is non-finite")
+
+        _observed(observer, "loss_finite_check", require_finite_loss)
+        _observed(
+            observer,
+            "student_backward",
+            lambda: (loss * (valid / self.valid_tokens_per_step)).backward(),
+        )
         self._valid_positions += valid
         self._eligible_tokens += eligible
 
@@ -369,6 +400,7 @@ class TokenWeightedAccumulator:
         parameters: Iterable[Tensor],
         *,
         force: bool = False,
+        observer: AccumulationObserver | None = None,
     ) -> AccumulationStep:
         if self._valid_positions <= 0:
             raise RuntimeError("cannot step an empty token accumulator")
@@ -380,24 +412,40 @@ class TokenWeightedAccumulator:
         trainable = tuple(parameter for parameter in parameters if parameter.requires_grad)
         if not trainable:
             raise RuntimeError("token accumulator received no trainable parameters")
-        for index, parameter in enumerate(trainable):
-            if parameter.grad is None:
-                raise RuntimeError(f"missing gradient for trainable parameter {index}")
-            if not bool(torch.isfinite(parameter.grad.detach().float()).all().item()):
-                raise FloatingPointError(
-                    f"non-finite gradient for trainable parameter {index}"
-                )
-        correction = self.valid_tokens_per_step / self._valid_positions
-        for parameter in trainable:
-            parameter.grad.mul_(correction)
-        norm = torch.nn.utils.clip_grad_norm_(
-            trainable, self.grad_clip, error_if_nonfinite=True
-        )
-        gradient_norm = float(norm.detach().cpu().item())
-        if not math.isfinite(gradient_norm):
-            raise FloatingPointError("non-finite gradient norm")
-        optimizer.step()
-        optimizer.zero_grad(set_to_none=True)
+        def require_finite_gradients() -> None:
+            for index, parameter in enumerate(trainable):
+                if parameter.grad is None:
+                    raise RuntimeError(
+                        f"missing gradient for trainable parameter {index}"
+                    )
+                if not bool(
+                    torch.isfinite(parameter.grad.detach().float()).all().item()
+                ):
+                    raise FloatingPointError(
+                        f"non-finite gradient for trainable parameter {index}"
+                    )
+
+        _observed(observer, "finite_checks", require_finite_gradients)
+
+        def clip_gradients() -> float:
+            correction = self.valid_tokens_per_step / self._valid_positions
+            for parameter in trainable:
+                parameter.grad.mul_(correction)
+            norm = torch.nn.utils.clip_grad_norm_(
+                trainable, self.grad_clip, error_if_nonfinite=True
+            )
+            gradient_norm = float(norm.detach().cpu().item())
+            if not math.isfinite(gradient_norm):
+                raise FloatingPointError("non-finite gradient norm")
+            return gradient_norm
+
+        gradient_norm = _observed(observer, "gradient_clip", clip_gradients)
+
+        def step_optimizer() -> None:
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+
+        _observed(observer, "optimizer_step", step_optimizer)
         result = AccumulationStep(
             valid_positions=self._valid_positions,
             eligible_tokens=self._eligible_tokens,

@@ -375,12 +375,17 @@ def _run_phase1_crash_repair(
     active: dict[str, _Phase1Runtime],
     *,
     fail_eval_call: int,
+    monkeypatch: pytest.MonkeyPatch,
 ):
     source_config = context.run_dir.parent / "tiny-source-config.json"
     source_config.write_text(
         json.dumps(resolved_config_payload(context.config), ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+    argv = ("--config", str(source_config.absolute()))
+    cmdline = (str(Path(__import__("sys").executable).absolute()), *argv)
+    raw = b"\0".join(__import__("os").fsencode(value) for value in cmdline) + b"\0"
+    monkeypatch.setattr("ling_launch._process_cmdline", lambda pid: (raw, cmdline))
     runtime = _Phase1Runtime(
         context,
         tokenizer,
@@ -395,11 +400,7 @@ def _run_phase1_crash_repair(
             context,
             resume=None,
             launch=capture_launch_invocation(
-                tuple(
-                    __import__("os").fsdecode(value)
-                    for value in Path("/proc/self/cmdline").read_bytes().split(b"\0")
-                    if value
-                )[1:],
+                argv,
                 executable=Path(__import__("sys").executable),
                 config_path=source_config.absolute(),
                 expected_config=context.config,
@@ -1141,6 +1142,7 @@ def run_tiny_three_stage(
         first_tokenizer,
         active,
         fail_eval_call=1,
+        monkeypatch=monkeypatch,
     )
     final_context, final_tokenizer = _make_context(root / "phase1-complete-boundary")
     phase1_result, phase1_runtime = _run_phase1_crash_repair(
@@ -1148,6 +1150,7 @@ def run_tiny_three_stage(
         final_tokenizer,
         active,
         fail_eval_call=2,
+        monkeypatch=monkeypatch,
     )
 
     phase2_runs = []

@@ -346,11 +346,20 @@ class LingTeacher:
         engine_factory: Callable[..., Any] = _build_vllm_engine,
         artifact_loader: Callable[[Path], Mapping[str, Tensor]] = _load_hidden_artifact,
         artifact_cleanup: Callable[[Path], None] = _cleanup_hidden_artifact,
+        artifact_wall_observer: Callable[
+            [Callable[[], tuple[TeacherTargets, ...]]],
+            tuple[TeacherTargets, ...],
+        ]
+        | None = None,
         storage_lease_factory: Callable[[], TeacherStorageLease] = (
             acquire_teacher_storage_lease
         ),
         max_request_tokens: int | None = None,
     ) -> None:
+        if artifact_wall_observer is not None and not callable(
+            artifact_wall_observer
+        ):
+            raise TypeError("Ling teacher artifact wall observer must be callable")
         request_window = _resolve_max_request_tokens(config, max_request_tokens)
         min_free_bytes = teacher_min_free_bytes(
             request_window,
@@ -377,6 +386,7 @@ class LingTeacher:
         self._storage_lease = lease
         self._artifact_loader = artifact_loader
         self._artifact_cleanup = artifact_cleanup
+        self._artifact_wall_observer = artifact_wall_observer
         self._engine = engine
         self._engine_shutdown = False
         self._lease_released = False
@@ -482,23 +492,46 @@ class LingTeacher:
                 (index, output, expected_ids, request_id, path)
             )
 
-        validated: list[tuple[TeacherTargets, Path]] = []
-        for index, _, expected_ids, _, path in artifact_identities:
-            payload = self._artifact_loader(path)
-            targets = validate_teacher_artifact(
-                payload,
-                expected_token_ids=expected_ids,
-                hidden_size=self.config.teacher.hidden_size,
-            )
-            validated.append((targets, path))
+        observed_result: tuple[TeacherTargets, ...] | None = None
 
-        for _, path in validated:
-            self._artifact_cleanup(path)
+        def load_validate_cleanup() -> tuple[TeacherTargets, ...]:
+            nonlocal observed_result
+            if observed_result is not None:
+                raise RuntimeError(
+                    "Ling teacher artifact wall observer invoked its operation twice"
+                )
+            validated: list[tuple[TeacherTargets, Path]] = []
+            for index, _, expected_ids, _, path in artifact_identities:
+                payload = self._artifact_loader(path)
+                targets = validate_teacher_artifact(
+                    payload,
+                    expected_token_ids=expected_ids,
+                    hidden_size=self.config.teacher.hidden_size,
+                )
+                validated.append((targets, path))
+            for _, path in validated:
+                self._artifact_cleanup(path)
+            observed_result = tuple(targets for targets, _ in validated)
+            return observed_result
+
+        observer = self._artifact_wall_observer
+        if observer is None:
+            targets = load_validate_cleanup()
+        else:
+            targets = observer(load_validate_cleanup)
+            if observed_result is None:
+                raise RuntimeError(
+                    "Ling teacher artifact wall observer did not execute its operation"
+                )
+            if targets is not observed_result:
+                raise RuntimeError(
+                    "Ling teacher artifact wall observer replaced its operation result"
+                )
         validate_teacher_storage(
             require_empty=True,
             min_free_bytes=self._min_free_bytes,
         )
-        return tuple(targets for targets, _ in validated)
+        return targets
 
     def close(self) -> None:
         if self._closed:

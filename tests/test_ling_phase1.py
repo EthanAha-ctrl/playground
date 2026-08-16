@@ -13,11 +13,18 @@ import torch
 from torch import nn
 
 import ling_checkpoint
+import ling_observability
 from ling_checkpoint import MILESTONE_INTERVAL_TOKENS
 from ling_contract import Provenance, RunContext, load_config, resolved_config_payload
 from ling_data import CorpusEstimate, LogicalConversation, pack_short, sample_offsets
 from ling_loss import AlignmentReport, TeacherTargets
 from ling_launch import capture_launch_invocation
+from ling_observability import (
+    PROFILE_REQUIRED_ENVIRONMENT,
+    ProfileExecutionIdentity,
+    ProfileReceipt,
+    ProfileSample,
+)
 from ling_student import StudentForward
 from run_ling_student_oob import GenerationResult
 
@@ -46,22 +53,55 @@ def _context(tmp_path: Path) -> RunContext:
     return RunContext(config, config.paths.output_root, _provenance())
 
 
-def _launch(context: RunContext):
+def _launch(context: RunContext, monkeypatch: pytest.MonkeyPatch):
     source_config = context.run_dir.parent / "source-config.json"
     source_config.write_text(
         json.dumps(resolved_config_payload(context.config), ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    cmdline = tuple(
-        __import__("os").fsdecode(value)
-        for value in Path("/proc/self/cmdline").read_bytes().split(b"\0")
-        if value
-    )
+    argv = ("--config", str(source_config.absolute()))
+    cmdline = (str(Path(__import__("sys").executable).absolute()), *argv)
+    raw = b"\0".join(__import__("os").fsencode(value) for value in cmdline) + b"\0"
+    monkeypatch.setattr("ling_launch._process_cmdline", lambda pid: (raw, cmdline))
     return capture_launch_invocation(
-        cmdline[1:],
+        argv,
         executable=Path(__import__("sys").executable),
         config_path=source_config.absolute(),
         expected_config=context.config,
+    )
+
+
+def _profile_identity(
+    context: RunContext,
+    launch,
+    monkeypatch: pytest.MonkeyPatch,
+) -> ProfileExecutionIdentity:
+    uuid = "GPU-a0614648-4da7-b87c-08cf-b1d9f91ba1b9"
+    for name, expected in PROFILE_REQUIRED_ENVIRONMENT.items():
+        monkeypatch.setenv(name, expected)
+    monkeypatch.setattr(ling_observability.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(ling_observability.torch.cuda, "device_count", lambda: 1)
+    monkeypatch.setattr(ling_observability.torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        ling_observability.torch.cuda,
+        "get_device_properties",
+        lambda logical: __import__("types").SimpleNamespace(
+            uuid=uuid.removeprefix("GPU-"),
+            name="NVIDIA RTX 6000 Ada Generation",
+            major=8,
+            minor=9,
+        ),
+    )
+    monkeypatch.setattr(
+        ling_observability,
+        "build_provenance",
+        lambda config: context.provenance,
+    )
+    return ling_observability.capture_profile_execution_identity(
+        "serial_baseline",
+        launch=launch,
+        expected_config=context.config,
+        context_digest=context.provenance.digest,
     )
 
 
@@ -105,8 +145,9 @@ class _Writer:
 class _Teacher:
     instances: list["_Teacher"] = []
 
-    def __init__(self, config) -> None:
+    def __init__(self, config, *, artifact_wall_observer=None) -> None:
         self.config = config
+        self.artifact_wall_observer = artifact_wall_observer
         self.requests: list[tuple[tuple[int, ...], ...]] = []
         self.target_refs: list[weakref.ReferenceType[TeacherTargets]] = []
         self.closed = False
@@ -123,21 +164,26 @@ class _Teacher:
             raise RuntimeError("test teacher collect called after context exit")
         streams = tuple(tuple(request.token_ids) for request in requests)
         self.requests.append(streams)
-        targets = []
-        for stream in streams:
-            token_ids = torch.tensor(stream, dtype=torch.int64)
-            hidden = tuple(
-                torch.full((len(stream), 1), 0.25, dtype=torch.bfloat16)
-                for _ in range(12)
-            )
-            target = TeacherTargets(
-                hidden,
-                torch.full((len(stream), 1), 0.25, dtype=torch.bfloat16),
-                token_ids,
-            )
-            self.target_refs.append(weakref.ref(target))
-            targets.append(target)
-        return tuple(targets)
+        def load_artifacts():
+            targets = []
+            for stream in streams:
+                token_ids = torch.tensor(stream, dtype=torch.int64)
+                hidden = tuple(
+                    torch.full((len(stream), 1), 0.25, dtype=torch.bfloat16)
+                    for _ in range(12)
+                )
+                target = TeacherTargets(
+                    hidden,
+                    torch.full((len(stream), 1), 0.25, dtype=torch.bfloat16),
+                    token_ids,
+                )
+                self.target_refs.append(weakref.ref(target))
+                targets.append(target)
+            return tuple(targets)
+
+        if self.artifact_wall_observer is None:
+            return load_artifacts()
+        return self.artifact_wall_observer(load_artifacts)
 
 
 def _assemble_width_one(batch, logical):
@@ -158,6 +204,70 @@ def _assemble_width_one(batch, logical):
 _ASSEMBLED_REFS: list[weakref.ReferenceType[TeacherTargets]] = []
 
 
+def _serial_profile_receipt() -> ProfileReceipt:
+    cuda_always = {
+        "student_target_h2d": 0.01,
+        "student_forward_loss": 0.01,
+        "loss_finite_check": 0.01,
+        "student_backward": 0.01,
+    }
+    all_cuda = {
+        *cuda_always,
+        "gradient_clip",
+        "optimizer_step",
+        "finite_checks",
+    }
+    samples = []
+    for index in range(20):
+        cuda = dict(cuda_always)
+        if index == 14:
+            cuda.update(
+                {
+                    "finite_checks": 0.01,
+                    "gradient_clip": 0.01,
+                    "optimizer_step": 0.01,
+                }
+            )
+        host = {
+            "teacher_forward_hidden": 0.02,
+            "teacher_artifact_load": 0.02,
+            "target_assembly": 0.02,
+            "student_target_h2d": 0.02,
+            "student_forward_loss": 0.02,
+            "loss_finite_check": 0.02,
+            "student_backward": 0.02,
+            "finite_checks": 0.02 if index == 14 else 0.0,
+            "gradient_clip": 0.02 if index == 14 else 0.0,
+            "optimizer_step": 0.02 if index == 14 else 0.0,
+            "tokenize_pack": 0.02,
+            "metrics_fsync": 0.02,
+            "checkpoint": 0.0,
+            "evaluation": 0.0,
+        }
+        samples.append(
+            ProfileSample(
+                index=index,
+                physical_tokens=8_192,
+                eligible_tokens=8_000,
+                host_wall_seconds=host,
+                cuda_seconds=cuda,
+            )
+        )
+    return ProfileReceipt(
+        schema_version=1,
+        profile_kind="serial_baseline",
+        warmups=2,
+        samples=tuple(samples),
+        component_mfu={},
+        unavailable_component_mfu={
+            **{name: "FLOP model unavailable" for name in all_cuda},
+            "teacher_forward_hidden": (
+                "EngineCore child-process boundary prevents CUDA-event timing"
+            ),
+        },
+    )
+
+
 def _loss(teacher, student, mask):
     del teacher
     total = (student.final_output[mask].float() - 1.0).square().mean()
@@ -170,7 +280,13 @@ def _loss(teacher, student, mask):
     )
 
 
-def _install_fixture(monkeypatch, context: RunContext, *, trace_rows: bool = True):
+def _install_fixture(
+    monkeypatch,
+    context: RunContext,
+    *,
+    trace_rows: bool = True,
+    profile_batches: bool = False,
+):
     import ling_phase1
 
     _Teacher.instances.clear()
@@ -205,8 +321,13 @@ def _install_fixture(monkeypatch, context: RunContext, *, trace_rows: bool = Tru
             accepted_short_rows=1,
             deferred_rows=0,
             semantic_rejections={},
-            token_quantiles={"p0": 12, "p25": 12, "p50": 12, "p75": 12, "p100": 12},
-            estimated_epoch_eligible_tokens=12,
+            token_quantiles={
+                name: 8_192 if profile_batches else 12
+                for name in ("p0", "p25", "p50", "p75", "p100")
+            },
+            estimated_epoch_eligible_tokens=(
+                22 * 8_192 if profile_batches else 12
+            ),
             tokenizer_hashes={"tokenizer.json": "0" * 64},
         )
 
@@ -257,6 +378,16 @@ def _install_fixture(monkeypatch, context: RunContext, *, trace_rows: bool = Tru
 
     def batches(path, tokenizer, cursor, **kwargs):
         del path, tokenizer, kwargs
+        if profile_batches:
+            if cursor.epoch_index == 0:
+                for row in range(22):
+                    yield pack_short(
+                        [_conversation(row, 8_192)],
+                        dummy_id=1,
+                        epoch_index=0,
+                        last_row=row,
+                    )
+            return
         if cursor.epoch_index in {0, 1}:
             yield pack_short(
                 [_conversation(0)],
@@ -342,6 +473,374 @@ def test_environment_contract_rejects_every_missing_or_drifted_value(monkeypatch
     monkeypatch.setenv("FLA_CONV_BACKEND", "eager")
     with pytest.raises(RuntimeError, match="FLA_CONV_BACKEND"):
         validate_phase1_environment()
+
+
+def test_phase1_profile_uses_fresh_isolated_output_and_publishes_no_training_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    context = _context(tmp_path)
+    launch = _launch(context, monkeypatch)
+    identity = _profile_identity(context, launch, monkeypatch)
+    receipt = _serial_profile_receipt()
+    calls = []
+    monkeypatch.setattr(ling_phase1, "validate_phase1_environment", lambda: None)
+    monkeypatch.setattr(ling_phase1, "validate_runtime", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ling_phase1, "build_provenance", lambda config: context.provenance)
+    identity_captures = []
+
+    def capture_identity(kind, *, launch, expected_config, context_digest):
+        identity_captures.append(
+            (kind, launch, expected_config, context_digest)
+        )
+        return identity
+
+    monkeypatch.setattr(
+        ling_phase1,
+        "capture_profile_execution_identity",
+        capture_identity,
+        raising=False,
+    )
+
+    def execute(actual_context):
+        calls.append(actual_context)
+        assert actual_context.run_dir.is_dir()
+        assert tuple(actual_context.run_dir.iterdir()) == ()
+        return receipt
+
+    monkeypatch.setattr(ling_phase1, "_execute_serial_baseline_profile", execute)
+
+    destination = ling_phase1.run_phase1_profile(
+        context,
+        resume=None,
+        launch=launch,
+    )
+
+    assert calls == [context]
+    assert identity_captures == [
+        ("serial_baseline", launch, context.config, context.provenance.digest),
+        ("serial_baseline", launch, context.config, context.provenance.digest),
+    ]
+    assert identity_captures[0][1] is not launch
+    assert identity_captures[1][1] is not identity_captures[0][1]
+    assert destination.is_file()
+    assert destination.parent.name == "profiles"
+    assert "serial-baseline" in destination.name
+    assert not (context.run_dir / "metrics.jsonl").exists()
+    assert not (context.run_dir / "tensorboard").exists()
+    assert not (context.run_dir / "rolling.pt").exists()
+    assert not (context.run_dir / "phase1-complete.pt").exists()
+    assert not (context.run_dir / "resolved_config.json").exists()
+    assert not (context.run_dir / "run_manifest.json").exists()
+
+
+def test_phase1_profile_rejects_resume_or_existing_output_before_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    context = _context(tmp_path)
+    launch = _launch(context, monkeypatch)
+    monkeypatch.setattr(ling_phase1, "validate_phase1_environment", lambda: None)
+    monkeypatch.setattr(ling_phase1, "validate_runtime", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ling_phase1, "build_provenance", lambda config: context.provenance)
+    monkeypatch.setattr(
+        ling_phase1,
+        "_execute_serial_baseline_profile",
+        lambda ignored: pytest.fail("profile work must not start"),
+    )
+
+    with pytest.raises(RuntimeError, match="profile.*resume"):
+        ling_phase1.run_phase1_profile(context, resume=context.run_dir / "rolling.pt")
+    context.run_dir.mkdir()
+    with pytest.raises(FileExistsError, match="fresh.*profile"):
+        ling_phase1.run_phase1_profile(context, resume=None, launch=launch)
+
+
+def test_phase1_profile_requires_launch_identity_before_work(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    context = _context(tmp_path)
+    monkeypatch.setattr(ling_phase1, "validate_phase1_environment", lambda: None)
+    monkeypatch.setattr(
+        ling_phase1,
+        "_execute_serial_baseline_profile",
+        lambda ignored: pytest.fail("profile work must not start"),
+    )
+
+    with pytest.raises(TypeError, match="launch"):
+        ling_phase1.run_phase1_profile(context, resume=None, launch=None)
+
+
+def test_phase1_profile_revalidates_live_launch_and_source_config_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    context = _context(tmp_path)
+    launch = dataclasses.replace(
+        _launch(context, monkeypatch), config_sha256="0" * 64
+    )
+    monkeypatch.setattr(ling_phase1, "validate_phase1_environment", lambda: None)
+    monkeypatch.setattr(ling_phase1, "validate_runtime", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ling_phase1, "build_provenance", lambda config: context.provenance)
+    monkeypatch.setattr(
+        ling_phase1,
+        "capture_profile_execution_identity",
+        lambda kind, *, launch, expected_config, context_digest: _profile_identity(
+            context, launch, monkeypatch
+        ),
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "_execute_serial_baseline_profile",
+        lambda ignored: pytest.fail("profile work must not start"),
+    )
+
+    with pytest.raises(RuntimeError, match="launch identity drift"):
+        ling_phase1.run_phase1_profile(context, resume=None, launch=launch)
+
+
+def test_phase1_profile_rejects_source_config_drift_during_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    context = _context(tmp_path)
+    launch = _launch(context, monkeypatch)
+    identity = _profile_identity(context, launch, monkeypatch)
+    receipt = _serial_profile_receipt()
+    monkeypatch.setattr(ling_phase1, "validate_phase1_environment", lambda: None)
+    monkeypatch.setattr(ling_phase1, "validate_runtime", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ling_phase1, "build_provenance", lambda config: context.provenance)
+    monkeypatch.setattr(
+        ling_phase1,
+        "capture_profile_execution_identity",
+        lambda kind, *, launch, expected_config, context_digest: identity,
+    )
+
+    def execute(ignored):
+        launch.config_path.write_text("{}\n", encoding="utf-8")
+        return receipt
+
+    monkeypatch.setattr(ling_phase1, "_execute_serial_baseline_profile", execute)
+
+    with pytest.raises(RuntimeError, match="source config|launch identity"):
+        ling_phase1.run_phase1_profile(context, resume=None, launch=launch)
+
+
+def test_phase1_profile_rejects_process_launch_drift_during_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    context = _context(tmp_path)
+    launch = _launch(context, monkeypatch)
+    drifted = dataclasses.replace(
+        launch,
+        process_start_ticks=launch.process_start_ticks + 1,
+    )
+    identity = _profile_identity(context, launch, monkeypatch)
+    captures = iter((launch, drifted))
+    monkeypatch.setattr(ling_phase1, "validate_phase1_environment", lambda: None)
+    monkeypatch.setattr(ling_phase1, "validate_runtime", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ling_phase1, "build_provenance", lambda config: context.provenance)
+    monkeypatch.setattr(
+        ling_phase1,
+        "capture_launch_invocation",
+        lambda *args, **kwargs: next(captures),
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "capture_profile_execution_identity",
+        lambda kind, *, launch, expected_config, context_digest: identity,
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "_execute_serial_baseline_profile",
+        lambda ignored: _serial_profile_receipt(),
+    )
+
+    with pytest.raises(RuntimeError, match="launch identity drift"):
+        ling_phase1.run_phase1_profile(context, resume=None, launch=launch)
+
+
+def test_phase1_profile_rejects_provenance_drift_during_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    context = _context(tmp_path)
+    launch = _launch(context, monkeypatch)
+    identity = _profile_identity(context, launch, monkeypatch)
+    drifted_payload = {"fixture": "drifted"}
+    drifted = Provenance(
+        drifted_payload,
+        hashlib.sha256(
+            json.dumps(
+                drifted_payload,
+                separators=(",", ":"),
+                sort_keys=True,
+            ).encode()
+        ).hexdigest(),
+    )
+    provenances = iter((context.provenance, drifted))
+    monkeypatch.setattr(ling_phase1, "validate_phase1_environment", lambda: None)
+    monkeypatch.setattr(ling_phase1, "validate_runtime", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        ling_phase1,
+        "build_provenance",
+        lambda config: next(provenances),
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "capture_launch_invocation",
+        lambda *args, **kwargs: launch,
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "capture_profile_execution_identity",
+        lambda kind, *, launch, expected_config, context_digest: identity,
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "_execute_serial_baseline_profile",
+        lambda ignored: _serial_profile_receipt(),
+    )
+
+    with pytest.raises(RuntimeError, match="provenance drift"):
+        ling_phase1.run_phase1_profile(context, resume=None, launch=launch)
+
+
+def test_profile_context_mode_allows_independent_output_without_relaxing_production(
+    tmp_path: Path,
+) -> None:
+    import ling_phase1
+
+    base = _context(tmp_path)
+    independent = RunContext(
+        base.config,
+        tmp_path / "independent-profile-output",
+        base.provenance,
+    )
+
+    ling_phase1._validate_context(independent, profile_output=True)
+    with pytest.raises(RuntimeError, match="run directory.*output contract"):
+        ling_phase1._validate_context(independent)
+
+
+def test_serial_profile_reuses_production_accumulator_scheduler_and_metrics_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_observability
+    import ling_phase1
+
+    context = _context(tmp_path)
+    _install_fixture(
+        monkeypatch,
+        context,
+        trace_rows=False,
+        profile_batches=True,
+    )
+    context.run_dir.mkdir()
+
+    class Event:
+        def __init__(self, *, enable_timing):
+            assert enable_timing is True
+            self.stream = None
+            self.synchronized = False
+
+        def record(self, stream):
+            self.stream = stream
+
+        def synchronize(self):
+            self.synchronized = True
+
+        def elapsed_time(self, end):
+            assert self.stream is end.stream
+            assert end.synchronized is True
+            return 1.0
+
+    monkeypatch.setattr(ling_observability.torch.cuda, "Event", Event)
+    monkeypatch.setattr(
+        ling_phase1,
+        "_profile_cuda_stream",
+        lambda device: object(),
+        raising=False,
+    )
+
+    scheduler_tokens: list[int] = []
+    real_scheduler_apply = ling_phase1.TokenCosineScheduler.apply
+
+    def scheduler_apply(self, optimizer, tokens):
+        scheduler_tokens.append(tokens)
+        return real_scheduler_apply(self, optimizer, tokens)
+
+    monkeypatch.setattr(ling_phase1.TokenCosineScheduler, "apply", scheduler_apply)
+
+    backward_calls = 0
+    step_calls = 0
+    real_backward = ling_checkpoint.TokenWeightedAccumulator.backward
+    real_step = ling_checkpoint.TokenWeightedAccumulator.step
+
+    def backward(self, *args, **kwargs):
+        nonlocal backward_calls
+        backward_calls += 1
+        return real_backward(self, *args, **kwargs)
+
+    def step(self, *args, **kwargs):
+        nonlocal step_calls
+        step_calls += 1
+        return real_step(self, *args, **kwargs)
+
+    monkeypatch.setattr(ling_checkpoint.TokenWeightedAccumulator, "backward", backward)
+    monkeypatch.setattr(ling_checkpoint.TokenWeightedAccumulator, "step", step)
+
+    metric_directories: list[Path] = []
+    real_publish = ling_phase1._TrainingMetricPublisher.publish
+
+    def publish(self, **kwargs):
+        metric_directories.append(self.path.parent)
+        return real_publish(self, **kwargs)
+
+    monkeypatch.setattr(ling_phase1._TrainingMetricPublisher, "publish", publish)
+
+    receipt = ling_phase1._execute_serial_baseline_profile(context)
+
+    assert backward_calls == 22
+    assert step_calls == 1
+    assert scheduler_tokens == [0, 131_072]
+    assert len(metric_directories) == 22
+    assert len(set(metric_directories)) == 1
+    assert not metric_directories[0].exists()
+    assert not (context.run_dir / "metrics.jsonl").exists()
+    assert not (context.run_dir / "tensorboard").exists()
+    boundary_samples = [
+        sample.index
+        for sample in receipt.samples
+        if sample.host_wall_seconds["finite_checks"] > 0.0
+    ]
+    assert boundary_samples == [13]
+    assert all(
+        sample.host_wall_seconds["loss_finite_check"] > 0.0
+        for sample in receipt.samples
+    )
+    assert all(
+        sample.host_wall_seconds["teacher_artifact_load"] > 0.0
+        and sample.host_wall_seconds["target_assembly"] > 0.0
+        for sample in receipt.samples
+    )
 
 
 def test_kda_fp32_parameters_use_native_bf16_adamw_moments():
@@ -883,7 +1382,7 @@ def test_phase1_emits_gradient_norm_only_on_optimizer_steps(tmp_path, monkeypatc
             )
 
     monkeypatch.setattr(ling_phase1, "iter_phase1_batches", batches)
-    result = run_phase1(context, resume=None, launch=_launch(context))
+    result = run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
 
     records = [
         json.loads(line)
@@ -991,7 +1490,7 @@ def test_phase1_visits_two_epochs_uses_online_targets_and_publishes_only_at_step
     monkeypatch.setattr(ling_phase1 := __import__("ling_phase1"), "MILESTONE_INTERVAL_TOKENS", 10)
     monkeypatch.setattr(ling_checkpoint, "MILESTONE_INTERVAL_TOKENS", 10)
 
-    result = run_phase1(context, resume=None, launch=_launch(context))
+    result = run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
 
     assert result.row_counts_by_epoch == {0: 1, 1: 1}
     assert result.last_rows_by_epoch == {0: 0, 1: 0}
@@ -1053,7 +1552,7 @@ def test_phase1_fatally_rechecks_sampled_corpus_after_each_epoch(
     )
 
     with pytest.raises(RuntimeError, match="corpus census drift"):
-        run_phase1(context, resume=None, launch=_launch(context))
+        run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
 
     assert checks == 2
     assert all(teacher.closed for teacher in _Teacher.instances)
@@ -1065,7 +1564,7 @@ def test_complete_resume_reuses_persisted_estimate_and_exact_cursor(tmp_path, mo
 
     context = _context(tmp_path)
     fixture = _install_fixture(monkeypatch, context)
-    first = run_phase1(context, resume=None, launch=_launch(context))
+    first = run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
     assert len(fixture["estimate_calls"]) == 1
 
     monkeypatch.setattr(
@@ -1094,7 +1593,7 @@ def test_fresh_output_preflight_happens_before_student_build(tmp_path, monkeypat
     fixture = _install_fixture(monkeypatch, context)
 
     with pytest.raises(FileExistsError, match="already exists"):
-        run_phase1(context, resume=None, launch=_launch(context))
+        run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
 
     assert fixture["students"] == []
     assert _Teacher.instances == []
@@ -1108,7 +1607,7 @@ def test_resume_reconciles_then_strictly_verifies_before_gpu_build(
 
     context = _context(tmp_path)
     fixture = _install_fixture(monkeypatch, context)
-    run_phase1(context, resume=None, launch=_launch(context))
+    run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
     fixture["students"].clear()
     _Teacher.instances.clear()
     monkeypatch.setattr(
@@ -1194,7 +1693,7 @@ def test_corpus_estimate_failure_happens_before_student_build(tmp_path, monkeypa
     )
 
     with pytest.raises(RuntimeError, match="census preflight failed"):
-        run_phase1(context, resume=None, launch=_launch(context))
+        run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
 
     assert fixture["students"] == []
     assert _Teacher.instances == []
@@ -1217,7 +1716,7 @@ def test_cpu_model_mapping_failure_does_not_publish_or_create_output(
     )
 
     with pytest.raises(RuntimeError, match="student mapping preflight failed"):
-        run_phase1(context, resume=None, launch=_launch(context))
+        run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
 
     assert not context.run_dir.exists()
     assert _Teacher.instances == []
@@ -1251,7 +1750,7 @@ def test_launch_bundle_commits_after_cpu_model_mapping_before_device_allocation(
     monkeypatch.setattr(ling_phase1, "publish_launch_bundle_atomic", publish)
     monkeypatch.setattr(ling_phase1, "_require_cuda_device", require_device)
 
-    run_phase1(context, resume=None, launch=_launch(context))
+    run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
 
     assert events[:3] == ["student:None", "launch", "device"]
     assert len(_Teacher.instances) == 1
@@ -1280,7 +1779,7 @@ def test_launch_manifest_failure_never_enters_device_or_teacher(
     monkeypatch.setattr(ling_phase1, "_require_cuda_device", require_device)
 
     with pytest.raises(RuntimeError, match="manifest fsync failed"):
-        run_phase1(context, resume=None, launch=_launch(context))
+        run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
 
     assert context.run_dir.is_dir()
     assert device_calls == 0
@@ -1292,7 +1791,7 @@ def test_production_result_keeps_only_constant_space_row_counters(tmp_path, monk
 
     context = _context(tmp_path)
     _install_fixture(monkeypatch, context, trace_rows=False)
-    result = run_phase1(context, resume=None, launch=_launch(context))
+    result = run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
     assert result.row_counts_by_epoch == {0: 1, 1: 1}
     assert result.last_rows_by_epoch == {0: 0, 1: 0}
     assert result.test_rows_by_epoch is None
@@ -1338,7 +1837,7 @@ def test_mid_epoch_resume_starts_at_exact_next_row(tmp_path, monkeypatch):
 
     monkeypatch.setattr(_Teacher, "collect", fail_after_first_boundary)
     with pytest.raises(RuntimeError, match="injected mid-epoch crash"):
-        run_phase1(context, resume=None, launch=_launch(context))
+        run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
     checkpoint = torch.load(
         context.run_dir / "rolling.pt", map_location="cpu", weights_only=False
     )

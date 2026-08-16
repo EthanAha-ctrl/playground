@@ -183,6 +183,94 @@ def test_accumulator_rejects_nonfinite_loss_and_nonfinite_gradient() -> None:
         accumulator.step(optimizer, (parameter,))
 
 
+def test_accumulator_observer_exposes_exact_production_operation_order() -> None:
+    parameter = torch.nn.Parameter(torch.tensor(2.0))
+    optimizer = torch.optim.SGD([parameter], lr=1.0)
+    accumulator = TokenWeightedAccumulator(valid_tokens_per_step=4, grad_clip=100.0)
+
+    class Observer:
+        def __init__(self) -> None:
+            self.events: list[str] = []
+
+        def record(self, name, operation):
+            self.events.append(name)
+            return operation()
+
+    observer = Observer()
+    accumulator.backward(
+        (parameter - 1.0).square(),
+        valid_positions=4,
+        eligible_tokens=3,
+        observer=observer,
+    )
+    result = accumulator.step(
+        optimizer,
+        (parameter,),
+        observer=observer,
+    )
+
+    assert observer.events == [
+        "loss_finite_check",
+        "student_backward",
+        "finite_checks",
+        "gradient_clip",
+        "optimizer_step",
+    ]
+    assert result.eligible_tokens == 3
+    assert parameter.item() == pytest.approx(0.0)
+
+
+def test_accumulator_observer_none_and_passthrough_are_state_identical() -> None:
+    baseline_parameter = torch.nn.Parameter(torch.tensor(2.0))
+    observed_parameter = torch.nn.Parameter(baseline_parameter.detach().clone())
+    baseline_optimizer = torch.optim.AdamW([baseline_parameter], lr=0.125)
+    observed_optimizer = torch.optim.AdamW([observed_parameter], lr=0.125)
+    baseline = TokenWeightedAccumulator(valid_tokens_per_step=4, grad_clip=1.0)
+    observed = TokenWeightedAccumulator(valid_tokens_per_step=4, grad_clip=1.0)
+
+    class Passthrough:
+        @staticmethod
+        def record(name, operation):
+            del name
+            return operation()
+
+    baseline.backward(
+        (baseline_parameter - 1.0).square(),
+        valid_positions=4,
+        eligible_tokens=3,
+    )
+    observed.backward(
+        (observed_parameter - 1.0).square(),
+        valid_positions=4,
+        eligible_tokens=3,
+        observer=Passthrough(),
+    )
+    baseline_result = baseline.step(baseline_optimizer, (baseline_parameter,))
+    observed_result = observed.step(
+        observed_optimizer,
+        (observed_parameter,),
+        observer=Passthrough(),
+    )
+
+    assert baseline_result == observed_result
+    torch.testing.assert_close(
+        observed_parameter,
+        baseline_parameter,
+        rtol=0,
+        atol=0,
+    )
+    baseline_state = baseline_optimizer.state[baseline_parameter]
+    observed_state = observed_optimizer.state[observed_parameter]
+    assert set(observed_state) == set(baseline_state)
+    for name in baseline_state:
+        torch.testing.assert_close(
+            observed_state[name],
+            baseline_state[name],
+            rtol=0,
+            atol=0,
+        )
+
+
 def test_checkpoint_roundtrip_is_atomic_and_exact(tmp_path: Path) -> None:
     destination = tmp_path / "rolling.pt"
     state = _state()

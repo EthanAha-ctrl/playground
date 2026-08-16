@@ -124,9 +124,21 @@ def _validate_source_config_semantics(
     if (
         normalized != expected
         or output_argument is None
-        or Path(output_argument).absolute() != Path(expected_config.paths.output_root).absolute()
+        or Path(output_argument).absolute()
+        != Path(expected_config.paths.output_root).absolute()
     ):
         raise RuntimeError("launch source config semantic identity mismatch")
+
+
+def _validate_config_argv_binding(argv: tuple[str, ...], config_path: Path) -> None:
+    configured = _single_argv_option(argv, "--config")
+    if configured is None:
+        raise RuntimeError("launch argv requires exactly one --config value")
+    if Path(configured).absolute() != config_path:
+        raise RuntimeError(
+            "launch argv --config path differs from launch source config: "
+            f"expected {config_path}, got {Path(configured).absolute()}"
+        )
 
 
 def _absolute_without_symlinks(path: Path, label: str) -> Path:
@@ -190,7 +202,64 @@ def _fsync_directory(path: Path) -> None:
             os.close(descriptor)
 
 
-def _write_new_atomic(path: Path, encoded: bytes, label: str) -> None:
+@dataclass(frozen=True)
+class _PublishedFileIdentity:
+    device: int
+    inode: int
+
+
+def _regular_file_identity(
+    metadata: os.stat_result,
+    label: str,
+) -> _PublishedFileIdentity:
+    if not stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
+        raise RuntimeError(f"{label} identity is not a regular file")
+    return _PublishedFileIdentity(metadata.st_dev, metadata.st_ino)
+
+
+def _unlink_if_exact_published_file(
+    path: Path,
+    identity: _PublishedFileIdentity,
+    label: str,
+) -> str | None:
+    try:
+        metadata = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        return f"failed inspecting {label} during rollback: {error}"
+    if not stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
+        return f"rollback refused unsafe {label}: {path}"
+    if (metadata.st_dev, metadata.st_ino) != (identity.device, identity.inode):
+        return f"rollback refused replaced {label} inode: {path}"
+    try:
+        os.unlink(path)
+    except OSError as error:
+        return f"failed unlinking exact {label} during rollback: {error}"
+    return None
+
+
+def _rollback_published_files(
+    directory: Path,
+    created: list[tuple[Path, _PublishedFileIdentity, str]],
+) -> tuple[str, ...]:
+    failures: list[str] = []
+    for path, identity, label in reversed(created):
+        failure = _unlink_if_exact_published_file(path, identity, label)
+        if failure is not None:
+            failures.append(failure)
+    try:
+        _fsync_directory(directory)
+    except Exception as error:
+        failures.append(f"failed fsyncing launch directory after rollback: {error}")
+    return tuple(failures)
+
+
+def _write_new_atomic(
+    path: Path,
+    encoded: bytes,
+    label: str,
+) -> _PublishedFileIdentity:
     destination = _absolute_without_symlinks(path, label)
     temporary = destination.with_name(destination.name + ".tmp")
     if os.path.lexists(destination):
@@ -198,6 +267,8 @@ def _write_new_atomic(path: Path, encoded: bytes, label: str) -> None:
     if os.path.lexists(temporary):
         raise FileExistsError(f"stale {label} temporary exists: {temporary}")
     descriptor: int | None = None
+    temporary_identity: _PublishedFileIdentity | None = None
+    destination_identity: _PublishedFileIdentity | None = None
     try:
         descriptor = os.open(
             temporary,
@@ -207,6 +278,10 @@ def _write_new_atomic(path: Path, encoded: bytes, label: str) -> None:
             | os.O_CLOEXEC
             | os.O_NOFOLLOW,
             0o600,
+        )
+        temporary_identity = _regular_file_identity(
+            os.fstat(descriptor),
+            f"temporary {label}",
         )
         with os.fdopen(descriptor, "wb") as handle:
             descriptor = None
@@ -219,13 +294,45 @@ def _write_new_atomic(path: Path, encoded: bytes, label: str) -> None:
             raise FileExistsError(
                 f"{label} destination appeared during exclusive publish: {destination}"
             ) from None
+        published_identity = _regular_file_identity(
+            os.lstat(destination),
+            label,
+        )
+        if published_identity != temporary_identity:
+            raise RuntimeError(
+                f"{label} destination inode changed during exclusive publish"
+            )
+        destination_identity = published_identity
         _fsync_directory(destination.parent)
         os.unlink(temporary)
         _fsync_directory(destination.parent)
-    except FileExistsError:
+        final_identity = _regular_file_identity(os.lstat(destination), label)
+        if final_identity != destination_identity:
+            raise RuntimeError(f"{label} destination inode drift after publication")
+        return destination_identity
+    except Exception as error:
+        rollback_targets: list[tuple[Path, _PublishedFileIdentity, str]] = []
+        if destination_identity is not None:
+            rollback_targets.append((destination, destination_identity, label))
+        if temporary_identity is not None:
+            rollback_targets.append(
+                (temporary, temporary_identity, f"temporary {label}")
+            )
+        rollback_failures = _rollback_published_files(
+            destination.parent,
+            rollback_targets,
+        )
+        if rollback_failures:
+            raise RuntimeError(
+                "launch artifact rollback failed: " + "; ".join(rollback_failures)
+            ) from error
+        if isinstance(error, FileExistsError):
+            raise
+        if isinstance(error, OSError):
+            raise RuntimeError(
+                f"failed publishing {label} {destination}: {error}"
+            ) from error
         raise
-    except OSError as error:
-        raise RuntimeError(f"failed publishing {label} {destination}: {error}") from error
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -343,11 +450,19 @@ def capture_launch_invocation(
     expected_config: LingConfig,
 ) -> LaunchInvocation:
     values = tuple(argv)
-    if not isinstance(expected_config, LingConfig):
+    if type(expected_config) is not LingConfig:
         raise TypeError("expected launch config must be LingConfig")
     pid = os.getpid()
     absolute_executable = Path(executable).absolute()
+    live_executable = Path("/proc/self/exe").resolve(strict=True)
+    captured_executable = _resolved_executable(absolute_executable)
+    if captured_executable != live_executable:
+        raise RuntimeError(
+            "launch executable differs from live /proc/self/exe: "
+            f"expected {live_executable}, got {captured_executable}"
+        )
     absolute_config = _absolute_without_symlinks(config_path, "launch source config")
+    _validate_config_argv_binding(values, absolute_config)
     config_bytes = _read_regular(absolute_config, "launch source config")
     _validate_source_config_semantics(config_bytes, expected_config, values)
     cmdline_raw, cmdline = _process_cmdline(pid)
@@ -360,6 +475,55 @@ def capture_launch_invocation(
         executable=absolute_executable,
         config_path=absolute_config,
         config_sha256=_sha256_bytes(config_bytes),
+    )
+
+
+def validate_live_launch_invocation(
+    invocation: LaunchInvocation,
+    expected_config: LingConfig,
+) -> None:
+    """Validate that an invocation exactly describes this live process and config."""
+
+    if type(invocation) is not LaunchInvocation:
+        raise TypeError("live launch validation requires a LaunchInvocation")
+    if type(expected_config) is not LingConfig:
+        raise TypeError("live launch validation requires an exact LingConfig")
+    current_pid = os.getpid()
+    if invocation.pid != current_pid:
+        raise RuntimeError(
+            "launch invocation current process PID mismatch: "
+            f"expected {current_pid}, got {invocation.pid}"
+        )
+    current_ticks = _process_start_ticks(current_pid)
+    if current_ticks != invocation.process_start_ticks:
+        raise RuntimeError("launch invocation process start ticks drift")
+    if invocation.argv_process_offset < 0:
+        raise RuntimeError("launch invocation argv tail offset must be nonnegative")
+    cmdline_raw, cmdline = _process_cmdline(current_pid)
+    if _sha256_bytes(cmdline_raw) != invocation.process_cmdline_sha256:
+        raise RuntimeError("launch invocation process cmdline digest drift")
+    actual_offset = _argv_tail_offset(cmdline, invocation.argv)
+    if (
+        actual_offset < 0
+        or actual_offset != invocation.argv_process_offset
+        or cmdline[actual_offset:] != invocation.argv
+    ):
+        raise RuntimeError("launch invocation argv tail/offset drift")
+    live_executable = Path("/proc/self/exe").resolve(strict=True)
+    invocation_executable = _resolved_executable(invocation.executable)
+    if invocation_executable != live_executable:
+        raise RuntimeError(
+            "launch invocation executable differs from live /proc/self/exe: "
+            f"expected {live_executable}, got {invocation_executable}"
+        )
+    _validate_config_argv_binding(invocation.argv, invocation.config_path)
+    source_bytes = _read_regular(invocation.config_path, "launch source config")
+    if _sha256_bytes(source_bytes) != invocation.config_sha256:
+        raise RuntimeError("launch source config digest drift")
+    _validate_source_config_semantics(
+        source_bytes,
+        expected_config,
+        invocation.argv,
     )
 
 
@@ -490,23 +654,15 @@ def publish_launch_bundle_atomic(
         raise TypeError("launch provenance must be Provenance")
     if not isinstance(invocation, LaunchInvocation):
         raise TypeError("launch invocation must be LaunchInvocation")
+    validate_live_launch_invocation(invocation, config)
     estimate_payload = _validated_corpus_estimate(corpus_estimate)
     estimate_digest = _sha256_bytes(_canonical_bytes(estimate_payload))
     directory = _require_directory(run_dir, "launch run directory")
     if Path(config.paths.output_root).absolute() != directory:
         raise RuntimeError("resolved launch output differs from run directory")
-    if _process_start_ticks(invocation.pid) != invocation.process_start_ticks:
-        raise RuntimeError("launch invocation process identity drifted before publish")
-    cmdline_raw, cmdline = _process_cmdline(invocation.pid)
-    if (
-        invocation.argv_process_offset < 0
-        or _sha256_bytes(cmdline_raw) != invocation.process_cmdline_sha256
-        or cmdline[invocation.argv_process_offset :] != invocation.argv
-    ):
-        raise RuntimeError("launch invocation argv/process cmdline identity drift")
     source_bytes = _read_regular(invocation.config_path, "launch source config")
     if _sha256_bytes(source_bytes) != invocation.config_sha256:
-        raise RuntimeError("launch source config digest drifted before publish")
+        raise RuntimeError("launch source config digest drift before publication")
     _validate_source_config_semantics(source_bytes, config, invocation.argv)
 
     resolved_path = directory / RESOLVED_CONFIG_NAME
@@ -539,15 +695,34 @@ def publish_launch_bundle_atomic(
             "digest": manifest_digest,
         }
     ) + b"\n"
-    _write_new_atomic(resolved_path, resolved_bytes, "resolved config")
-    _write_new_atomic(manifest_path, manifest_bytes, "run manifest")
-    return verify_launch_bundle(
-        directory,
-        expected_config=config,
-        expected_provenance=provenance,
-        expected_corpus_estimate=estimate_payload,
-        require_live_process=True,
-    )
+    created: list[tuple[Path, _PublishedFileIdentity, str]] = []
+    try:
+        resolved_identity = _write_new_atomic(
+            resolved_path,
+            resolved_bytes,
+            "resolved config",
+        )
+        created.append((resolved_path, resolved_identity, "resolved config"))
+        manifest_identity = _write_new_atomic(
+            manifest_path,
+            manifest_bytes,
+            "run manifest",
+        )
+        created.append((manifest_path, manifest_identity, "run manifest"))
+        return verify_launch_bundle(
+            directory,
+            expected_config=config,
+            expected_provenance=provenance,
+            expected_corpus_estimate=estimate_payload,
+            require_live_process=True,
+        )
+    except Exception as error:
+        rollback_failures = _rollback_published_files(directory, created)
+        if rollback_failures:
+            raise RuntimeError(
+                "launch bundle rollback failed: " + "; ".join(rollback_failures)
+            ) from error
+        raise
 
 
 def verify_launch_bundle(
@@ -735,5 +910,6 @@ __all__ = [
     "VerifiedLaunchBundle",
     "capture_launch_invocation",
     "publish_launch_bundle_atomic",
+    "validate_live_launch_invocation",
     "verify_launch_bundle",
 ]
