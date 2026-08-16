@@ -168,6 +168,72 @@
       "requirements/cuda.txt": "b9e6be351509b7a05a0411338f25763a23315d3fef821c9476766b14e386f732"
     }
   },
+  "observability": {
+    "schema_version": 1,
+    "hardware_peaks": {
+      "GPU-68f45340-aaf9-4e8d-117c-b3f081c3981a": {
+        "fp8_e4m3_fp32_accumulate": {
+          "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+          "precision": "fp8_e4m3_fp32_accumulate",
+          "dense_peak_flop_s": 175800000000000,
+          "source_url": "https://images.nvidia.com/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf",
+          "source_sha256": "906ff2a409d7a7e4cbc56f5d3a179d574120d19aaba99520670e1a0c064595fa",
+          "verified": true,
+          "peak_basis": "dense_non_sparsity",
+          "unit": "FLOP/s",
+          "verification_note": "NVIDIA RTX Blackwell GPU Architecture Table 5; first FP8-with-FP32-accumulate value is dense and the second uses sparsity."
+        },
+        "bfloat16_fp32_accumulate": {
+          "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+          "precision": "bfloat16_fp32_accumulate",
+          "dense_peak_flop_s": 87900000000000,
+          "source_url": "https://images.nvidia.com/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf",
+          "source_sha256": "906ff2a409d7a7e4cbc56f5d3a179d574120d19aaba99520670e1a0c064595fa",
+          "verified": true,
+          "peak_basis": "dense_non_sparsity",
+          "unit": "FLOP/s",
+          "verification_note": "NVIDIA RTX Blackwell GPU Architecture Table 5; first BF16-with-FP32-accumulate value is dense and the second uses sparsity."
+        }
+      },
+      "GPU-08efc851-3af7-db20-e287-24763d6d2e34": {
+        "fp8_e4m3_fp32_accumulate": {
+          "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+          "precision": "fp8_e4m3_fp32_accumulate",
+          "dense_peak_flop_s": 175800000000000,
+          "source_url": "https://images.nvidia.com/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf",
+          "source_sha256": "906ff2a409d7a7e4cbc56f5d3a179d574120d19aaba99520670e1a0c064595fa",
+          "verified": true,
+          "peak_basis": "dense_non_sparsity",
+          "unit": "FLOP/s",
+          "verification_note": "NVIDIA RTX Blackwell GPU Architecture Table 5; first FP8-with-FP32-accumulate value is dense and the second uses sparsity."
+        },
+        "bfloat16_fp32_accumulate": {
+          "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+          "precision": "bfloat16_fp32_accumulate",
+          "dense_peak_flop_s": 87900000000000,
+          "source_url": "https://images.nvidia.com/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf",
+          "source_sha256": "906ff2a409d7a7e4cbc56f5d3a179d574120d19aaba99520670e1a0c064595fa",
+          "verified": true,
+          "peak_basis": "dense_non_sparsity",
+          "unit": "FLOP/s",
+          "verification_note": "NVIDIA RTX Blackwell GPU Architecture Table 5; first BF16-with-FP32-accumulate value is dense and the second uses sparsity."
+        }
+      },
+      "GPU-a0614648-4da7-b87c-08cf-b1d9f91ba1b9": {
+        "bfloat16_fp32_accumulate": {
+          "gpu_name": "NVIDIA RTX 6000 Ada Generation",
+          "precision": "bfloat16_fp32_accumulate",
+          "dense_peak_flop_s": 364200000000000,
+          "source_url": "https://images.nvidia.com/aem-dam/en-zz/Solutions/technologies/NVIDIA-ADA-GPU-PROVIZ-Architecture-Whitepaper_1.1.pdf",
+          "source_sha256": "a1f178f3362fbe6690d1c092e8d44898626f5ad9f502e330cf9665fd909939ef",
+          "verified": true,
+          "peak_basis": "dense_non_sparsity",
+          "unit": "FLOP/s",
+          "verification_note": "NVIDIA Ada GPU ProViz Architecture Whitepaper 1.1 Appendix A; first BF16-with-FP32-accumulate value is dense and the second uses sparsity."
+        }
+      }
+    }
+  },
   "checkpoint": {
     "schema_version": 1,
     "run_identity": "ling-router-distillation-v1",

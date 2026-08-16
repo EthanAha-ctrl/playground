@@ -13,6 +13,7 @@ import re
 import stat
 import subprocess
 import sys
+import weakref
 from dataclasses import dataclass, fields, is_dataclass
 from contextlib import contextmanager
 from importlib import metadata
@@ -159,6 +160,78 @@ class RuntimeContract:
     allowed_dirty_files: Mapping[str, str]
 
 
+_HARDWARE_PEAK_SEAL = object()
+
+
+@dataclass(frozen=True, init=False)
+class HardwarePeak:
+    device_uuid: str
+    gpu_name: str
+    precision: str
+    dense_peak_flop_s: int
+    source_url: str
+    source_sha256: str
+    verified: bool
+    peak_basis: str
+    unit: str
+    verification_note: str
+    _config_sha256: str
+    _peak_sha256: str
+    _seal: object
+
+
+_TRUSTED_HARDWARE_PEAKS: dict[int, weakref.ReferenceType[HardwarePeak]] = {}
+
+
+def _register_hardware_peak(peak: HardwarePeak) -> None:
+    identifier = id(peak)
+
+    def remove(reference: weakref.ReferenceType[HardwarePeak]) -> None:
+        if _TRUSTED_HARDWARE_PEAKS.get(identifier) is reference:
+            _TRUSTED_HARDWARE_PEAKS.pop(identifier, None)
+
+    _TRUSTED_HARDWARE_PEAKS[identifier] = weakref.ref(peak, remove)
+
+
+@dataclass(frozen=True)
+class ObservabilityContract:
+    schema_version: int
+    hardware_peaks: Mapping[str, Mapping[str, HardwarePeak]]
+
+    def hardware_peak(
+        self,
+        device_uuid: str,
+        precision: str,
+    ) -> HardwarePeak:
+        if not isinstance(device_uuid, str) or not device_uuid:
+            raise RuntimeError(
+                f"hardware peak device UUID must be nonempty, got {device_uuid!r}"
+            )
+        device_peaks = self.hardware_peaks.get(device_uuid)
+        if device_peaks is None:
+            raise RuntimeError(
+                f"hardware peak has no exact device UUID entry: {device_uuid!r}"
+            )
+        if not isinstance(precision, str) or not precision:
+            raise RuntimeError(
+                f"hardware peak precision must be nonempty, got {precision!r}"
+            )
+        peak = device_peaks.get(precision)
+        if peak is None:
+            raise RuntimeError(
+                "hardware peak has no exact precision entry: "
+                f"device_uuid={device_uuid!r}, precision={precision!r}"
+            )
+        if peak.device_uuid != device_uuid or peak.precision != precision:
+            raise RuntimeError(
+                "hardware peak nested key drift: "
+                f"device_uuid={device_uuid!r}, precision={precision!r}, "
+                f"peak={peak!r}"
+            )
+        _require_config_bound_hardware_peak(peak)
+        return peak
+
+
 @dataclass(frozen=True)
 class CheckpointContract:
     schema_version: int
@@ -183,6 +256,7 @@ class LingConfig:
     schedule: ScheduleContract
     paths: PathContract
     runtime: RuntimeContract
+    observability: ObservabilityContract
     checkpoint: CheckpointContract
     policy: FailurePolicy
 
@@ -544,6 +618,118 @@ _CANONICAL_PAYLOAD: dict[str, object] = {
             "requirements/cuda.txt": "b9e6be351509b7a05a0411338f25763a23315d3fef821c9476766b14e386f732",
         },
     },
+    "observability": {
+        "schema_version": 1,
+        "hardware_peaks": {
+            "GPU-68f45340-aaf9-4e8d-117c-b3f081c3981a": {
+                "fp8_e4m3_fp32_accumulate": {
+                    "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+                    "precision": "fp8_e4m3_fp32_accumulate",
+                    "dense_peak_flop_s": 175_800_000_000_000,
+                    "source_url": (
+                        "https://images.nvidia.com/aem-dam/Solutions/geforce/"
+                        "blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf"
+                    ),
+                    "source_sha256": (
+                        "906ff2a409d7a7e4cbc56f5d3a179d574120d19aaba99520670e1a0c064595fa"
+                    ),
+                    "verified": True,
+                    "peak_basis": "dense_non_sparsity",
+                    "unit": "FLOP/s",
+                    "verification_note": (
+                        "NVIDIA RTX Blackwell GPU Architecture Table 5; first "
+                        "FP8-with-FP32-accumulate value is dense and the second "
+                        "uses sparsity."
+                    ),
+                },
+                "bfloat16_fp32_accumulate": {
+                    "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+                    "precision": "bfloat16_fp32_accumulate",
+                    "dense_peak_flop_s": 87_900_000_000_000,
+                    "source_url": (
+                        "https://images.nvidia.com/aem-dam/Solutions/geforce/"
+                        "blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf"
+                    ),
+                    "source_sha256": (
+                        "906ff2a409d7a7e4cbc56f5d3a179d574120d19aaba99520670e1a0c064595fa"
+                    ),
+                    "verified": True,
+                    "peak_basis": "dense_non_sparsity",
+                    "unit": "FLOP/s",
+                    "verification_note": (
+                        "NVIDIA RTX Blackwell GPU Architecture Table 5; first "
+                        "BF16-with-FP32-accumulate value is dense and the second "
+                        "uses sparsity."
+                    ),
+                },
+            },
+            "GPU-08efc851-3af7-db20-e287-24763d6d2e34": {
+                "fp8_e4m3_fp32_accumulate": {
+                    "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+                    "precision": "fp8_e4m3_fp32_accumulate",
+                    "dense_peak_flop_s": 175_800_000_000_000,
+                    "source_url": (
+                        "https://images.nvidia.com/aem-dam/Solutions/geforce/"
+                        "blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf"
+                    ),
+                    "source_sha256": (
+                        "906ff2a409d7a7e4cbc56f5d3a179d574120d19aaba99520670e1a0c064595fa"
+                    ),
+                    "verified": True,
+                    "peak_basis": "dense_non_sparsity",
+                    "unit": "FLOP/s",
+                    "verification_note": (
+                        "NVIDIA RTX Blackwell GPU Architecture Table 5; first "
+                        "FP8-with-FP32-accumulate value is dense and the second "
+                        "uses sparsity."
+                    ),
+                },
+                "bfloat16_fp32_accumulate": {
+                    "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+                    "precision": "bfloat16_fp32_accumulate",
+                    "dense_peak_flop_s": 87_900_000_000_000,
+                    "source_url": (
+                        "https://images.nvidia.com/aem-dam/Solutions/geforce/"
+                        "blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf"
+                    ),
+                    "source_sha256": (
+                        "906ff2a409d7a7e4cbc56f5d3a179d574120d19aaba99520670e1a0c064595fa"
+                    ),
+                    "verified": True,
+                    "peak_basis": "dense_non_sparsity",
+                    "unit": "FLOP/s",
+                    "verification_note": (
+                        "NVIDIA RTX Blackwell GPU Architecture Table 5; first "
+                        "BF16-with-FP32-accumulate value is dense and the second "
+                        "uses sparsity."
+                    ),
+                },
+            },
+            "GPU-a0614648-4da7-b87c-08cf-b1d9f91ba1b9": {
+                "bfloat16_fp32_accumulate": {
+                    "gpu_name": "NVIDIA RTX 6000 Ada Generation",
+                    "precision": "bfloat16_fp32_accumulate",
+                    "dense_peak_flop_s": 364_200_000_000_000,
+                    "source_url": (
+                        "https://images.nvidia.com/aem-dam/en-zz/Solutions/"
+                        "technologies/NVIDIA-ADA-GPU-PROVIZ-Architecture-"
+                        "Whitepaper_1.1.pdf"
+                    ),
+                    "source_sha256": (
+                        "a1f178f3362fbe6690d1c092e8d44898626f5ad9f502e330cf9665fd909939ef"
+                    ),
+                    "verified": True,
+                    "peak_basis": "dense_non_sparsity",
+                    "unit": "FLOP/s",
+                    "verification_note": (
+                        "NVIDIA Ada GPU ProViz Architecture Whitepaper 1.1 "
+                        "Appendix A; first BF16-with-FP32-accumulate value is "
+                        "dense and the second uses sparsity."
+                    ),
+                },
+            },
+        },
+    },
     "checkpoint": {
         "schema_version": 1,
         "run_identity": "ling-router-distillation-v1",
@@ -566,6 +752,7 @@ _LABELS = {
     "schedule.phase2_ratio_denominator": "phase 2 ratio",
     "policy.allow_fallback": "fallback policy",
     "runtime.vllm_patch_preimages": "patch preimage contract",
+    "observability.hardware_peaks": "hardware peak receipt",
 }
 
 
@@ -619,6 +806,96 @@ def _mapping(payload: Mapping[str, object], key: str) -> dict[str, Any]:
     return value
 
 
+def _hardware_peak_payload(peak: HardwarePeak) -> dict[str, object]:
+    return {
+        "device_uuid": peak.device_uuid,
+        "gpu_name": peak.gpu_name,
+        "precision": peak.precision,
+        "dense_peak_flop_s": peak.dense_peak_flop_s,
+        "source_url": peak.source_url,
+        "source_sha256": peak.source_sha256,
+        "verified": peak.verified,
+        "peak_basis": peak.peak_basis,
+        "unit": peak.unit,
+        "verification_note": peak.verification_note,
+    }
+
+
+def _hardware_peak_from_canonical_config(
+    *,
+    device_uuid: str,
+    precision: str,
+    payload: Mapping[str, object],
+    config_sha256: str,
+) -> HardwarePeak:
+    if payload.get("precision") != precision:
+        raise RuntimeError(
+            "hardware peak precision key drift after canonical validation: "
+            f"key={precision!r}, payload={payload.get('precision')!r}"
+        )
+    peak = object.__new__(HardwarePeak)
+    for field_name, value in {"device_uuid": device_uuid, **dict(payload)}.items():
+        object.__setattr__(peak, field_name, value)
+    peak_sha256 = _canonical_digest(_hardware_peak_payload(peak))
+    object.__setattr__(peak, "_config_sha256", config_sha256)
+    object.__setattr__(peak, "_peak_sha256", peak_sha256)
+    object.__setattr__(peak, "_seal", _HARDWARE_PEAK_SEAL)
+    _register_hardware_peak(peak)
+    return peak
+
+
+def _require_config_bound_hardware_peak(peak: object) -> HardwarePeak:
+    if type(peak) is not HardwarePeak or getattr(
+        peak,
+        "_seal",
+        None,
+    ) is not _HARDWARE_PEAK_SEAL:
+        raise RuntimeError(
+            "hardware peak lacks load_config exact-canonical config provenance"
+        )
+    trusted_reference = _TRUSTED_HARDWARE_PEAKS.get(id(peak))
+    if trusted_reference is None or trusted_reference() is not peak:
+        raise RuntimeError(
+            "hardware peak lacks load_config exact-canonical config provenance"
+        )
+    expected_config_sha256 = _canonical_digest(_CANONICAL_PAYLOAD)
+    if peak._config_sha256 != expected_config_sha256:
+        raise RuntimeError(
+            "hardware peak config provenance digest mismatch: "
+            f"expected={expected_config_sha256}, got={peak._config_sha256}"
+        )
+    actual_payload = _hardware_peak_payload(peak)
+    actual_peak_sha256 = _canonical_digest(actual_payload)
+    if peak._peak_sha256 != actual_peak_sha256:
+        raise RuntimeError(
+            "hardware peak config provenance was modified after loading: "
+            f"expected={peak._peak_sha256}, got={actual_peak_sha256}"
+        )
+    observability = _CANONICAL_PAYLOAD["observability"]
+    if not isinstance(observability, dict):
+        raise RuntimeError("internal canonical observability payload is malformed")
+    hardware_peaks = observability["hardware_peaks"]
+    if not isinstance(hardware_peaks, dict):
+        raise RuntimeError("internal canonical hardware peak payload is malformed")
+    device_peaks = hardware_peaks.get(peak.device_uuid)
+    if not isinstance(device_peaks, dict):
+        raise RuntimeError(
+            f"hardware peak config provenance has unknown device: {peak.device_uuid!r}"
+        )
+    canonical_peak = device_peaks.get(peak.precision)
+    if not isinstance(canonical_peak, dict):
+        raise RuntimeError(
+            "hardware peak config provenance has unknown precision: "
+            f"device={peak.device_uuid!r}, precision={peak.precision!r}"
+        )
+    expected_payload = {"device_uuid": peak.device_uuid, **canonical_peak}
+    if actual_payload != expected_payload:
+        raise RuntimeError(
+            "hardware peak does not match its exact canonical config entry"
+        )
+    return peak
+
+
 def load_config(path: Path) -> LingConfig:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -627,6 +904,7 @@ def load_config(path: Path) -> LingConfig:
     if not isinstance(raw, dict):
         raise RuntimeError(f"root drift: expected an object, got {raw!r}")
     _validate_payload(raw, _CANONICAL_PAYLOAD)
+    config_sha256 = _canonical_digest(raw)
 
     teacher = _mapping(raw, "teacher")
     student = _mapping(raw, "student")
@@ -635,6 +913,7 @@ def load_config(path: Path) -> LingConfig:
     schedule = _mapping(raw, "schedule")
     paths = _mapping(raw, "paths")
     runtime = _mapping(raw, "runtime")
+    observability = _mapping(raw, "observability")
     checkpoint = _mapping(raw, "checkpoint")
     policy = _mapping(raw, "policy")
     return LingConfig(
@@ -725,6 +1004,27 @@ def load_config(path: Path) -> LingConfig:
                 ),
             }
         ),
+        observability=ObservabilityContract(
+            schema_version=observability["schema_version"],
+            hardware_peaks=MappingProxyType(
+                {
+                    str(device_uuid): MappingProxyType(
+                        {
+                            str(precision): _hardware_peak_from_canonical_config(
+                                device_uuid=str(device_uuid),
+                                precision=str(precision),
+                                payload=dict(peak),
+                                config_sha256=config_sha256,
+                            )
+                            for precision, peak in device_peaks.items()
+                        }
+                    )
+                    for device_uuid, device_peaks in observability[
+                        "hardware_peaks"
+                    ].items()
+                }
+            ),
+        ),
         checkpoint=CheckpointContract(**checkpoint),
         policy=FailurePolicy(**policy),
     )
@@ -733,6 +1033,12 @@ def load_config(path: Path) -> LingConfig:
 def _jsonable(value: object) -> object:
     if isinstance(value, Path):
         return str(value)
+    if isinstance(value, HardwarePeak):
+        return {
+            key: child
+            for key, child in _hardware_peak_payload(value).items()
+            if key != "device_uuid"
+        }
     if is_dataclass(value) and not isinstance(value, type):
         return {field.name: _jsonable(getattr(value, field.name)) for field in fields(value)}
     if isinstance(value, Mapping):

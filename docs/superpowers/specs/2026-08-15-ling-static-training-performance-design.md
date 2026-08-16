@@ -37,8 +37,10 @@ tokens; training progress uses eligible tokens.
 
 MFU is never aggregated across heterogeneous GPUs or mixed precision. Versioned FLOP accounting reports:
 
-- per-5070-Ti teacher active FP8 FLOPs, including only the eight routed experts plus shared expert that
-  execute for each token and explicit KDA/MLA/attention operations;
+- per-5070-Ti teacher active FP8 linear/MoE FLOPs, including only the eight routed experts plus the
+  shared expert that execute for each token;
+- per-5070-Ti teacher BF16 KDA/MLA/attention FLOPs as a separate component that is never added to the
+  FP8 numerator or divided by an FP8 peak;
 - RTX-6000-Ada student BF16 forward FLOPs and training FLOPs, including AOT backward and excluding
   transport, I/O, queue wait, optimizer, and checkpoint time;
 - device-specific dense, non-sparsity FP8 or BF16 peak FLOP/s values stored in the hardware receipt with
@@ -83,14 +85,23 @@ The installed runtime currently cannot satisfy the static training contract:
 - FLA 0.5.1 decorates KDA and internal dispatch functions with `torch.compiler.disable`; fullgraph
   compilation fails when it reaches those wrappers.
 
-The runtime installation gains two versioned source patches and exact installed-file hashes:
+The runtime installation gains one versioned source patch, one repository-owned custom-op module, and
+exact installed-file/source hashes:
 
 1. Align the efficient-attention backward meta signature with the live ATen operator schema and add a
    focused AOTAutograd forward/backward regression using fixed tensor `cu_seqlens`.
-2. Resolve the selected FLA Triton KDA backend before compilation and expose a compiler-visible fixed
-   callable with no runtime backend registry, logging mutation, environment read, or
-   `torch.compiler.disable` boundary inside the graph. Its custom autograd forward/backward must pass
-   fixed-metadata, two-value parity and single-specialization tests.
+2. Register fixed-ABI `torch.library.custom_op` forward and backward nodes around the selected FLA
+   Triton KDA implementation. Resolve the backend and device tiling before compilation. Keep runtime
+   dispatch, logging mutation, environment reads, device enumeration, value-dependent temporary
+   metadata, and `torch.compiler.disable` boundaries inside the opaque operator implementation.
+   Register exact fake tensors and autograd. The outer graph must contain the named custom-op nodes and
+   pass fixed-metadata, two-value parity, and single-specialization tests.
+
+`FLA_DISABLE_BACKEND_DISPATCH=1` and `FLA_DISABLE_TENSOR_CACHE=1` are required before the first FLA
+import. The first setting removes nested compiler-disabled dispatch wrappers. The second prevents the
+identity-based tensor cache from returning stale chunk indices after fixed-shape `cu_seqlens` is
+updated in place. `FLA_FLASH_KDA=0` remains mandatory. Import-order drift or a mismatched raw
+implementation digest is fatal.
 
 xFormers attention consumes fixed-shape CUDA `cu_seqlens` directly at the efficient-attention operator
 boundary with constant `max_seqlen=8192`; it does not rebuild a Python `BlockDiagonalCausalMask` inside

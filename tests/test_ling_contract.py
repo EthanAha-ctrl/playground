@@ -18,6 +18,7 @@ from ling_contract import (
     build_teacher_artifact_inventory,
     build_provenance,
     load_config,
+    resolved_config_payload,
     validate_runtime,
 )
 
@@ -69,6 +70,10 @@ CUDA_RPM_SHA256 = {
 
 def _payload() -> dict[str, object]:
     return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+def test_resolved_config_payload_round_trips_canonical_source_json() -> None:
+    assert resolved_config_payload(load_config(CONFIG_PATH)) == _payload()
 
 
 def _write_payload(tmp_path: Path, payload: dict[str, object]) -> Path:
@@ -507,7 +512,94 @@ def test_loader_returns_the_exact_canonical_contract() -> None:
     assert cfg.runtime.pyarrow == "24.0.0"
     assert cfg.runtime.tensorboard == "2.20.0"
     assert cfg.runtime.pytest == "8.4.2"
+    assert cfg.observability.schema_version == 1
+    assert tuple(cfg.observability.hardware_peaks) == (
+        "GPU-68f45340-aaf9-4e8d-117c-b3f081c3981a",
+        "GPU-08efc851-3af7-db20-e287-24763d6d2e34",
+        "GPU-a0614648-4da7-b87c-08cf-b1d9f91ba1b9",
+    )
+    first_5070_uuid = "GPU-68f45340-aaf9-4e8d-117c-b3f081c3981a"
+    assert tuple(cfg.observability.hardware_peaks[first_5070_uuid]) == (
+        "fp8_e4m3_fp32_accumulate",
+        "bfloat16_fp32_accumulate",
+    )
+    first_5070_peak = cfg.observability.hardware_peak(
+        first_5070_uuid,
+        "fp8_e4m3_fp32_accumulate",
+    )
+    assert first_5070_peak.gpu_name == "NVIDIA GeForce RTX 5070 Ti"
+    assert first_5070_peak.precision == "fp8_e4m3_fp32_accumulate"
+    assert first_5070_peak.dense_peak_flop_s == 175_800_000_000_000
+    assert first_5070_peak.verified is True
+    assert first_5070_peak.peak_basis == "dense_non_sparsity"
+    assert first_5070_peak.unit == "FLOP/s"
+    assert first_5070_peak.source_sha256 == (
+        "906ff2a409d7a7e4cbc56f5d3a179d574120d19aaba99520670e1a0c064595fa"
+    )
+    first_5070_bf16_peak = cfg.observability.hardware_peak(
+        first_5070_uuid,
+        "bfloat16_fp32_accumulate",
+    )
+    assert first_5070_bf16_peak.dense_peak_flop_s == 87_900_000_000_000
+    ada_peak = cfg.observability.hardware_peak(
+        "GPU-a0614648-4da7-b87c-08cf-b1d9f91ba1b9",
+        "bfloat16_fp32_accumulate",
+    )
+    assert ada_peak.gpu_name == "NVIDIA RTX 6000 Ada Generation"
+    assert ada_peak.precision == "bfloat16_fp32_accumulate"
+    assert ada_peak.verified is True
+    assert ada_peak.dense_peak_flop_s == 364_200_000_000_000
+    assert ada_peak.source_sha256 == (
+        "a1f178f3362fbe6690d1c092e8d44898626f5ad9f502e330cf9665fd909939ef"
+    )
+    assert "Appendix A" in ada_peak.verification_note
+    with pytest.raises(RuntimeError, match="hardware peak.*precision"):
+        cfg.observability.hardware_peak(
+            first_5070_uuid,
+            "fp8_e4m3_fp16_accumulate",
+        )
+    with pytest.raises(RuntimeError, match="hardware peak.*device UUID"):
+        cfg.observability.hardware_peak(
+            "GPU-00000000-0000-0000-0000-000000000000",
+            "bfloat16_fp32_accumulate",
+        )
     assert cfg.policy.allow_fallback is False
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        (
+            lambda peak: peak.update({"source_sha256": ""}),
+            "hardware peak",
+        ),
+        (
+            lambda peak: peak.update({"unit": "AI TOPS"}),
+            "hardware peak",
+        ),
+        (
+            lambda peak: peak.update({"peak_basis": "sparse"}),
+            "hardware peak",
+        ),
+        (
+            lambda peak: peak.update({"verified": False}),
+            "hardware peak",
+        ),
+    ],
+)
+def test_loader_rejects_5070_peak_receipt_drift(
+    tmp_path: Path,
+    mutation: object,
+    message: str,
+) -> None:
+    payload = _payload()
+    peak = payload["observability"]["hardware_peaks"][  # type: ignore[index]
+        "GPU-68f45340-aaf9-4e8d-117c-b3f081c3981a"
+    ]["fp8_e4m3_fp32_accumulate"]
+    mutation(peak)  # type: ignore[operator]
+
+    with pytest.raises(RuntimeError, match=message):
+        load_config(_write_payload(tmp_path, payload))
 
 
 @pytest.mark.parametrize(
