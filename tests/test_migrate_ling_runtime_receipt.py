@@ -44,6 +44,14 @@ def _legacy_runtime_receipt(tmp_path: Path):
     ) = _runtime_receipt_fixture(tmp_path)
     envelope = json.loads(receipt_path.read_text(encoding="utf-8"))
     del envelope["payload"]["runtime"]["packages"]["setuptools"]
+    for key in (
+        "torch_attention_meta_patch",
+        "static_kda_source_digest",
+        "patched_file_hashes",
+        "static_attention_backend",
+        "static_attention_probe",
+    ):
+        del envelope["payload"][key]
     envelope["schema_version"] = LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION
     envelope["digest"] = _canonical_digest(
         {
@@ -80,7 +88,7 @@ def _file_state(path: Path) -> tuple[bytes, tuple[int, int]]:
     return path.read_bytes(), (metadata.st_dev, metadata.st_ino)
 
 
-def test_valid_legacy_receipt_migrates_in_place_and_only_adds_setuptools(
+def test_valid_legacy_receipt_migrates_in_place_to_static_attention_schema(
     tmp_path: Path,
 ) -> None:
     fixture = _legacy_runtime_receipt(tmp_path)
@@ -93,9 +101,19 @@ def test_valid_legacy_receipt_migrates_in_place_and_only_adds_setuptools(
     assert migrated == on_disk
     assert on_disk["schema_version"] == 2
     assert on_disk["payload"]["runtime"]["packages"]["setuptools"] == "80.9.0"
-    migrated_without_setuptools = copy.deepcopy(on_disk["payload"])
-    del migrated_without_setuptools["runtime"]["packages"]["setuptools"]
-    assert migrated_without_setuptools == legacy["payload"]
+    added_keys = set(on_disk["payload"]) - set(legacy["payload"])
+    assert added_keys == {
+        "torch_attention_meta_patch",
+        "static_kda_source_digest",
+        "patched_file_hashes",
+        "static_attention_backend",
+    }
+    assert "static_attention_probe" not in on_disk["payload"]
+    migrated_legacy_fields = copy.deepcopy(on_disk["payload"])
+    del migrated_legacy_fields["runtime"]["packages"]["setuptools"]
+    for key in added_keys:
+        del migrated_legacy_fields[key]
+    assert migrated_legacy_fields == legacy["payload"]
     assert on_disk["digest"] == hashlib.sha256(
         json.dumps(
             {

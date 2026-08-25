@@ -245,6 +245,10 @@ class _EvalStudent(nn.Module):
         self.return_logits_values: list[bool] = []
 
     def forward(self, input_ids: Tensor, attention, *, return_logits: bool = False):
+        if self.training or not torch.is_inference_mode_enabled():
+            raise AssertionError(
+                "evaluation must use explicit eval mode inside inference_mode"
+            )
         self.return_logits_values.append(return_logits)
         if self.fail:
             raise RuntimeError("deliberate student failure")

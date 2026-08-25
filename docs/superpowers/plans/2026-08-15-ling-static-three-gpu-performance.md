@@ -8,6 +8,19 @@
 
 **Tech Stack:** Python 3.10、PyTorch 2.13.0+cu130、TorchInductor/AOTAutograd、CUDA events、vLLM、FLA 0.5.1、xFormers 0.0.35、Triton 3.7.1、NVML、pytest、JSONL、POSIX `fsync`。
 
+## Reduced near-term scope ruling (2026-08-23)
+
+The user explicitly approved a smaller path to resume training with fewer changes. This ruling supersedes later task text where it conflicts:
+
+- Task 3 finishes with one fresh v39 eager-oracle plus COMPILE_ONLY validation and freezes COMPILE_ONLY as the teacher production mode. PIECEWISE remains explicitly rejected/deferred.
+- Task 4 Blackwell FP8 autotuning is deferred.
+- Tasks 5–6 are reduced to the minimum fixed-ABI Student `torch.compile(fullgraph=True, dynamic=False, backend="inductor")` forward/backward path and its fail-closed CUDA gate. Student CUDA Graph and extra kernel tuning are deferred.
+- Task 7 is deferred in full: keep activation checkpointing and the existing optimizer/finite/durability path for now.
+- Task 8 remains, but only the simple pinned-host staging plus 16-slot ordered FIFO contract (ordering, backpressure, fatal validation, no file transport) is in scope.
+- Tasks 9–10 are reduced to minimum three-GPU admission, receipt, short smoke test, crash-safe handoff, independent review, commit/push, and training restart. Additional performance thresholds and optimizations require post-restart profiling evidence.
+
+All global fail-loud, static-graph, device, provenance, parity, ordering, and no-silent-fallback constraints remain binding.
+
 ## Global Constraints
 
 - 生产教师保持 `/mnt/s8t/lm_studio/models/Ling-3.0-tiny-fp8` 的原生 FP8 权重，并逐请求返回 `(2, 4, …, 24, 25)` 的 13 个 BF16、互不别名、有限目标。

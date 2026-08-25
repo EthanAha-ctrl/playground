@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,38 @@ from ling_contract import (
 )
 from ling_launch import LaunchInvocation, capture_launch_invocation
 from train_ling_student import ControllerRuntime, ProductionControllerRuntime, main
+
+
+def test_launcher_sets_expandable_allocator_before_first_torch_import() -> None:
+    program = """
+import importlib.abc
+import os
+import sys
+
+os.environ.pop('PYTORCH_CUDA_ALLOC_CONF', None)
+
+class ObserveTorch(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == 'torch':
+            print('FIRST_TORCH=' + str(os.environ.get('PYTORCH_CUDA_ALLOC_CONF')))
+            sys.meta_path.remove(self)
+        return None
+
+sys.meta_path.insert(0, ObserveTorch())
+import train_ling_student
+"""
+    environment = dict(os.environ)
+    environment.pop("PYTORCH_CUDA_ALLOC_CONF", None)
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=Path(__file__).resolve().parents[1],
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert "FIRST_TORCH=expandable_segments:True" in result.stdout
 
 
 def _provenance() -> Provenance:

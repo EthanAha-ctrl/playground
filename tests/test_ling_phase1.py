@@ -7,6 +7,7 @@ import json
 import math
 import weakref
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -145,11 +146,25 @@ class _Writer:
 class _Teacher:
     instances: list["_Teacher"] = []
 
-    def __init__(self, config, *, artifact_wall_observer=None) -> None:
+    def __init__(self, config, *, mode, artifact_wall_observer=None) -> None:
+        assert mode == __import__("ling_teacher").COMPILE_ONLY
         self.config = config
         self.artifact_wall_observer = artifact_wall_observer
         self.requests: list[tuple[tuple[int, ...], ...]] = []
         self.target_refs: list[weakref.ReferenceType[TeacherTargets]] = []
+        self._next_batch_id = 0
+        self._pending: dict[int, tuple[object, torch.Tensor]] = {}
+        self.pipeline = SimpleNamespace(
+            fifo=SimpleNamespace(
+                snapshot=lambda: SimpleNamespace(
+                    depth=len(self._pending),
+                    max_depth=16,
+                    max_reorder_depth=1,
+                    producer_reservations=(1, 1),
+                    student_empty_waits=0,
+                )
+            )
+        )
         self.closed = False
         self.instances.append(self)
 
@@ -184,6 +199,41 @@ class _Teacher:
         if self.artifact_wall_observer is None:
             return load_artifacts()
         return self.artifact_wall_observer(load_artifacts)
+
+    def submit_spans(self, batch, requests, *, dummy_token_id):
+        assert dummy_token_id == 1
+        streams = tuple(tuple(request.token_ids) for request in requests)
+        self.requests.append(streams)
+        payload = torch.zeros((13, 8192, 1), dtype=torch.bfloat16)
+        offset = 0
+        for stream in streams:
+            stop = offset + len(stream)
+            payload[:, offset:stop].fill_(0.25)
+            offset = stop
+        batch_id = self._next_batch_id
+        self._next_batch_id += 1
+        self._pending[batch_id] = (batch, payload)
+        return SimpleNamespace(batch_id=batch_id)
+
+    def consume_next(self, batch_id):
+        batch, payload = self._pending[batch_id]
+        return SimpleNamespace(batch_id=batch_id, cpu_batch=batch, payload=payload)
+
+    def release(self, consumed):
+        del self._pending[consumed.batch_id]
+
+    def abort(self, error: BaseException):
+        raise RuntimeError("test pinned fleet aborted") from error
+
+    def fail_and_close(self, error: BaseException) -> None:
+        del error
+        self._pending.clear()
+        self.closed = True
+
+    def close(self) -> None:
+        if self._pending:
+            raise RuntimeError("test pinned fleet has unreleased batches")
+        self.closed = True
 
 
 def _assemble_width_one(batch, logical):
@@ -280,6 +330,393 @@ def _loss(teacher, student, mask):
     )
 
 
+def test_phase1_static_step_uses_seven_tensor_compiled_boundary() -> None:
+    import ling_phase1
+
+    tokens = 8_192
+    batch = SimpleNamespace(
+        input_ids=torch.arange(tokens, dtype=torch.int64),
+        positions=torch.arange(tokens, dtype=torch.int64),
+        cu_seqlens=torch.tensor([0, tokens], dtype=torch.int32),
+        valid_mask=torch.ones(tokens, dtype=torch.bool),
+        eligible_mask=torch.ones(tokens, dtype=torch.bool),
+    )
+    values = torch.zeros((tokens, 1), dtype=torch.bfloat16)
+    targets = TeacherTargets((values,) * 12, values)
+    calls: list[tuple[torch.Tensor, ...]] = []
+
+    def compiled(*inputs: torch.Tensor):
+        calls.append(inputs)
+        total = torch.ones((), dtype=torch.float32, requires_grad=True)
+        outputs = tuple(values.clone() for _ in range(13))
+        components = torch.zeros((13, 2), dtype=torch.float32)
+        return total, outputs, components
+
+    output, report = ling_phase1._forward_static_student(compiled, batch, targets)
+
+    assert len(calls) == 1
+    assert len(calls[0]) == 7
+    assert calls[0][2].shape == (257,)
+    assert torch.equal(calls[0][2][2:], torch.full((255,), tokens, dtype=torch.int32))
+    assert calls[0][5].shape == (13, tokens, 1)
+    assert len(output.router_inputs) == 12
+    assert report.total.item() == 1.0
+
+
+def test_phase1_pinned_static_step_passes_fixed_payload_without_stack() -> None:
+    import ling_phase1
+
+    tokens = 8_192
+    batch = SimpleNamespace(
+        input_ids=torch.arange(tokens, dtype=torch.int64),
+        positions=torch.arange(tokens, dtype=torch.int64),
+        cu_seqlens=torch.tensor([0, tokens], dtype=torch.int32),
+        valid_mask=torch.ones(tokens, dtype=torch.bool),
+        eligible_mask=torch.ones(tokens, dtype=torch.bool),
+    )
+    payload = torch.empty((13, tokens, 1536), dtype=torch.bfloat16, device="meta")
+    seen: list[torch.Tensor] = []
+
+    def compiled(*inputs: torch.Tensor):
+        seen.append(inputs[5])
+        total = torch.ones((), dtype=torch.float32, requires_grad=True)
+        outputs = tuple(
+            torch.empty((tokens, 1536), dtype=torch.bfloat16, device="meta")
+            for _ in range(13)
+        )
+        components = torch.zeros((13, 2), dtype=torch.float32)
+        return total, outputs, components
+
+    output, report = ling_phase1._forward_static_student_pinned(
+        compiled,
+        batch,
+        payload,
+    )
+
+    assert seen == [payload]
+    assert len(output.router_inputs) == 12
+    assert report.total.item() == 1.0
+
+
+def test_phase1_pinned_training_step_releases_only_after_backward_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    trace: list[str] = []
+    cpu_batch = SimpleNamespace(
+        to=lambda device: SimpleNamespace(
+            input_ids=torch.zeros(8192, dtype=torch.int64),
+            eligible_mask=torch.ones(8192, dtype=torch.bool),
+            valid_count=8192,
+            eligible_count=8192,
+        )
+    )
+    consumed = SimpleNamespace(
+        cpu_batch=cpu_batch,
+        payload=torch.empty((13, 8192, 1536), dtype=torch.bfloat16, device="meta"),
+    )
+
+    class Fleet:
+        def release(self, value) -> None:
+            assert value is consumed
+            trace.append("release")
+
+        def abort(self, error: BaseException) -> None:
+            raise AssertionError(f"unexpected abort: {error}")
+
+    class Accumulation:
+        def backward(self, total, *, valid_positions, eligible_tokens) -> None:
+            del total, valid_positions, eligible_tokens
+            trace.append("backward")
+
+    total = torch.ones((), dtype=torch.float32, requires_grad=True)
+    hidden = torch.zeros((8192, 1), dtype=torch.bfloat16)
+    output = StudentForward((hidden,) * 12, hidden, None)
+    report = AlignmentReport(
+        total=total,
+        component_mse=(total.detach(),) * 13,
+        component_cosine_loss=(total.detach(),) * 13,
+        metrics={},
+    )
+
+    def forward(compiled, batch, payload):
+        del compiled, batch, payload
+        trace.append("forward")
+        return output, report
+
+    monkeypatch.setattr(ling_phase1, "_forward_static_student_pinned", forward)
+    monkeypatch.setattr(
+        ling_phase1,
+        "_cuda_synchronize",
+        lambda device: trace.append("sync"),
+    )
+
+    result = ling_phase1._run_pinned_training_step(
+        Fleet(),
+        consumed,
+        compiled_student=object(),
+        device=torch.device("cuda:0"),
+        accumulation=Accumulation(),
+    )
+
+    assert result.batch.eligible_count == 8192
+    assert result.output is output
+    assert result.report is report
+    assert trace == ["forward", "sync", "backward", "sync", "release"]
+
+
+def test_phase1_pinned_training_step_aborts_without_recycling_on_backward_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    trace: list[str] = []
+    cpu_batch = SimpleNamespace(
+        to=lambda device: SimpleNamespace(
+            input_ids=torch.zeros(8192, dtype=torch.int64),
+            eligible_mask=torch.ones(8192, dtype=torch.bool),
+            valid_count=8192,
+            eligible_count=8192,
+        )
+    )
+    consumed = SimpleNamespace(
+        cpu_batch=cpu_batch,
+        payload=torch.empty((13, 8192, 1536), dtype=torch.bfloat16, device="meta"),
+    )
+
+    class Fleet:
+        def release(self, value) -> None:
+            del value
+            trace.append("release")
+
+        def abort(self, error: BaseException) -> None:
+            trace.append(f"abort:{error}")
+            raise RuntimeError("fleet aborted") from error
+
+    class Accumulation:
+        def backward(self, total, *, valid_positions, eligible_tokens) -> None:
+            del total, valid_positions, eligible_tokens
+            raise RuntimeError("backward exploded")
+
+    report = AlignmentReport(
+        total=torch.ones((), dtype=torch.float32, requires_grad=True),
+        component_mse=(torch.zeros(()),) * 13,
+        component_cosine_loss=(torch.zeros(()),) * 13,
+        metrics={},
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "_forward_static_student_pinned",
+        lambda compiled, batch, payload: (
+            StudentForward(
+                (torch.zeros((8192, 1), dtype=torch.bfloat16),) * 12,
+                torch.zeros((8192, 1), dtype=torch.bfloat16),
+                None,
+            ),
+            report,
+        ),
+    )
+    monkeypatch.setattr(ling_phase1, "_cuda_synchronize", lambda device: None)
+
+    with pytest.raises(RuntimeError, match="fleet aborted"):
+        ling_phase1._run_pinned_training_step(
+            Fleet(),
+            consumed,
+            compiled_student=object(),
+            device=torch.device("cuda:0"),
+            accumulation=Accumulation(),
+        )
+
+    assert trace == ["abort:backward exploded"]
+
+
+def test_phase1_pinned_prefetch_is_bounded_and_consumed_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    monkeypatch.setattr(ling_phase1, "logical_teacher_requests", lambda batch: (object(),))
+
+    events: list[tuple[str, int]] = []
+
+    class Fleet:
+        def submit_spans(self, batch, requests, *, dummy_token_id):
+            del requests
+            assert dummy_token_id == 1
+            events.append(("submit", batch.batch_id))
+            return SimpleNamespace(batch_id=batch.batch_id)
+
+        def consume_next(self, batch_id):
+            events.append(("consume", batch_id))
+            return SimpleNamespace(
+                batch_id=batch_id,
+                cpu_batch=SimpleNamespace(batch_id=batch_id),
+                payload=torch.empty(
+                    (13, 8192, 1536), dtype=torch.bfloat16, device="meta"
+                ),
+            )
+
+    batches = tuple(SimpleNamespace(batch_id=index) for index in range(20))
+    fleet = Fleet()
+    consumed = []
+    last_flags = []
+    window_flags = []
+    for (
+        submitted,
+        submitted_at,
+        is_last,
+        is_window_last,
+    ) in ling_phase1._iter_pinned_phase1_batches(
+        fleet,
+        iter(batches),
+        dummy_token_id=1,
+    ):
+        consumed.append((fleet.consume_next(submitted.batch_id), submitted_at))
+        last_flags.append(is_last)
+        window_flags.append(is_window_last)
+
+    assert [item.batch_id for item, ignored in consumed] == list(range(20))
+    assert all(seconds > 0 for ignored, seconds in consumed)
+    assert events[:16] == [("submit", index) for index in range(16)]
+    assert events[16] == ("consume", 0)
+    assert events[17] == ("consume", 1)
+    assert last_flags == [False] * 19 + [True]
+    assert window_flags == [False] * 15 + [True, False, False, False, True]
+
+
+def test_phase1_periodic_eval_uses_pinned_slot_then_releases_after_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+
+    trace: list[str] = []
+    payload = torch.zeros((13, 8192, 1536), dtype=torch.bfloat16)
+    prompts = (
+        SimpleNamespace(prompt_id="a", token_ids=(1, 2, 3)),
+        SimpleNamespace(prompt_id="b", token_ids=(4, 5)),
+    )
+
+    class Fleet:
+        def submit_spans(self, batch, requests, *, dummy_token_id):
+            assert batch.eligible_count == 5
+            assert tuple(batch.input_ids[:5].tolist()) == (1, 2, 3, 4, 5)
+            assert set(batch.input_ids[5:].tolist()) == {dummy_token_id}
+            assert tuple(requests) == prompts
+            trace.append("submit")
+            return SimpleNamespace(batch_id=7)
+
+        def consume_next(self, batch_id):
+            assert batch_id == 7
+            trace.append("consume")
+            return SimpleNamespace(batch_id=7, payload=payload)
+
+        def release(self, consumed):
+            assert consumed.batch_id == 7
+            trace.append("release")
+
+        def abort(self, error):
+            raise AssertionError(f"unexpected eval abort: {error}")
+
+    student = nn.Linear(1, 1, bias=False)
+
+    def evaluate(student_arg, prompt_values, source):
+        assert student_arg is student
+        assert tuple(prompt_values) == prompts
+        targets = tuple(source.collect(prompt_values))
+        assert [target.final_output.shape for target in targets] == [
+            torch.Size((3, 1536)),
+            torch.Size((2, 1536)),
+        ]
+        assert tuple(targets[0].token_ids.tolist()) == (1, 2, 3)
+        trace.append("evaluate")
+        return SimpleNamespace(metrics={"eval/value": 1.0})
+
+    monkeypatch.setattr(ling_phase1, "evaluate_prefill", evaluate)
+    monkeypatch.setattr(
+        ling_phase1,
+        "_cuda_synchronize",
+        lambda device: trace.append("sync"),
+    )
+
+    metrics = ling_phase1._evaluate_live_pinned(student, prompts, Fleet(), 9)
+
+    assert metrics == {"eval/value": 1.0}
+    assert trace == ["submit", "consume", "evaluate", "sync", "release"]
+
+
+def test_phase1_fifo_generation_advances_past_abandoned_attempt(
+    tmp_path: Path,
+) -> None:
+    import ling_phase1
+
+    cursor = __import__("ling_contract").TrainingCursor(
+        "phase1", 0, -1, -1, 0, 0, 0
+    )
+    first = ling_phase1._next_phase1_fifo_generation(
+        tmp_path,
+        _provenance(),
+        cursor,
+    )
+    cache = tmp_path / "teacher-cache"
+    cache.mkdir(mode=0o700)
+    (cache / f"generation-{first}").mkdir(mode=0o700)
+
+    second = ling_phase1._next_phase1_fifo_generation(
+        tmp_path,
+        _provenance(),
+        cursor,
+    )
+
+    assert second == first + 1
+
+
+def test_phase1_static_preflight_fails_before_student_or_run_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    fixture = _install_fixture(monkeypatch, context)
+    monkeypatch.setattr(
+        ling_phase1,
+        "preflight_static_student_runtime",
+        lambda: (_ for _ in ()).throw(RuntimeError("static preflight rejected")),
+    )
+
+    with pytest.raises(RuntimeError, match="static preflight rejected"):
+        run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
+
+
+def test_phase1_three_gpu_admission_fails_before_student_or_run_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ling_phase1
+    from ling_phase1 import run_phase1
+
+    context = _context(tmp_path)
+    fixture = _install_fixture(monkeypatch, context)
+    monkeypatch.setattr(
+        ling_phase1,
+        "require_three_gpu_production_admission",
+        lambda config: (_ for _ in ()).throw(
+            RuntimeError("three-GPU launch receipt rejected")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="three-GPU launch receipt rejected"):
+        run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
+
+    assert fixture["students"] == []
+    assert not context.run_dir.exists()
+
+    assert fixture["students"] == []
+    assert not context.run_dir.exists()
+
+
 def _install_fixture(
     monkeypatch,
     context: RunContext,
@@ -304,6 +741,16 @@ def _install_fixture(
     monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
     monkeypatch.setattr(ling_phase1, "validate_runtime", lambda config, require_cuda: object())
     monkeypatch.setattr(ling_phase1, "build_provenance", lambda config: context.provenance)
+    monkeypatch.setattr(
+        ling_phase1,
+        "require_selected_teacher_mode",
+        lambda config: __import__("ling_teacher").COMPILE_ONLY,
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "require_three_gpu_production_admission",
+        lambda config: object(),
+    )
     class Tokenizer:
         bos_token_id = 1
 
@@ -347,6 +794,43 @@ def _install_fixture(
         return student
 
     monkeypatch.setattr(ling_phase1, "_build_initialized_student", build_student)
+    monkeypatch.setattr(
+        ling_phase1,
+        "preflight_static_student_runtime",
+        lambda: object(),
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "compile_static_student",
+        lambda student, *, preflight: student,
+    )
+
+    def forward_static(student, batch, targets):
+        attention = __import__("ling_student").PackedAttention(
+            batch.cu_seqlens,
+            batch.positions,
+            batch.max_seqlen,
+        )
+        output = student(batch.input_ids, attention, return_logits=False)
+        return output, _loss(targets, output, batch.eligible_mask)
+
+    monkeypatch.setattr(ling_phase1, "_forward_static_student", forward_static)
+
+    def forward_static_pinned(student, batch, payload):
+        attention = __import__("ling_student").PackedAttention(
+            batch.cu_seqlens,
+            batch.positions,
+            batch.max_seqlen,
+        )
+        output = student(batch.input_ids, attention, return_logits=False)
+        targets = TeacherTargets(tuple(payload[index] for index in range(12)), payload[12])
+        return output, _loss(targets, output, batch.eligible_mask)
+
+    monkeypatch.setattr(
+        ling_phase1,
+        "_forward_static_student_pinned",
+        forward_static_pinned,
+    )
     real_build_optimizer = ling_phase1._build_optimizer
 
     def build_optimizer(config, parameters):
@@ -355,6 +839,15 @@ def _install_fixture(
         return optimizer
 
     monkeypatch.setattr(ling_phase1, "_build_optimizer", build_optimizer)
+    monkeypatch.setattr(
+        ling_phase1,
+        "_launch_phase1_pinned_fleet",
+        lambda **kwargs: _Teacher(
+            context.config,
+            mode=__import__("ling_teacher").COMPILE_ONLY,
+        ),
+        raising=False,
+    )
     monkeypatch.setattr(ling_phase1, "LingTeacher", _Teacher)
     monkeypatch.setattr(ling_phase1, "_load_phase1_eval_prompts", lambda *args: (object(),))
     monkeypatch.setattr(ling_phase1, "assemble_physical_targets", _assemble_width_one)
@@ -366,6 +859,14 @@ def _install_fixture(
         ling_phase1,
         "_evaluate_live",
         lambda student, prompts, teacher: {"eval/non_finite_count": 0.0},
+    )
+    monkeypatch.setattr(
+        ling_phase1,
+        "_evaluate_live_pinned",
+        lambda student, prompts, fleet, dummy_token_id: {
+            "eval/non_finite_count": 0.0
+        },
+        raising=False,
     )
 
     def writer_factory(path, purge_step):
@@ -435,6 +936,14 @@ def _install_fixture(
     }
 
 
+def _install_profile_static_admission(monkeypatch, module) -> tuple[object, object]:
+    preflight = object()
+    mode = __import__("ling_teacher").COMPILE_ONLY
+    monkeypatch.setattr(module, "preflight_static_student_runtime", lambda: preflight)
+    monkeypatch.setattr(module, "require_selected_teacher_mode", lambda config: mode)
+    return preflight, mode
+
+
 def _assert_tree_equal(actual, expected):
     if isinstance(expected, torch.Tensor):
         torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
@@ -482,6 +991,7 @@ def test_phase1_profile_uses_fresh_isolated_output_and_publishes_no_training_sta
     import ling_phase1
 
     context = _context(tmp_path)
+    _install_profile_static_admission(monkeypatch, ling_phase1)
     launch = _launch(context, monkeypatch)
     identity = _profile_identity(context, launch, monkeypatch)
     receipt = _serial_profile_receipt()
@@ -504,7 +1014,8 @@ def test_phase1_profile_uses_fresh_isolated_output_and_publishes_no_training_sta
         raising=False,
     )
 
-    def execute(actual_context):
+    def execute(actual_context, **kwargs):
+        assert set(kwargs) == {"student_preflight", "teacher_mode"}
         calls.append(actual_context)
         assert actual_context.run_dir.is_dir()
         assert tuple(actual_context.run_dir.iterdir()) == ()
@@ -543,6 +1054,7 @@ def test_phase1_profile_rejects_resume_or_existing_output_before_work(
     import ling_phase1
 
     context = _context(tmp_path)
+    _install_profile_static_admission(monkeypatch, ling_phase1)
     launch = _launch(context, monkeypatch)
     monkeypatch.setattr(ling_phase1, "validate_phase1_environment", lambda: None)
     monkeypatch.setattr(ling_phase1, "validate_runtime", lambda *args, **kwargs: None)
@@ -550,7 +1062,7 @@ def test_phase1_profile_rejects_resume_or_existing_output_before_work(
     monkeypatch.setattr(
         ling_phase1,
         "_execute_serial_baseline_profile",
-        lambda ignored: pytest.fail("profile work must not start"),
+        lambda ignored, **kwargs: pytest.fail("profile work must not start"),
     )
 
     with pytest.raises(RuntimeError, match="profile.*resume"):
@@ -585,6 +1097,7 @@ def test_phase1_profile_revalidates_live_launch_and_source_config_identity(
     import ling_phase1
 
     context = _context(tmp_path)
+    _install_profile_static_admission(monkeypatch, ling_phase1)
     launch = dataclasses.replace(
         _launch(context, monkeypatch), config_sha256="0" * 64
     )
@@ -601,7 +1114,7 @@ def test_phase1_profile_revalidates_live_launch_and_source_config_identity(
     monkeypatch.setattr(
         ling_phase1,
         "_execute_serial_baseline_profile",
-        lambda ignored: pytest.fail("profile work must not start"),
+        lambda ignored, **kwargs: pytest.fail("profile work must not start"),
     )
 
     with pytest.raises(RuntimeError, match="launch identity drift"):
@@ -615,6 +1128,7 @@ def test_phase1_profile_rejects_source_config_drift_during_execution(
     import ling_phase1
 
     context = _context(tmp_path)
+    _install_profile_static_admission(monkeypatch, ling_phase1)
     launch = _launch(context, monkeypatch)
     identity = _profile_identity(context, launch, monkeypatch)
     receipt = _serial_profile_receipt()
@@ -627,7 +1141,7 @@ def test_phase1_profile_rejects_source_config_drift_during_execution(
         lambda kind, *, launch, expected_config, context_digest: identity,
     )
 
-    def execute(ignored):
+    def execute(ignored, **kwargs):
         launch.config_path.write_text("{}\n", encoding="utf-8")
         return receipt
 
@@ -644,6 +1158,7 @@ def test_phase1_profile_rejects_process_launch_drift_during_execution(
     import ling_phase1
 
     context = _context(tmp_path)
+    _install_profile_static_admission(monkeypatch, ling_phase1)
     launch = _launch(context, monkeypatch)
     drifted = dataclasses.replace(
         launch,
@@ -667,7 +1182,7 @@ def test_phase1_profile_rejects_process_launch_drift_during_execution(
     monkeypatch.setattr(
         ling_phase1,
         "_execute_serial_baseline_profile",
-        lambda ignored: _serial_profile_receipt(),
+        lambda ignored, **kwargs: _serial_profile_receipt(),
     )
 
     with pytest.raises(RuntimeError, match="launch identity drift"):
@@ -681,6 +1196,7 @@ def test_phase1_profile_rejects_provenance_drift_during_execution(
     import ling_phase1
 
     context = _context(tmp_path)
+    _install_profile_static_admission(monkeypatch, ling_phase1)
     launch = _launch(context, monkeypatch)
     identity = _profile_identity(context, launch, monkeypatch)
     drifted_payload = {"fixture": "drifted"}
@@ -715,7 +1231,7 @@ def test_phase1_profile_rejects_provenance_drift_during_execution(
     monkeypatch.setattr(
         ling_phase1,
         "_execute_serial_baseline_profile",
-        lambda ignored: _serial_profile_receipt(),
+        lambda ignored, **kwargs: _serial_profile_receipt(),
     )
 
     with pytest.raises(RuntimeError, match="provenance drift"):
@@ -816,7 +1332,11 @@ def test_serial_profile_reuses_production_accumulator_scheduler_and_metrics_path
 
     monkeypatch.setattr(ling_phase1._TrainingMetricPublisher, "publish", publish)
 
-    receipt = ling_phase1._execute_serial_baseline_profile(context)
+    receipt = ling_phase1._execute_serial_baseline_profile(
+        context,
+        student_preflight=ling_phase1.preflight_static_student_runtime(),
+        teacher_mode=ling_phase1.require_selected_teacher_mode(context.config),
+    )
 
     assert backward_calls == 22
     assert step_calls == 1
@@ -1816,7 +2336,7 @@ def test_mid_epoch_resume_starts_at_exact_next_row(tmp_path, monkeypatch):
         del path, tokenizer, kwargs
         if cursor.epoch_index not in {0, 1}:
             return
-        for row in range(cursor.physical_row + 1, 3):
+        for row in range(cursor.physical_row + 1, 18):
             yield pack_short(
                 [_conversation(row)],
                 dummy_id=1,
@@ -1825,32 +2345,32 @@ def test_mid_epoch_resume_starts_at_exact_next_row(tmp_path, monkeypatch):
             )
 
     monkeypatch.setattr(ling_phase1, "iter_phase1_batches", batches)
-    original_collect = _Teacher.collect
+    original_consume = _Teacher.consume_next
     collect_calls = 0
 
-    def fail_after_first_boundary(self, requests):
+    def fail_after_first_boundary(self, batch_id):
         nonlocal collect_calls
         collect_calls += 1
-        if collect_calls == 2:
+        if collect_calls == 17:
             raise RuntimeError("injected mid-epoch crash")
-        return original_collect(self, requests)
+        return original_consume(self, batch_id)
 
-    monkeypatch.setattr(_Teacher, "collect", fail_after_first_boundary)
+    monkeypatch.setattr(_Teacher, "consume_next", fail_after_first_boundary)
     with pytest.raises(RuntimeError, match="injected mid-epoch crash"):
         run_phase1(context, resume=None, launch=_launch(context, monkeypatch))
     checkpoint = torch.load(
         context.run_dir / "rolling.pt", map_location="cpu", weights_only=False
     )
     assert checkpoint["cursor"]["epoch_index"] == 0
-    assert checkpoint["cursor"]["physical_row"] == 0
+    assert checkpoint["cursor"]["physical_row"] == 15
 
-    monkeypatch.setattr(_Teacher, "collect", original_collect)
+    monkeypatch.setattr(_Teacher, "consume_next", original_consume)
     monkeypatch.setattr(
         ling_phase1,
         "verify_persisted_census",
         lambda path, tokenizer, estimate: None,
     )
     resumed = run_phase1(context, resume=context.run_dir / "rolling.pt")
-    assert resumed.test_rows_by_epoch[0] == [1, 2]
-    assert resumed.test_rows_by_epoch[1] == [0, 1, 2]
+    assert resumed.test_rows_by_epoch[0] == [16, 17]
+    assert resumed.test_rows_by_epoch[1] == list(range(18))
     assert len(fixture["estimate_calls"]) == 1

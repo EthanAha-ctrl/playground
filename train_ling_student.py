@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Protocol, Sequence, runtime_checkable
 
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
 from ling_contract import (
     CONFIG_PATH,
     RunContext,

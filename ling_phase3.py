@@ -34,7 +34,17 @@ from ling_checkpoint import (
     save_checkpoint_atomic,
 )
 from ling_contract import Provenance, RunContext, TrainingCursor, build_provenance, validate_runtime
-from ling_loss import AlignmentReport, TeacherTargets, alignment_loss
+from ling_loss import (
+    AlignmentReport,
+    TeacherTargets,
+    alignment_loss,
+    alignment_report_from_static,
+)
+from ling_static_student import (
+    compile_static_student,
+    pack_static_microbatch,
+    preflight_static_student_runtime,
+)
 from ling_targets import (
     TARGET_MANIFEST_NAME,
     PrefetchStats,
@@ -260,6 +270,7 @@ class Phase3TrainingState:
     optimizer: Any
     scheduler: TokenCosineScheduler
     parameters: tuple[Tensor, ...]
+    compiled_student: Any = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.student, nn.Module):
@@ -329,6 +340,8 @@ class Phase3Runtime(Protocol):
 
     def load_eval_prompts(self, context: RunContext) -> Sequence[object]: ...
 
+    def preflight_student_runtime(self) -> None: ...
+
     def build_training_state(
         self, context: RunContext, checkpoint: object
     ) -> Phase3TrainingState: ...
@@ -348,7 +361,7 @@ class Phase3Runtime(Protocol):
 
     def forward_student(
         self, state: Phase3TrainingState, record: object
-    ) -> tuple[TeacherTargets, object, Tensor]: ...
+    ) -> AlignmentReport: ...
 
     def build_checkpoint_state(self, **values: object) -> object: ...
 
@@ -1024,6 +1037,7 @@ def run_phase3(
         )
         cursor = checkpoint.cursor
 
+    active.preflight_student_runtime()
     state = active.build_training_state(context, checkpoint)
     if state.scheduler.last_tokens != cursor.global_eligible_tokens:
         raise RuntimeError("Phase 3 scheduler/cursor token drift")
@@ -1169,10 +1183,9 @@ def run_phase3(
         if pending_boundary is not None:
             publish(pending_boundary)
             pending_boundary = None
-        target, output, mask = active.forward_student(state, record)
-        report = alignment_loss(target, output, mask)
+        report = active.forward_student(state, record)
         if not isinstance(report, AlignmentReport):
-            raise TypeError("Phase 3 alignment loss must return AlignmentReport")
+            raise TypeError("Phase 3 compiled Student must return AlignmentReport")
         valid_positions = _integer(
             int(getattr(record, "valid_mask").sum().item()),
             "Phase 3 record valid positions",
@@ -1451,6 +1464,7 @@ class ProductionPhase3Runtime:
         self._checkpoint_sources: dict[int, Path] = {}
         self._rolling_source: Path | None = None
         self._resume_binding: Phase3ResumeBinding | None = None
+        self._student_preflight: object | None = None
         self.prefetch_maximum = 0
 
     def validate_environment(self, context: RunContext) -> Provenance:
@@ -1600,6 +1614,9 @@ class ProductionPhase3Runtime:
         self._prompts = prompts
         return prompts
 
+    def preflight_student_runtime(self) -> None:
+        self._student_preflight = preflight_static_student_runtime()
+
     def build_training_state(
         self, context: RunContext, checkpoint: object
     ) -> Phase3TrainingState:
@@ -1620,6 +1637,12 @@ class ProductionPhase3Runtime:
             raise RuntimeError(f"failed restoring Phase 3 student: {error}") from error
         student.to(device)
         student.train()
+        if self._student_preflight is None:
+            raise RuntimeError("Phase 3 Student runtime preflight was not completed")
+        compiled_student = compile_static_student(
+            student,
+            preflight=self._student_preflight,
+        )
         parameters = _trainable_parameters(student)
         optimizer = _build_optimizer(context, parameters)
         estimate = _integer(
@@ -1645,7 +1668,13 @@ class ProductionPhase3Runtime:
                 "Phase 3 optimizer/cursor step drift: expected "
                 f"{checkpoint.cursor.optimizer_steps}, got {optimizer_steps}"
             )
-        return Phase3TrainingState(student, optimizer, scheduler, parameters)
+        return Phase3TrainingState(
+            student,
+            optimizer,
+            scheduler,
+            parameters,
+            compiled_student,
+        )
 
     def iter_targets(self, manifest: object, bound: int) -> Iterator[object]:
         if not isinstance(manifest, VerifiedManifest):
@@ -1660,28 +1689,18 @@ class ProductionPhase3Runtime:
 
     def forward_student(
         self, state: Phase3TrainingState, record: object
-    ) -> tuple[TeacherTargets, object, Tensor]:
-        from ling_student import PackedAttention, StudentForward
-
+    ) -> AlignmentReport:
+        if not callable(state.compiled_student):
+            raise RuntimeError("Phase 3 compiled Student boundary is unavailable")
         device = next(state.student.parameters()).device
-        token_ids = record.token_ids.to(device=device, non_blocking=False)
-        positions = record.positions.to(device=device, non_blocking=False)
-        valid_mask = record.valid_mask.to(device=device, non_blocking=False)
-        eligible_mask = record.eligible_mask.to(device=device, non_blocking=False)
-        target = TeacherTargets(
-            tuple(value.to(device=device, non_blocking=False) for value in record.hidden),
-            record.final_output.to(device=device, non_blocking=False),
-            token_ids,
+        batch = pack_static_microbatch((record,))
+        tensors = tuple(
+            value.to(device=device, non_blocking=False)
+            for value in batch.tensors()
         )
-        attention = PackedAttention(
-            torch.tensor([0, record.token_count], dtype=torch.int32, device=device),
-            positions,
-            record.token_count,
-        )
-        output = state.student(token_ids, attention, return_logits=False)
-        if not isinstance(output, StudentForward):
-            raise TypeError("Phase 3 student must return StudentForward")
-        return target, output, valid_mask & eligible_mask
+        total, ignored_outputs, components = state.compiled_student(*tensors)
+        del ignored_outputs
+        return alignment_report_from_static(total, components)
 
     def build_checkpoint_state(self, **values: object) -> CheckpointState:
         return CheckpointState(**values)

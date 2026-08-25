@@ -7,7 +7,29 @@ import torch
 from torch import Tensor
 
 import ling_loss
-from ling_loss import AlignmentReport, TeacherTargets, alignment_loss
+from ling_loss import (
+    AlignmentReport,
+    TeacherTargets,
+    alignment_loss,
+    alignment_report_from_static,
+    static_alignment_loss,
+)
+
+
+def test_static_components_build_the_existing_alignment_report_contract() -> None:
+    total = torch.tensor(3.0, dtype=torch.float32, requires_grad=True)
+    components = torch.stack(
+        tuple(torch.tensor((float(index), 0.25), dtype=torch.float32) for index in range(13))
+    )
+
+    report = alignment_report_from_static(total, components)
+
+    assert report.total is total
+    assert len(report.component_mse) == 13
+    assert len(report.component_cosine_loss) == 13
+    assert report.component_mse[4].item() == 4.0
+    assert report.component_cosine_loss[4].item() == 0.25
+    assert report.metrics["loss/total"].item() == 3.0
 
 
 @dataclass(frozen=True)
@@ -113,6 +135,77 @@ def test_chunked_reduction_uses_exact_selected_element_and_token_counts():
     for actual in report.component_cosine_loss:
         torch.testing.assert_close(actual, torch.tensor(0.0), rtol=0, atol=0)
     torch.testing.assert_close(report.total, expected_mse * 0.5)
+
+
+def test_static_loss_keeps_four_fixed_chunks_and_matches_eager_masked_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tokens = 8_192
+    hidden = 2
+    teacher_value = torch.ones((tokens, hidden), dtype=torch.bfloat16)
+    student_value = teacher_value.clone()
+    student_value[0] = 3
+    student_value[2_048] = 5
+    student_value[4_096] = 7
+    student_value[6_144] = 9
+    teacher = TeacherTargets(
+        router_inputs=tuple(teacher_value.clone() for _ in range(12)),
+        final_output=teacher_value.clone(),
+    )
+    student = _StudentForward(
+        router_inputs=tuple(student_value.clone() for _ in range(12)),
+        final_output=student_value.clone(),
+    )
+    valid_mask = torch.ones(tokens, dtype=torch.bool)
+    eligible_mask = torch.zeros(tokens, dtype=torch.bool)
+    eligible_mask[::2_048] = True
+    old = alignment_loss(teacher, student, valid_mask & eligible_mask)
+    checkpoint_chunks: list[int] = []
+    real_checkpoint = ling_loss.checkpoint
+
+    def recording_checkpoint(function, *args, **kwargs):  # type: ignore[no-untyped-def]
+        checkpoint_chunks.append(args[0].shape[0])
+        return real_checkpoint(function, *args, **kwargs)
+
+    monkeypatch.setattr(ling_loss, "checkpoint", recording_checkpoint)
+    total, components = static_alignment_loss(
+        tuple(student.router_inputs) + (student.final_output,),
+        torch.stack(tuple(teacher.router_inputs) + (teacher.final_output,)),
+        valid_mask,
+        eligible_mask,
+        torch.ones((), dtype=torch.float32),
+    )
+
+    assert checkpoint_chunks == [2_048] * (13 * 4)
+    assert components.shape == (13, 2)
+    torch.testing.assert_close(total, old.total)
+    torch.testing.assert_close(components[:, 0], torch.stack(old.component_mse))
+    torch.testing.assert_close(
+        components[:, 1], torch.stack(old.component_cosine_loss)
+    )
+
+
+def test_static_loss_applies_tensor_loss_scale_without_shape_dependent_indexing() -> None:
+    outputs = tuple(
+        torch.ones((8_192, 1), dtype=torch.bfloat16, requires_grad=True)
+        for _ in range(13)
+    )
+    teacher = torch.zeros((13, 8_192, 1), dtype=torch.bfloat16)
+    valid = torch.ones(8_192, dtype=torch.bool)
+    eligible = torch.zeros(8_192, dtype=torch.bool)
+    eligible[0] = True
+
+    total, _ = static_alignment_loss(
+        outputs,
+        teacher,
+        valid,
+        eligible,
+        torch.tensor(0.25, dtype=torch.float32),
+    )
+
+    torch.testing.assert_close(total, torch.tensor(0.25), rtol=0, atol=0)
+    total.backward()
+    assert all(value.grad is not None for value in outputs)
 
 
 def test_default_chunk_size_uses_non_reentrant_checkpointing(monkeypatch):

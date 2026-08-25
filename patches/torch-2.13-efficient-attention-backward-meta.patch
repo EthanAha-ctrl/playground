@@ -1,0 +1,21 @@
+--- a/torch/_meta_registrations.py
++++ b/torch/_meta_registrations.py
+@@ -6890,6 +6890,7 @@ def meta__efficient_attention_backward(
+     key: Tensor,
+     value: Tensor,
+     bias: Tensor | None,
++    out: Tensor,
+     cu_seqlens_q: Tensor | None,
+     cu_seqlens_k: Tensor | None,
+     max_seqlen_q: torch.SymInt,
+@@ -6903,8 +6904,10 @@ def meta__efficient_attention_backward(
+     bias_requires_grad: bool,
+     scale: float | None = None,
+     num_splits_key: int | None = None,
++    window_size: int | None = None,
+     shared_storage_dqdkdv: bool = False,
+ ):
++    del out, window_size
+     if shared_storage_dqdkdv:
+         torch._check(
+             query.shape[1] == key.shape[1],

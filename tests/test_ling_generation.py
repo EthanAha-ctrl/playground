@@ -141,6 +141,10 @@ class _GenerationStudent(nn.Module):
         self.return_logits_values: list[bool] = []
 
     def forward(self, input_ids: Tensor, attention, *, return_logits: bool = False):
+        if self.training or not torch.is_inference_mode_enabled():
+            raise AssertionError(
+                "generation must use explicit eval mode inside inference_mode"
+            )
         if return_logits:
             raise AssertionError("generation must call the independent LM head directly")
         self.return_logits_values.append(return_logits)

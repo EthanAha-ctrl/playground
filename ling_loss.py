@@ -206,6 +206,75 @@ def _chunk_statistics(
     return squared_error_sum, cosine_similarity_sum
 
 
+def _static_chunk_statistics(
+    student_value: Tensor,
+    teacher_value: Tensor,
+    selected: Tensor,
+) -> tuple[Tensor, Tensor, Tensor]:
+    student_float = student_value.float()
+    teacher_float = teacher_value.float()
+    weight = selected.to(torch.float32)
+    squared_error_sum = (
+        (student_float - teacher_float).square() * weight.unsqueeze(-1)
+    ).sum()
+    cosine_similarity_sum = (
+        F.cosine_similarity(student_float, teacher_float, dim=-1, eps=1e-8)
+        * weight
+    ).sum()
+    return squared_error_sum, cosine_similarity_sum, weight.sum()
+
+
+def _static_component(
+    student_value: Tensor,
+    teacher_value: Tensor,
+    selected: Tensor,
+) -> tuple[Tensor, Tensor]:
+    chunks = tuple(
+        checkpoint(
+            _static_chunk_statistics,
+            student_value[start : start + DEFAULT_CHUNK_SIZE],
+            teacher_value[start : start + DEFAULT_CHUNK_SIZE],
+            selected[start : start + DEFAULT_CHUNK_SIZE],
+            use_reentrant=False,
+        )
+        for start in (0, 2_048, 4_096, 6_144)
+    )
+    squared_error_sum = torch.stack(tuple(chunk[0] for chunk in chunks)).sum()
+    cosine_similarity_sum = torch.stack(tuple(chunk[1] for chunk in chunks)).sum()
+    selected_token_count = torch.stack(tuple(chunk[2] for chunk in chunks)).sum()
+    mse = squared_error_sum / (
+        selected_token_count * student_value.shape[-1]
+    )
+    cosine_loss = 1.0 - cosine_similarity_sum / selected_token_count
+    return mse, cosine_loss
+
+
+def static_alignment_loss(
+    student_outputs: Sequence[Tensor],
+    teacher_targets: Tensor,
+    valid_mask: Tensor,
+    eligible_mask: Tensor,
+    microbatch_loss_scale: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Fixed-shape graph-only alignment reduction for the seven-tensor ABI."""
+
+    outputs = tuple(student_outputs)
+    if len(outputs) != ALIGNMENT_COUNT:
+        raise RuntimeError(
+            f"static alignment requires {ALIGNMENT_COUNT} outputs, got {len(outputs)}"
+        )
+    selected = valid_mask & eligible_mask
+    pairs = tuple(
+        _static_component(output, teacher_targets[index], selected)
+        for index, output in enumerate(outputs)
+    )
+    components = torch.stack(
+        tuple(torch.stack((mse, cosine_loss)) for mse, cosine_loss in pairs)
+    )
+    total = (0.5 * components[:, 0] + 0.5 * components[:, 1]).mean()
+    return total * microbatch_loss_scale, components
+
+
 def _component(
     teacher_value: Tensor,
     student_value: Tensor,
@@ -292,6 +361,29 @@ def _build_metrics(
     return MappingProxyType(metrics)
 
 
+def alignment_report_from_static(total: Tensor, components: Tensor) -> AlignmentReport:
+    """Adapt fixed graph outputs to the existing optimizer/metrics contract."""
+
+    if not isinstance(total, Tensor) or total.shape != () or total.dtype is not torch.float32:
+        raise TypeError("static alignment total must be a scalar float32 tensor")
+    if (
+        not isinstance(components, Tensor)
+        or tuple(components.shape) != (ALIGNMENT_COUNT, 2)
+        or components.dtype is not torch.float32
+    ):
+        raise TypeError("static alignment components must be float32 [13,2]")
+    component_mse = tuple(components[index, 0] for index in range(ALIGNMENT_COUNT))
+    component_cosine_loss = tuple(
+        components[index, 1] for index in range(ALIGNMENT_COUNT)
+    )
+    return AlignmentReport(
+        total=total,
+        component_mse=component_mse,
+        component_cosine_loss=component_cosine_loss,
+        metrics=_build_metrics(total, component_mse, component_cosine_loss),
+    )
+
+
 def alignment_loss(
     teacher: TeacherTargets,
     student: StudentForward,
@@ -361,4 +453,5 @@ __all__ = [
     "HIDDEN_ALIGNMENT_COUNT",
     "TeacherTargets",
     "alignment_loss",
+    "static_alignment_loss",
 ]

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import dataclasses
+import contextlib
 import hashlib
 import json
 import math
@@ -12,8 +13,10 @@ import random
 import stat
 import tempfile
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -53,7 +56,12 @@ from ling_data import (
     write_deferred_manifest_atomic,
 )
 from ling_dashboard import RAW_SECONDS_TO_TPS, project_training_metrics
-from ling_loss import AlignmentReport, TeacherTargets, alignment_loss
+from ling_loss import (
+    AlignmentReport,
+    TeacherTargets,
+    alignment_loss,
+    alignment_report_from_static,
+)
 from ling_launch import (
     LaunchInvocation,
     capture_launch_invocation,
@@ -68,6 +76,7 @@ from ling_observability import (
     publish_profile_receipt_atomic,
     run_twenty_microbatch_profile,
 )
+from ling_pinned_training import LingPinnedTeacherFleet
 from ling_student import (
     IndexedSafetensorReader,
     LingStudent,
@@ -76,8 +85,15 @@ from ling_student import (
     load_student_weights,
     validate_training_backends,
 )
+from ling_static_student import (
+    STATIC_SPANS,
+    compile_static_student,
+    preflight_static_student_runtime,
+)
 from ling_targets import assemble_physical_targets
 from ling_teacher import LingTeacher
+from ling_teacher_selection import require_selected_teacher_mode
+from ling_three_gpu import require_three_gpu_production_admission
 from run_ling_student_oob import generate_one
 
 
@@ -1069,6 +1085,143 @@ def _evaluate_live(student: nn.Module, prompts: Sequence[EvalPrompt], teacher: L
     return dict(report.metrics)
 
 
+def _evaluate_live_pinned(
+    student: nn.Module,
+    prompts: Sequence[EvalPrompt],
+    fleet: LingPinnedTeacherFleet,
+    dummy_token_id: int,
+) -> dict[str, object]:
+    prompt_values = tuple(prompts)
+    if not prompt_values or len(prompt_values) > STATIC_SPANS:
+        raise RuntimeError("Phase 1 pinned eval prompt count drift")
+    lengths = tuple(len(prompt.token_ids) for prompt in prompt_values)
+    total_tokens = sum(lengths)
+    if not 0 < total_tokens <= 8192:
+        raise RuntimeError("Phase 1 pinned eval token count drift")
+    physical = torch.full((8192,), dummy_token_id, dtype=torch.int64)
+    offset = 0
+    for prompt in prompt_values:
+        stop = offset + len(prompt.token_ids)
+        physical[offset:stop].copy_(torch.tensor(prompt.token_ids, dtype=torch.int64))
+        offset = stop
+    cpu_batch = SimpleNamespace(eligible_count=total_tokens, input_ids=physical)
+    submitted = fleet.submit_spans(
+        cpu_batch,
+        prompt_values,
+        dummy_token_id=dummy_token_id,
+    )
+    consumed = fleet.consume_next(submitted.batch_id)
+    payload = consumed.payload
+    targets: list[TeacherTargets] = []
+    offset = 0
+    for prompt, length in zip(prompt_values, lengths, strict=True):
+        stop = offset + length
+        targets.append(
+            TeacherTargets(
+                router_inputs=tuple(payload[index, offset:stop] for index in range(12)),
+                final_output=payload[12, offset:stop],
+                token_ids=torch.tensor(prompt.token_ids, dtype=torch.int64),
+            )
+        )
+        offset = stop
+    source = SimpleNamespace(collect=lambda ignored: tuple(targets))
+    try:
+        report = evaluate_prefill(student, prompt_values, source)
+        _cuda_synchronize(_model_device_for_pinned_eval(student))
+    except BaseException as error:
+        fleet.abort(error)
+        raise AssertionError("Ling pinned fleet abort returned unexpectedly") from error
+    fleet.release(consumed)
+    return dict(report.metrics)
+
+
+def _model_device_for_pinned_eval(student: nn.Module) -> torch.device:
+    devices = {parameter.device for parameter in student.parameters()}
+    if len(devices) != 1:
+        raise RuntimeError("Phase 1 pinned eval Student device drift")
+    return next(iter(devices))
+
+
+def _phase1_fifo_generation(provenance: Provenance, cursor: TrainingCursor) -> int:
+    payload = {
+        "schema": "ling-phase1-pinned-generation-v1",
+        "provenance": provenance.digest,
+        "cursor": dataclasses.asdict(cursor),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return int.from_bytes(hashlib.sha256(encoded).digest()[:8], "big")
+
+
+def _next_phase1_fifo_generation(
+    run_dir: Path,
+    provenance: Provenance,
+    cursor: TrainingCursor,
+) -> int:
+    base = _phase1_fifo_generation(provenance, cursor)
+    cache_parent = Path(run_dir) / "teacher-cache"
+    if not cache_parent.exists():
+        if cache_parent.is_symlink():
+            raise RuntimeError("Phase 1 teacher cache parent is a dangling symlink")
+        return base
+    metadata = os.lstat(cache_parent)
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or stat.S_ISLNK(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) != 0o700
+    ):
+        raise RuntimeError("Phase 1 teacher cache parent is unsafe")
+    generations: list[int] = []
+    for entry in cache_parent.iterdir():
+        entry_metadata = os.lstat(entry)
+        prefix = "generation-"
+        if (
+            not entry.name.startswith(prefix)
+            or not entry.name[len(prefix) :].isdigit()
+            or not stat.S_ISDIR(entry_metadata.st_mode)
+            or stat.S_ISLNK(entry_metadata.st_mode)
+            or entry_metadata.st_uid != os.getuid()
+            or stat.S_IMODE(entry_metadata.st_mode) != 0o700
+        ):
+            raise RuntimeError(f"Phase 1 teacher cache generation entry is unsafe: {entry}")
+        generations.append(int(entry.name[len(prefix) :]))
+    return max((base, *(generation + 1 for generation in generations)))
+
+
+def _launch_phase1_pinned_fleet(
+    *,
+    config_path: Path,
+    run_dir: Path,
+    student_device: torch.device,
+    provenance: Provenance,
+    cursor: TrainingCursor,
+    dummy_token_id: int,
+) -> LingPinnedTeacherFleet:
+    generation = _next_phase1_fifo_generation(run_dir, provenance, cursor)
+    cache_parent = run_dir / "teacher-cache" / f"generation-{generation}"
+    cache_roots = (cache_parent / "producer-0", cache_parent / "producer-1")
+    return LingPinnedTeacherFleet.prepare_and_launch_production(
+        config_path=config_path,
+        log_directory=run_dir,
+        cache_roots=cache_roots,
+        student_device=student_device,
+        generation=generation,
+        first_batch_id=0,
+        provenance_digest=provenance.digest,
+        dummy_token_id=dummy_token_id,
+    )
+
+
+@contextlib.contextmanager
+def _phase1_pinned_fleet_context(fleet: Any):
+    try:
+        yield fleet
+    except BaseException as error:
+        fleet.fail_and_close(error)
+        raise
+    fleet.close()
+
+
 def _cuda_synchronize(device: torch.device) -> None:
     if device.type == "cuda":
         torch.cuda.synchronize(device)
@@ -1093,6 +1246,173 @@ def _targets_to_device(targets: TeacherTargets, device: torch.device) -> Teacher
             else targets.token_ids.to(device=device, non_blocking=False)
         ),
     )
+
+
+def _forward_static_student(
+    compiled: Any,
+    batch: PhysicalBatch,
+    targets: TeacherTargets,
+) -> tuple[StudentForward, AlignmentReport]:
+    cu_seqlens = batch.cu_seqlens
+    if cu_seqlens.ndim != 1 or not 2 <= cu_seqlens.numel() <= STATIC_SPANS + 1:
+        raise ValueError("Phase 1 static cu_seqlens exceeds the 256-span ABI")
+    padded_cu = cu_seqlens[-1].expand(STATIC_SPANS + 1).clone()
+    padded_cu[: cu_seqlens.numel()].copy_(cu_seqlens)
+    teacher_targets = torch.stack(
+        (*tuple(targets.router_inputs), targets.final_output), dim=0
+    ).contiguous()
+    return _forward_static_student_payload(compiled, batch, padded_cu, teacher_targets)
+
+
+def _forward_static_student_payload(
+    compiled: Any,
+    batch: PhysicalBatch,
+    padded_cu: Tensor,
+    teacher_targets: Tensor,
+) -> tuple[StudentForward, AlignmentReport]:
+    total, outputs, components = compiled(
+        batch.input_ids,
+        batch.positions,
+        padded_cu,
+        batch.valid_mask,
+        batch.eligible_mask,
+        teacher_targets,
+        torch.ones((), dtype=torch.float32, device=batch.input_ids.device),
+    )
+    values = tuple(outputs)
+    output = StudentForward(values[:12], values[12], None)
+    return output, alignment_report_from_static(total, components)
+
+
+def _forward_static_student_pinned(
+    compiled: Any,
+    batch: PhysicalBatch,
+    teacher_targets: Tensor,
+) -> tuple[StudentForward, AlignmentReport]:
+    if (
+        not isinstance(teacher_targets, Tensor)
+        or tuple(teacher_targets.shape) != (13, 8192, 1536)
+        or teacher_targets.dtype is not torch.bfloat16
+        or not teacher_targets.is_contiguous()
+    ):
+        raise RuntimeError("Phase 1 pinned target payload contract drift")
+    cu_seqlens = batch.cu_seqlens
+    if cu_seqlens.ndim != 1 or not 2 <= cu_seqlens.numel() <= STATIC_SPANS + 1:
+        raise ValueError("Phase 1 static cu_seqlens exceeds the 256-span ABI")
+    padded_cu = cu_seqlens[-1].expand(STATIC_SPANS + 1).clone()
+    padded_cu[: cu_seqlens.numel()].copy_(cu_seqlens)
+    return _forward_static_student_payload(
+        compiled,
+        batch,
+        padded_cu,
+        teacher_targets,
+    )
+
+
+@dataclass(frozen=True)
+class _PinnedTrainingStep:
+    batch: PhysicalBatch
+    output: StudentForward
+    report: AlignmentReport
+    forward_seconds: float
+    backward_seconds: float
+
+
+def _run_pinned_training_step(
+    fleet: Any,
+    consumed: Any,
+    *,
+    compiled_student: Any,
+    device: torch.device,
+    accumulation: TokenWeightedAccumulator,
+) -> _PinnedTrainingStep:
+    """Run one compiled training step and recycle its FIFO slot only after sync."""
+
+    cpu_batch = getattr(consumed, "cpu_batch", None)
+    teacher_payload = getattr(consumed, "payload", None)
+    if cpu_batch is None or not isinstance(teacher_payload, Tensor):
+        raise RuntimeError("Phase 1 consumed pinned batch contract drift")
+    batch = cpu_batch.to(device)
+    try:
+        forward_started = time.perf_counter()
+        output, report = _forward_static_student_pinned(
+            compiled_student,
+            batch,
+            teacher_payload,
+        )
+        _cuda_synchronize(device)
+        forward_seconds = time.perf_counter() - forward_started
+        if not isinstance(output, StudentForward):
+            raise TypeError("Phase 1 student must return StudentForward")
+        if not isinstance(report, AlignmentReport):
+            raise TypeError("Phase 1 alignment loss must return AlignmentReport")
+        backward_started = time.perf_counter()
+        accumulation.backward(
+            report.total,
+            valid_positions=batch.valid_count,
+            eligible_tokens=batch.eligible_count,
+        )
+        _cuda_synchronize(device)
+        backward_seconds = time.perf_counter() - backward_started
+    except BaseException as error:
+        fleet.abort(error)
+        raise AssertionError("Ling pinned fleet abort returned unexpectedly") from error
+    fleet.release(consumed)
+    return _PinnedTrainingStep(
+        batch=batch,
+        output=output,
+        report=report,
+        forward_seconds=forward_seconds,
+        backward_seconds=backward_seconds,
+    )
+
+
+def _iter_pinned_phase1_batches(
+    fleet: Any,
+    batches: Any,
+    *,
+    dummy_token_id: int,
+):
+    """Keep at most sixteen ordered batches in flight across two producers."""
+
+    pending: deque[tuple[object, float]] = deque()
+    exhausted = False
+    lookahead: object | None = None
+    while pending or lookahead is not None or not exhausted:
+        while not exhausted and len(pending) < 16:
+            if lookahead is not None:
+                cpu_batch = lookahead
+                lookahead = None
+            else:
+                try:
+                    cpu_batch = next(batches)
+                except StopIteration:
+                    exhausted = True
+                    break
+            requests = logical_teacher_requests(cpu_batch)
+            submitted_at = time.perf_counter()
+            submitted = fleet.submit_spans(
+                cpu_batch,
+                requests,
+                dummy_token_id=dummy_token_id,
+            )
+            pending.append((submitted, submitted_at))
+        if len(pending) == 16 and lookahead is None and not exhausted:
+            try:
+                lookahead = next(batches)
+            except StopIteration:
+                exhausted = True
+        if not pending:
+            break
+        window_size = len(pending)
+        for window_index in range(window_size):
+            submitted, submitted_at = pending.popleft()
+            batch_id = getattr(submitted, "batch_id", None)
+            if type(batch_id) is not int or batch_id < 0:
+                raise RuntimeError("Phase 1 pinned submission batch_id drift")
+            window_last = window_index + 1 == window_size
+            is_last = window_last and exhausted and lookahead is None
+            yield submitted, submitted_at, is_last, window_last
 
 
 def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
@@ -1323,7 +1643,12 @@ def _profile_cuda_stream(device: torch.device):
     return torch.cuda.current_stream(device)
 
 
-def _execute_serial_baseline_profile(context: RunContext) -> ProfileReceipt:
+def _execute_serial_baseline_profile(
+    context: RunContext,
+    *,
+    student_preflight: object,
+    teacher_mode: object,
+) -> ProfileReceipt:
     """Execute the current serial Phase-1 microbatch path in an isolated run."""
 
     tokenizer = _load_official_tokenizer(context.config)
@@ -1342,6 +1667,7 @@ def _execute_serial_baseline_profile(context: RunContext) -> ProfileReceipt:
     device = _require_cuda_device()
     student = _build_initialized_student(context.config, device)
     student.train()
+    compiled_student = compile_static_student(student, preflight=student_preflight)
     parameters = _trainable_parameters(student)
     optimizer = _build_optimizer(context.config, parameters)
     scheduler = TokenCosineScheduler(
@@ -1394,8 +1720,11 @@ def _execute_serial_baseline_profile(context: RunContext) -> ProfileReceipt:
             return active_profiler.record("teacher_artifact_load", None, operation)
 
         try:
+            if require_selected_teacher_mode(context.config) != teacher_mode:
+                raise RuntimeError("Phase 1 profile Teacher admission drift")
             with LingTeacher(
                 context.config,
+                mode=require_selected_teacher_mode(context.config),
                 artifact_wall_observer=observe_artifact_boundary,
             ) as teacher:
 
@@ -1461,25 +1790,12 @@ def _execute_serial_baseline_profile(context: RunContext) -> ProfileReceipt:
                         stream,
                         transfer_to_student,
                     )
-                    attention = PackedAttention(
-                        batch.cu_seqlens,
-                        batch.positions,
-                        batch.max_seqlen,
-                    )
-
                     def forward_and_loss() -> tuple[StudentForward, AlignmentReport]:
-                        output = student(
-                            batch.input_ids,
-                            attention,
-                            return_logits=False,
+                        output, report = _forward_static_student(
+                            compiled_student, batch, device_targets
                         )
                         if not isinstance(output, StudentForward):
                             raise TypeError("profile student must return StudentForward")
-                        report = alignment_loss(
-                            device_targets,
-                            output,
-                            batch.eligible_mask,
-                        )
                         if not isinstance(report, AlignmentReport):
                             raise TypeError("profile loss must return AlignmentReport")
                         return output, report
@@ -1596,6 +1912,8 @@ def run_phase1_profile(
             "Phase 1 profile context provenance drift: expected "
             f"{current_provenance.digest}, got {context.provenance.digest}"
         )
+    student_preflight = preflight_static_student_runtime()
+    teacher_mode = require_selected_teacher_mode(context.config)
     current_launch = capture_launch_invocation(
         launch.argv,
         executable=launch.executable,
@@ -1616,7 +1934,11 @@ def run_phase1_profile(
         context_digest=current_provenance.digest,
     )
     create_fresh_run_dir_exclusive(run_dir)
-    receipt = _execute_serial_baseline_profile(context)
+    receipt = _execute_serial_baseline_profile(
+        context,
+        student_preflight=student_preflight,
+        teacher_mode=teacher_mode,
+    )
     if not isinstance(receipt, ProfileReceipt):
         raise TypeError("Phase 1 profile executor returned an invalid receipt")
     final_launch = capture_launch_invocation(
@@ -1665,6 +1987,9 @@ def run_phase1(
             "Phase 1 context provenance drift: expected "
             f"{current_provenance.digest}, got {context.provenance.digest}"
         )
+    student_preflight = preflight_static_student_runtime()
+    teacher_mode = require_selected_teacher_mode(context.config)
+    require_three_gpu_production_admission(context.config)
     run_dir = Path(context.run_dir).absolute()
     rolling_checkpoint = run_dir / context.config.checkpoint.rolling_filename
     deferred_manifest = run_dir / DEFERRED_MANIFEST_NAME
@@ -1782,6 +2107,7 @@ def run_phase1(
     device = _require_cuda_device()
     student.to(device)
     student.train()
+    compiled_student = compile_static_student(student, preflight=student_preflight)
     parameters = _trainable_parameters(student)
     optimizer = _build_optimizer(context.config, parameters)
     if checkpoint is None:
@@ -1867,12 +2193,17 @@ def run_phase1(
         ),
     )
 
-    def publish(boundary: Boundary, teacher: LingTeacher) -> None:
+    def publish(boundary: Boundary, fleet: LingPinnedTeacherFleet) -> None:
         if accumulation.valid_positions != 0:
             raise RuntimeError("Phase 1 publication attempted with pending gradients")
         periodic.publish(
             boundary,
-            lambda ignored: _evaluate_live(student, eval_prompts, teacher),
+            lambda ignored: _evaluate_live_pinned(
+                student,
+                eval_prompts,
+                fleet,
+                tokenizer.bos_token_id,
+            ),
             pending_gradients=0,
             after_checkpoint=ensure_immutable_boundary,
         )
@@ -1902,13 +2233,29 @@ def run_phase1(
         return learning_rate, result.gradient_norm
 
     try:
-        with LingTeacher(context.config) as teacher:
+        if require_selected_teacher_mode(context.config) != teacher_mode:
+            raise RuntimeError("Phase 1 Teacher admission drift")
+        with _phase1_pinned_fleet_context(
+            _launch_phase1_pinned_fleet(
+                config_path=run_dir / "resolved_config.json",
+                run_dir=run_dir,
+                student_device=device,
+                provenance=context.provenance,
+                cursor=cursor,
+                dummy_token_id=tokenizer.bos_token_id,
+            )
+        ) as fleet:
             if resume is not None:
                 if checkpoint is None:
                     raise RuntimeError("Phase 1 resume checkpoint disappeared")
                 ensure_immutable_boundary(checkpoint)
                 periodic.reconcile_and_repair(
-                    lambda ignored: _evaluate_live(student, eval_prompts, teacher)
+                    lambda ignored: _evaluate_live_pinned(
+                        student,
+                        eval_prompts,
+                        fleet,
+                        tokenizer.bos_token_id,
+                    )
                 )
             while cursor.epoch_index < context.config.schedule.epochs:
                 epoch_index = cursor.epoch_index
@@ -1922,48 +2269,36 @@ def run_phase1(
                         dummy_id=tokenizer.bos_token_id,
                     )
                 )
-                while True:
-                    try:
-                        cpu_batch = next(batches)
-                    except StopIteration:
-                        break
-                    if pending_boundary is not None:
-                        publish(pending_boundary, teacher)
-                        pending_boundary = None
+                for (
+                    submitted,
+                    submitted_at,
+                    is_last_batch,
+                    is_window_last,
+                ) in _iter_pinned_phase1_batches(
+                    fleet,
+                    batches,
+                    dummy_token_id=tokenizer.bos_token_id,
+                ):
+                    consumed = fleet.consume_next(submitted.batch_id)
+                    teacher_seconds = time.perf_counter() - submitted_at
+                    if not math.isfinite(teacher_seconds) or teacher_seconds < 0:
+                        raise RuntimeError(
+                            "Phase 1 pinned Teacher elapsed time is invalid"
+                        )
+                    cpu_batch = consumed.cpu_batch
                     if cpu_batch.epoch_index != epoch_index:
                         raise RuntimeError("Phase 1 data iterator epoch drift")
-                    requests = logical_teacher_requests(cpu_batch)
-                    _cuda_synchronize(device)
-                    teacher_started = time.perf_counter()
-                    logical_targets = teacher.collect(requests)
-                    physical_targets = assemble_physical_targets(cpu_batch, logical_targets)
-                    device_targets = _targets_to_device(physical_targets, device)
-                    _cuda_synchronize(device)
-                    teacher_seconds = time.perf_counter() - teacher_started
-                    batch = cpu_batch.to(device)
-                    attention = PackedAttention(
-                        batch.cu_seqlens, batch.positions, batch.max_seqlen
+                    step = _run_pinned_training_step(
+                        fleet,
+                        consumed,
+                        compiled_student=compiled_student,
+                        device=device,
+                        accumulation=accumulation,
                     )
+                    batch = step.batch
+                    output = step.output
+                    report = step.report
                     try:
-                        forward_started = time.perf_counter()
-                        output = student(batch.input_ids, attention, return_logits=False)
-                        _cuda_synchronize(device)
-                        forward_seconds = time.perf_counter() - forward_started
-                        if not isinstance(output, StudentForward):
-                            raise TypeError("Phase 1 student must return StudentForward")
-                        backward_started = time.perf_counter()
-                        report = alignment_loss(
-                            device_targets, output, batch.eligible_mask
-                        )
-                        if not isinstance(report, AlignmentReport):
-                            raise TypeError("Phase 1 alignment loss must return AlignmentReport")
-                        accumulation.backward(
-                            report.total,
-                            valid_positions=batch.valid_count,
-                            eligible_tokens=batch.eligible_count,
-                        )
-                        _cuda_synchronize(device)
-                        backward_seconds = time.perf_counter() - backward_started
                         metrics: dict[str, object] = dict(report.metrics)
                         last_processed_row = cpu_batch.last_row
                         row_counts_by_epoch[epoch_index] += len(cpu_batch.spans)
@@ -1975,6 +2310,7 @@ def run_phase1(
                                 )
                         learning_rate = float(optimizer.param_groups[0]["lr"])
                         gradient_norm: float | None = None
+                        step_boundary: Boundary | None = None
                         before_step_tokens = cursor.global_eligible_tokens
                         if accumulation.ready:
                             learning_rate, gradient_norm = optimizer_step(
@@ -1982,7 +2318,7 @@ def run_phase1(
                             )
                             previous_milestone = _next_milestone(before_step_tokens)
                             if cursor.global_eligible_tokens >= previous_milestone:
-                                pending_boundary = Boundary(
+                                step_boundary = Boundary(
                                     "milestone",
                                     cursor.global_eligible_tokens,
                                     cursor.optimizer_steps,
@@ -1991,14 +2327,27 @@ def run_phase1(
                             cursor.global_eligible_tokens + accumulation.eligible_tokens
                         )
                         allocated, reserved = _cuda_memory(device)
+                        fifo_snapshot = fleet.pipeline.fifo.snapshot()
                         metrics.update(
                             {
                                 "optimization/learning_rate": learning_rate,
                                 "performance/teacher_target_seconds": teacher_seconds,
-                                "performance/student_forward_seconds": forward_seconds,
-                                "performance/loss_backward_seconds": backward_seconds,
+                                "performance/student_forward_seconds": step.forward_seconds,
+                                "performance/loss_backward_seconds": step.backward_seconds,
                                 "memory/allocated_bytes": allocated,
                                 "memory/reserved_bytes": reserved,
+                                "fifo/depth": fifo_snapshot.depth,
+                                "fifo/max_depth": fifo_snapshot.max_depth,
+                                "fifo/max_reorder_depth": fifo_snapshot.max_reorder_depth,
+                                "fifo/producer_0_reservations": (
+                                    fifo_snapshot.producer_reservations[0]
+                                ),
+                                "fifo/producer_1_reservations": (
+                                    fifo_snapshot.producer_reservations[1]
+                                ),
+                                "fifo/student_empty_waits": (
+                                    fifo_snapshot.student_empty_waits
+                                ),
                                 "progress/global_eligible_tokens": observed_tokens,
                                 "progress/phase_eligible_tokens": observed_tokens,
                                 "progress/optimizer_steps": cursor.optimizer_steps,
@@ -2013,14 +2362,19 @@ def run_phase1(
                             elapsed_seconds=elapsed_seconds(),
                             metrics=metrics,
                         )
+                        if step_boundary is not None:
+                            pending_boundary = step_boundary
+                        if (
+                            is_window_last
+                            and not is_last_batch
+                            and pending_boundary is not None
+                        ):
+                            publish(pending_boundary, fleet)
+                            pending_boundary = None
                     finally:
-                        del device_targets
-                        del physical_targets
-                        del logical_targets
-                        if "report" in locals():
-                            del report
-                        if "output" in locals():
-                            del output
+                        del report
+                        del output
+                        del step
                         del batch
 
                 verify_persisted_census(
@@ -2058,7 +2412,7 @@ def run_phase1(
                     else coalesce_boundaries((pending_boundary, eof_boundary))
                 )
                 pending_boundary = None
-                publish(boundary, teacher)
+                publish(boundary, fleet)
                 verify_deferred_manifest(deferred_manifest, context.provenance)
     finally:
         periodic_writer = periodic.tensorboard_writer

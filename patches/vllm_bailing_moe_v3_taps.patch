@@ -1,13 +1,265 @@
+diff --git a/vllm/compilation/compiler_interface.py b/vllm/compilation/compiler_interface.py
+index 742ec55e6..9c4569752 100644
+--- a/vllm/compilation/compiler_interface.py
++++ b/vllm/compilation/compiler_interface.py
+@@ -754,8 +754,11 @@ def set_inductor_config(config: dict[str, Any], compile_range: Range) -> None:
+     if compile_range.is_single_size():
+         # for a specific batch size, tuning triton kernel parameters
+         # can be beneficial
+-        config["max_autotune"] = envs.VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE
+-        config["coordinate_descent_tuning"] = (
++        config.setdefault(
++            "max_autotune", envs.VLLM_ENABLE_INDUCTOR_MAX_AUTOTUNE
++        )
++        config.setdefault(
++            "coordinate_descent_tuning",
+             envs.VLLM_ENABLE_INDUCTOR_COORDINATE_DESCENT_TUNING
+         )
+ 
+diff --git a/vllm/compilation/decorators.py b/vllm/compilation/decorators.py
+index ad710a6fe..4596c6e85 100644
+--- a/vllm/compilation/decorators.py
++++ b/vllm/compilation/decorators.py
+@@ -294,19 +294,32 @@ def _try_load_aot_compiled_fn(
+         with monitor_torch_compile(model.vllm_config, is_encoder=model._is_encoder):
+             with (
+                 set_current_vllm_config(model.vllm_config),
++                maybe_use_ling_aot_partition_wrapper_during_load(
++                    model.vllm_config
++                ) as ling_partition_load,
+                 open(aot_compilation_path, "rb") as f,
+             ):
+                 loaded_fn = torch.compiler.load_compiled_function(
+                     f, f_globals=model.forward.__globals__
+                 )
+-            _verify_source_unchanged(loaded_fn.source_info(), model.vllm_config)
+-            ds_config = model.compilation_config.dynamic_shapes_config
+-            if not ds_config.evaluate_guards:
+-                loaded_fn.disable_guard_check()
+-            # Eagerly load compiled artifacts now that traced_files
+-            # is populated by _verify_source_unchanged.
+-            with maybe_use_cudagraph_partition_wrapper(model.vllm_config):
+-                loaded_fn._artifacts.compiled_fn.finalize_loading(model.vllm_config)
++                _verify_source_unchanged(loaded_fn.source_info(), model.vllm_config)
++                ds_config = model.compilation_config.dynamic_shapes_config
++                if not ds_config.evaluate_guards:
++                    loaded_fn.disable_guard_check()
++                # Exact Ling PIECEWISE must keep the same partition-wrapper
++                # registration alive while Torch reconstructs the compiled
++                # partitions and while their artifacts finish loading.
++                if ling_partition_load:
++                    loaded_fn._artifacts.compiled_fn.finalize_loading(
++                        model.vllm_config
++                    )
++            if not ling_partition_load:
++                # Preserve the existing finalize-only behavior for every
++                # ordinary model and for Ling COMPILE_ONLY.
++                with maybe_use_cudagraph_partition_wrapper(model.vllm_config):
++                    loaded_fn._artifacts.compiled_fn.finalize_loading(
++                        model.vllm_config
++                    )
+             compilation_counter.num_aot_artifacts_loaded += 1
+             logger.info(
+                 "Directly load AOT compilation from path %s", aot_compilation_path
+@@ -721,6 +734,70 @@ def _support_torch_compile(
+     return cls
+ 
+ 
++@contextlib.contextmanager
++def maybe_use_ling_aot_partition_wrapper_during_load(
++    vllm_config: VllmConfig,
++) -> Generator[bool, None, None]:
++    """Keep exact Ling PIECEWISE partition hooks live across AOT loading."""
++    from vllm.config import CUDAGraphMode
++
++    worker_extension = vllm_config.parallel_config.worker_extension_cls
++    if worker_extension != (
++        "benchmark_ling_teacher_prefill.LingTeacherWorkerExtension"
++    ):
++        yield False
++        return
++
++    compilation_config = vllm_config.compilation_config
++    if compilation_config.mode != CompilationMode.VLLM_COMPILE:
++        yield False
++        return
++    if compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
++        # Ling COMPILE_ONLY deliberately keeps the predecessor lifecycle.
++        yield False
++        return
++    if compilation_config.cudagraph_mode != CUDAGraphMode.PIECEWISE:
++        raise RuntimeError(
++            "Ling exact-static AOT partition-load cudagraph mode drift: "
++            f"{compilation_config.cudagraph_mode!r}"
++        )
++
++    exact_contract = {
++        "extract_hidden_states": (
++            vllm_config.speculative_config is not None
++            and vllm_config.speculative_config.uses_extract_hidden_states()
++        ),
++        "max_num_batched_tokens": (
++            vllm_config.scheduler_config.max_num_batched_tokens == 8_192
++        ),
++        "max_model_len": (
++            vllm_config.model_config is not None
++            and vllm_config.model_config.max_model_len == 8_193
++        ),
++        "compile_sizes": compilation_config.compile_sizes == [8_192],
++        "cudagraph_capture_sizes": (
++            compilation_config.cudagraph_capture_sizes == [8_192]
++        ),
++        "cudagraph_copy_inputs": (
++            compilation_config.cudagraph_copy_inputs is True
++        ),
++        "use_inductor_graph_partition": (
++            compilation_config.use_inductor_graph_partition is True
++        ),
++        "splitting_ops": compilation_config.splitting_ops
++        == ["vllm::unified_mla_attention_with_output"],
++    }
++    failed = [name for name, valid in exact_contract.items() if not valid]
++    if failed:
++        raise RuntimeError(
++            "Ling exact-static AOT partition-load contract drift: "
++            + ", ".join(failed)
++        )
++
++    with maybe_use_cudagraph_partition_wrapper(vllm_config):
++        yield True
++
++
+ @contextlib.contextmanager
+ def maybe_use_cudagraph_partition_wrapper(
+     vllm_config: VllmConfig,
+@@ -771,10 +848,11 @@ def maybe_use_cudagraph_partition_wrapper(
+             customized_cudagraph_wrapper
+         )
+ 
+-    yield
+-
+-    if (
+-        compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
+-        and compilation_config.use_inductor_graph_partition
+-    ):
+-        torch._inductor.utils.set_customized_partition_wrappers(None)
++    try:
++        yield
++    finally:
++        if (
++            compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
++            and compilation_config.use_inductor_graph_partition
++        ):
++            torch._inductor.utils.set_customized_partition_wrappers(None)
+diff --git a/vllm/config/scheduler.py b/vllm/config/scheduler.py
+index 1b82b2c51..17f2b1284 100644
+--- a/vllm/config/scheduler.py
++++ b/vllm/config/scheduler.py
+@@ -39,6 +39,10 @@ class SchedulerConfig:
+     disable chunked prefill and prefix caching for encoder-decoder models.
+     """
+ 
++    ling_allow_one_token_generation: InitVar[bool] = False
++    """Allow the dedicated Ling extraction engine to reserve one generated
++    token beyond its static per-iteration prefill budget."""
++
+     DEFAULT_MAX_NUM_BATCHED_TOKENS: ClassVar[int] = 2048
+     DEFAULT_MAX_NUM_BATCHED_TOKENS_FOR_BATCHED_DP: ClassVar[int] = 256
+     DEFAULT_MAX_NUM_SEQS: ClassVar[int] = 128
+@@ -224,7 +228,12 @@ class SchedulerConfig:
+         """Skip validation if the value is `None` when initialisation is delayed."""
+         return None if value is None else handler(value)
+ 
+-    def __post_init__(self, max_model_len: int, is_encoder_decoder: bool) -> None:
++    def __post_init__(
++        self,
++        max_model_len: int,
++        is_encoder_decoder: bool,
++        ling_allow_one_token_generation: bool,
++    ) -> None:
+         if is_encoder_decoder:
+             # Chunked prefill should be disabled for encoder-decoder models.
+             self.disable_chunked_mm_input = True
+@@ -244,12 +253,24 @@ class SchedulerConfig:
+                 self.max_num_batched_tokens,
+             )
+ 
+-        self.verify_max_model_len(max_model_len)
++        self.verify_max_model_len(
++            max_model_len,
++            ling_allow_one_token_generation=ling_allow_one_token_generation,
++        )
+ 
+-    def verify_max_model_len(self, max_model_len: int) -> Self:
++    def verify_max_model_len(
++        self,
++        max_model_len: int,
++        *,
++        ling_allow_one_token_generation: bool = False,
++    ) -> Self:
+         if (
+             self.max_num_batched_tokens < max_model_len
+             and not self.enable_chunked_prefill
++            and not (
++                ling_allow_one_token_generation
++                and self.max_num_batched_tokens + 1 == max_model_len
++            )
+         ):
+             raise ValueError(
+                 f"max_num_batched_tokens ({self.max_num_batched_tokens}) is "
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 454514f0f..e4979532f 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -2110,6 +2110,33 @@ class VllmConfig:
+                 assert x > 0, f"Invalid compile range endpoint: {x}"
+                 if compile_range_end is not None and x < compile_range_end and x > 1:
+                     computed_compile_ranges_endpoints.append(x)
++        ling_exact_static_teacher = (
++            compilation_config.mode == CompilationMode.VLLM_COMPILE
++            and self.parallel_config.worker_extension_cls
++            == "benchmark_ling_teacher_prefill.LingTeacherWorkerExtension"
++            and self.speculative_config is not None
++            and self.speculative_config.uses_extract_hidden_states()
++            and self.scheduler_config.max_num_batched_tokens == 8_192
++            and self.model_config is not None
++            and self.model_config.max_model_len == 8_193
++        )
++        if ling_exact_static_teacher:
++            if compilation_config.compile_sizes != [8_192]:
++                raise RuntimeError(
++                    "Ling teacher requires exactly one 8192-token static "
++                    "compile size, got "
++                    f"{compilation_config.compile_sizes!r}"
++                )
++            resolved_endpoints = sorted(set(computed_compile_ranges_endpoints))
++            if resolved_endpoints != [8_192]:
++                raise RuntimeError(
++                    "Ling teacher static compilation produced unexpected generic "
++                    f"range endpoints: {resolved_endpoints!r}"
++                )
++            # The sole [1, 8192] range is completely covered by the required
++            # exact 8192 specialization. Keeping it would compile a second,
++            # generic artifact that this fail-closed teacher gate forbids.
++            computed_compile_ranges_endpoints.clear()
+         compilation_config.compile_ranges_endpoints = sorted(
+             computed_compile_ranges_endpoints
+         )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py
-index 299ff037a..2746b83cf 100644
+index 299ff037a..a63c5981d 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py
-@@ -2,10 +2,12 @@
+@@ -1,16 +1,22 @@
+ # SPDX-License-Identifier: Apache-2.0
  # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
  import fcntl
++import hashlib
++import json
++import math
  import os
 +import shutil
 +import stat
++import time
  from concurrent.futures import Future, ThreadPoolExecutor
  from dataclasses import dataclass, field
 -from functools import partial
@@ -16,12 +268,120 @@ index 299ff037a..2746b83cf 100644
  from typing import TYPE_CHECKING, Any
  
  import torch
-@@ -31,6 +33,61 @@ if TYPE_CHECKING:
+ from packaging.version import Version
+-from safetensors.torch import load_file, save_file
++from safetensors.torch import load_file
+ 
+ from vllm.config import VllmConfig, get_layers_from_vllm_config
+ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+@@ -31,6 +37,301 @@ if TYPE_CHECKING:
  
  logger = init_logger(__name__)
  
 +LING_STORAGE_PATH = "/dev/shm/ling-router-teacher"
 +LING_MIN_FREE_BYTES = 2 * 312 * 1024 * 1024
++
++
++def _tensor_content_attestation(
++    tensors: dict[str, torch.Tensor],
++) -> dict[str, dict[str, object]]:
++    if set(tensors) != {"hidden_states", "token_ids"}:
++        raise RuntimeError("Ling hidden-state artifact tensor schema drift")
++    expected_dtypes = {
++        "hidden_states": torch.bfloat16,
++        "token_ids": torch.int64,
++    }
++    result: dict[str, dict[str, object]] = {}
++    for name in sorted(tensors):
++        tensor = tensors[name]
++        if (
++            not isinstance(tensor, torch.Tensor)
++            or tensor.device.type != "cpu"
++            or tensor.dtype is not expected_dtypes[name]
++            or not tensor.is_contiguous()
++            or tensor.storage_offset() != 0
++            or tensor.numel() <= 0
++        ):
++            raise RuntimeError(
++                f"Ling hidden-state artifact tensor contract drift: {name}"
++            )
++        view = memoryview(tensor.view(torch.uint8).reshape(-1).numpy())
++        result[name] = {
++            "shape": list(tensor.shape),
++            "dtype": str(tensor.dtype),
++            "stride": list(tensor.stride()),
++            "storage_offset": tensor.storage_offset(),
++            "nbytes": len(view),
++            "sha256": hashlib.sha256(view).hexdigest(),
++        }
++    return result
++
++
++def _validate_artifact_attestation(
++    attestation: object,
++    *,
++    expected_filename: str,
++) -> dict[str, object]:
++    if not isinstance(attestation, dict) or set(attestation) != {
++        "filename",
++        "dtoh_wall_seconds",
++        "content_digest_wall_seconds",
++        "publish_wall_seconds",
++        "tensors",
++    }:
++        raise RuntimeError("Ling artifact attestation schema drift")
++    if attestation["filename"] != expected_filename:
++        raise RuntimeError("Ling artifact attestation filename drift")
++    for name in (
++        "dtoh_wall_seconds",
++        "content_digest_wall_seconds",
++        "publish_wall_seconds",
++    ):
++        value = attestation[name]
++        if (
++            not isinstance(value, (int, float))
++            or isinstance(value, bool)
++            or not math.isfinite(float(value))
++            or value <= 0
++        ):
++            raise RuntimeError(f"Ling artifact attestation {name} drift")
++    tensors = attestation["tensors"]
++    if not isinstance(tensors, dict) or set(tensors) != {
++        "hidden_states",
++        "token_ids",
++    }:
++        raise RuntimeError("Ling artifact attestation tensor schema drift")
++    expected_dtypes = {
++        "hidden_states": "torch.bfloat16",
++        "token_ids": "torch.int64",
++    }
++    for name, tensor in tensors.items():
++        if (
++            not isinstance(tensor, dict)
++            or set(tensor) != {
++                "shape",
++                "dtype",
++                "stride",
++                "storage_offset",
++                "nbytes",
++                "sha256",
++            }
++            or tensor["dtype"] != expected_dtypes[name]
++            or not isinstance(tensor["shape"], list)
++            or not tensor["shape"]
++            or any(type(value) is not int or value <= 0 for value in tensor["shape"])
++            or not isinstance(tensor["stride"], list)
++            or len(tensor["stride"]) != len(tensor["shape"])
++            or any(type(value) is not int or value <= 0 for value in tensor["stride"])
++            or tensor["storage_offset"] != 0
++            or type(tensor["nbytes"]) is not int
++            or tensor["nbytes"] <= 0
++            or not isinstance(tensor["sha256"], str)
++            or len(tensor["sha256"]) != 64
++            or any(char not in "0123456789abcdef" for char in tensor["sha256"])
++        ):
++            raise RuntimeError(f"Ling artifact attestation tensor drift: {name}")
++    return attestation
 +
 +
 +def _validate_ling_storage_path(storage_path: object) -> str:
@@ -42,6 +402,13 @@ index 299ff037a..2746b83cf 100644
 +            "Ling hidden-state storage must be an existing non-symlink "
 +            f"directory: {LING_STORAGE_PATH}"
 +        )
++    if (
++        path_stat.st_uid != os.geteuid()
++        or stat.S_IMODE(path_stat.st_mode) != 0o700
++    ):
++        raise RuntimeError(
++            "Ling hidden-state storage must be one owner-private 0700 directory"
++        )
 +    free_bytes = shutil.disk_usage(LING_STORAGE_PATH).free
 +    if free_bytes < LING_MIN_FREE_BYTES:
 +        raise RuntimeError(
@@ -49,6 +416,137 @@ index 299ff037a..2746b83cf 100644
 +            f"at least {LING_MIN_FREE_BYTES} bytes, got {free_bytes}"
 +        )
 +    return LING_STORAGE_PATH
++
++
++def _open_ling_storage_directory() -> int:
++    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY
++    if not hasattr(os, "O_NOFOLLOW"):
++        raise RuntimeError("Ling hidden-state storage requires O_NOFOLLOW")
++    try:
++        descriptor = os.open(LING_STORAGE_PATH, flags | os.O_NOFOLLOW)
++    except OSError as exc:
++        raise RuntimeError("failed to securely open Ling hidden-state storage") from exc
++    metadata = os.fstat(descriptor)
++    if (
++        not stat.S_ISDIR(metadata.st_mode)
++        or metadata.st_uid != os.geteuid()
++        or stat.S_IMODE(metadata.st_mode) != 0o700
++    ):
++        os.close(descriptor)
++        raise RuntimeError(
++            "Ling hidden-state storage must be one owner-private 0700 directory"
++        )
++    return descriptor
++
++
++def _writev_all(descriptor: int, buffers: list[memoryview]) -> None:
++    pending = [buffer for buffer in buffers if len(buffer)]
++    while pending:
++        written = os.writev(descriptor, pending)
++        if written <= 0:
++            raise RuntimeError("Ling hidden-state artifact write made no progress")
++        while pending and written >= len(pending[0]):
++            written -= len(pending.pop(0))
++        if written:
++            pending[0] = pending[0][written:]
++
++
++def _write_safetensors_to_fd(
++    descriptor: int,
++    tensors: dict[str, torch.Tensor],
++) -> None:
++    if set(tensors) != {"hidden_states", "token_ids"}:
++        raise RuntimeError("Ling hidden-state artifact tensor schema drift")
++    dtype_names = {
++        torch.bfloat16: "BF16",
++        torch.int64: "I64",
++    }
++    header: dict[str, dict[str, object]] = {}
++    views: list[memoryview] = []
++    offset = 0
++    for name in sorted(tensors):
++        tensor = tensors[name]
++        if (
++            not isinstance(tensor, torch.Tensor)
++            or tensor.device.type != "cpu"
++            or not tensor.is_contiguous()
++            or tensor.dtype not in dtype_names
++            or tensor.numel() <= 0
++        ):
++            raise RuntimeError(
++                f"Ling hidden-state artifact tensor contract drift: {name}"
++            )
++        view = memoryview(tensor.view(torch.uint8).reshape(-1).numpy())
++        end = offset + len(view)
++        header[name] = {
++            "dtype": dtype_names[tensor.dtype],
++            "shape": list(tensor.shape),
++            "data_offsets": [offset, end],
++        }
++        views.append(view)
++        offset = end
++    encoded = json.dumps(
++        header,
++        sort_keys=True,
++        separators=(",", ":"),
++    ).encode("utf-8")
++    padding = (-len(encoded)) % 8
++    encoded += b" " * padding
++    prefix = len(encoded).to_bytes(8, byteorder="little", signed=False) + encoded
++    _writev_all(descriptor, [memoryview(prefix), *views])
++
++
++def _publish_safetensors_exclusive(
++    tensors: dict[str, torch.Tensor],
++    filename: str,
++) -> None:
++    path = Path(filename)
++    if path.parent != Path(LING_STORAGE_PATH) or path.name in {"", ".", ".."}:
++        raise RuntimeError(f"Ling hidden-state output escaped storage: {filename}")
++    directory_descriptor = _open_ling_storage_directory()
++    artifact_descriptor: int | None = None
++    artifact_identity: tuple[int, int] | None = None
++    try:
++        artifact_descriptor = os.open(
++            path.name,
++            os.O_WRONLY
++            | os.O_CREAT
++            | os.O_EXCL
++            | os.O_CLOEXEC
++            | os.O_NOFOLLOW,
++            0o600,
++            dir_fd=directory_descriptor,
++        )
++        metadata = os.fstat(artifact_descriptor)
++        if (
++            not stat.S_ISREG(metadata.st_mode)
++            or metadata.st_uid != os.geteuid()
++            or stat.S_IMODE(metadata.st_mode) != 0o600
++            or metadata.st_nlink != 1
++        ):
++            raise RuntimeError("Ling hidden-state artifact inode is unsafe")
++        artifact_identity = metadata.st_dev, metadata.st_ino
++        _write_safetensors_to_fd(artifact_descriptor, tensors)
++        os.fsync(artifact_descriptor)
++        os.fsync(directory_descriptor)
++    except BaseException:
++        if artifact_descriptor is not None and artifact_identity is not None:
++            try:
++                current = os.stat(
++                    path.name,
++                    dir_fd=directory_descriptor,
++                    follow_symlinks=False,
++                )
++                if (current.st_dev, current.st_ino) == artifact_identity:
++                    os.unlink(path.name, dir_fd=directory_descriptor)
++                    os.fsync(directory_descriptor)
++            except FileNotFoundError:
++                pass
++        raise
++    finally:
++        if artifact_descriptor is not None:
++            os.close(artifact_descriptor)
++        os.close(directory_descriptor)
 +
 +
 +def _require_ling_tp_rank_zero(tp_rank: int) -> None:
@@ -78,7 +576,7 @@ index 299ff037a..2746b83cf 100644
  
  def extract_from_kv_cache(
      kv_cache: torch.Tensor,
-@@ -169,8 +226,10 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -169,8 +470,10 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
          self._block_size = self._get_cache_block_size(
              vllm_config, kv_cache_config, self._cache_kv_group_id
          )
@@ -91,7 +589,7 @@ index 299ff037a..2746b83cf 100644
          )
          self.cache_layers: list[str] = []  # set by self.register_kv_caches
          logger.info(self._kv_transfer_config)
-@@ -203,6 +262,22 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -203,6 +506,22 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
          # Set in register_kv_caches (after distributed init).
          self._is_tp_rank_zero: bool = True
  
@@ -114,7 +612,7 @@ index 299ff037a..2746b83cf 100644
          # Async write infrastructure (worker-side).
          # Dedicated CUDA stream for DtoH copies so they don't block
          # the default stream (model forward). Thread pool for disk writes.
-@@ -213,21 +288,6 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -213,21 +532,6 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
              ),
              thread_name_prefix="vllm-hs-save",
          )
@@ -136,7 +634,7 @@ index 299ff037a..2746b83cf 100644
          # req_id → open fd on the .lock file with LOCK_EX held.
          # Pre-created in wait_for_save when a request first arrives,
          # consumed by _submit_async_write which passes the fd to the
-@@ -235,6 +295,8 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -235,6 +539,8 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
          self._lock_fds: dict[str, int] = {}
          # req_id → in-flight disk-write Future for that req_id.
          self._req_futures: dict[str, Future] = {}
@@ -145,17 +643,24 @@ index 299ff037a..2746b83cf 100644
          # req_id → CUDA event marking completion of the DtoH copy. Once
          # this event is complete the request is considered "done sending"
          # by get_finished; clients block on the per-file flock to wait for
-@@ -276,23 +338,17 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -243,6 +549,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+         # req_ids reported as finished-generating by the scheduler,
+         # accumulated across get_finished calls.
+         self._accumulated_finished_req_ids: set[str] = set()
++        self._completed_artifact_attestations: list[dict[str, object]] = []
+ 
+     def _get_copy_stream(self) -> torch.cuda.Stream:
+         """Lazily create the copy stream (CUDA must be initialized)."""
+@@ -276,23 +583,41 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
          for req_id, filename in metadata.new_req_filenames.items():
              if req_id in self._lock_fds:
                  continue
-+            _validate_ling_output_filename(req_id, filename)
-             lock_path = filename + ".lock"
+-            lock_path = filename + ".lock"
 -            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
-             lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
-             fcntl.flock(lock_fd, fcntl.LOCK_EX)
-             self._lock_fds[req_id] = lock_fd
- 
+-            lock_fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+-            self._lock_fds[req_id] = lock_fd
+-
 -    def _on_write_done(self, req_id: str, future: Future) -> None:
 -        """Surface any exception from the disk-write thread and drop the
 -        completed future from the in-flight tracking dict."""
@@ -163,7 +668,36 @@ index 299ff037a..2746b83cf 100644
 -        exc = future.exception()
 -        if exc is not None:
 -            logger.error("Hidden-states write failed for req_id=%s: %r", req_id, exc)
--
++            _validate_ling_output_filename(req_id, filename)
++            path = Path(filename)
++            directory_descriptor = _open_ling_storage_directory()
++            try:
++                lock_fd = os.open(
++                    path.name + ".lock",
++                    os.O_CREAT
++                    | os.O_EXCL
++                    | os.O_WRONLY
++                    | os.O_CLOEXEC
++                    | os.O_NOFOLLOW,
++                    0o600,
++                    dir_fd=directory_descriptor,
++                )
++                metadata = os.fstat(lock_fd)
++                if (
++                    not stat.S_ISREG(metadata.st_mode)
++                    or metadata.st_uid != os.geteuid()
++                    or stat.S_IMODE(metadata.st_mode) != 0o600
++                    or metadata.st_nlink != 1
++                ):
++                    os.close(lock_fd)
++                    raise RuntimeError("Ling hidden-state lock inode is unsafe")
++                fcntl.flock(lock_fd, fcntl.LOCK_EX)
++                os.fsync(lock_fd)
++                os.fsync(directory_descriptor)
++                self._lock_fds[req_id] = lock_fd
++            finally:
++                os.close(directory_descriptor)
+ 
      def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
          # Delay tp rank0 initialization until after distributed init
 -        self._is_tp_rank_zero = get_tensor_model_parallel_rank() == 0
@@ -173,7 +707,52 @@ index 299ff037a..2746b83cf 100644
  
          from vllm.model_executor.models.extract_hidden_states import (
              CacheOnlyAttentionLayer,
-@@ -357,8 +413,10 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -323,7 +648,7 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+         event: torch.cuda.Event,
+         filename: str,
+         lock_fd: int | None,
+-    ) -> None:
++    ) -> dict[str, object]:
+         """Thread worker: wait for async DtoH copy, write to disk, release lock.
+ 
+         ``lock_fd`` is an open file descriptor on the companion ``.lock``
+@@ -331,8 +656,34 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+         which unblocks any client sleeping on ``LOCK_SH``.
+         """
+         try:
++            dtoh_started = time.perf_counter()
+             event.synchronize()
+-            save_file(tensors, filename)
++            dtoh_seconds = time.perf_counter() - dtoh_started
++            digest_started = time.perf_counter()
++            content_attestation = _tensor_content_attestation(tensors)
++            content_digest_seconds = time.perf_counter() - digest_started
++            publish_started = time.perf_counter()
++            _publish_safetensors_exclusive(tensors, filename)
++            publish_seconds = time.perf_counter() - publish_started
++            if (
++                not math.isfinite(dtoh_seconds)
++                or dtoh_seconds <= 0
++                or not math.isfinite(publish_seconds)
++                or publish_seconds <= 0
++            ):
++                raise RuntimeError(
++                    "Ling hidden-state DtoH/publish duration is invalid"
++                )
++            return _validate_artifact_attestation(
++                {
++                    "filename": filename,
++                    "dtoh_wall_seconds": dtoh_seconds,
++                    "content_digest_wall_seconds": content_digest_seconds,
++                    "publish_wall_seconds": publish_seconds,
++                    "tensors": content_attestation,
++                },
++                expected_filename=filename,
++            )
+         finally:
+             if lock_fd is not None:
+                 os.close(lock_fd)  # releases LOCK_EX
+@@ -357,8 +708,10 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
          Called from get_finished for each request that has finished generating.
          """
          if not self._is_tp_rank_zero:
@@ -186,7 +765,7 @@ index 299ff037a..2746b83cf 100644
  
          # Compute slot mapping from block_ids
          block_ids_t = torch.tensor(pending.block_ids, dtype=torch.long)
-@@ -410,25 +468,26 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -410,25 +763,26 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
  
          # Submit to thread pool for disk write.
          prior = self._req_futures.get(pending.req_id)
@@ -224,7 +803,7 @@ index 299ff037a..2746b83cf 100644
  
      # ==============================
      # Scheduler-side methods
-@@ -493,15 +552,12 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -493,15 +847,12 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                  else None
              ) or {}
              custom_path = kv_params.get("hidden_states_path")
@@ -245,7 +824,7 @@ index 299ff037a..2746b83cf 100644
              self._request_filenames[new_req.req_id] = filename
              meta.new_req_filenames[new_req.req_id] = filename
  
-@@ -546,15 +602,14 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -546,15 +897,14 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
      def get_finished(
          self, finished_req_ids: set[str]
      ) -> tuple[set[str] | None, set[str] | None]:
@@ -264,7 +843,7 @@ index 299ff037a..2746b83cf 100644
          """
          # Extract and submit async writes for newly finished requests
          if self.has_connector_metadata():
-@@ -563,21 +618,45 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -563,24 +913,79 @@ class ExampleHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
                  for pending in connector_metadata.pending_saves:
                      self._submit_async_write(pending)
  
@@ -302,11 +881,16 @@ index 299ff037a..2746b83cf 100644
 +            if not event.query() or not future.done():
 +                continue
 +            try:
-+                future.result()
++                artifact_attestation = future.result()
 +            except Exception as exc:
 +                raise RuntimeError(
 +                    f"Hidden-state write failed for request {req_id}: {filename}"
 +                ) from exc
++            artifact_attestation = _validate_artifact_attestation(
++                artifact_attestation,
++                expected_filename=filename,
++            )
++            self._completed_artifact_attestations.append(artifact_attestation)
 +            if req_id in self._lock_fds:
 +                raise RuntimeError(
 +                    f"Request {req_id} retained an exclusive lock after "
@@ -320,11 +904,74 @@ index 299ff037a..2746b83cf 100644
  
          return done_sending or None, None
  
++    def consume_ling_artifact_attestations(
++        self,
++        *,
++        expected_count: int,
++    ) -> tuple[dict[str, object], ...]:
++        if type(expected_count) is not int or expected_count <= 0:
++            raise RuntimeError("Ling artifact attestation expected count is invalid")
++        attestations = self._completed_artifact_attestations
++        if not isinstance(attestations, list) or len(attestations) != expected_count:
++            raise RuntimeError(
++                f"Ling service must publish exactly {expected_count} artifacts"
++            )
++        result = tuple(
++            _validate_artifact_attestation(
++                attestation,
++                expected_filename=str(attestation.get("filename", ""))
++                if isinstance(attestation, dict)
++                else "",
++            )
++            for attestation in attestations
++        )
++        if len({str(item["filename"]) for item in result}) != expected_count:
++            raise RuntimeError("Ling artifact attestation filenames are not unique")
++        attestations.clear()
++        return result
++
+     def request_finished_all_groups(
+         self,
+         request: "Request",
+diff --git a/vllm/engine/arg_utils.py b/vllm/engine/arg_utils.py
+index f84e3c355..3f5726abe 100644
+--- a/vllm/engine/arg_utils.py
++++ b/vllm/engine/arg_utils.py
+@@ -2315,6 +2315,14 @@ class EngineArgs:
+             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
+             async_scheduling=self.async_scheduling,
+             stream_interval=self.stream_interval,
++            ling_allow_one_token_generation=(
++                self.worker_extension_cls
++                == "benchmark_ling_teacher_prefill.LingTeacherWorkerExtension"
++                and speculative_config is not None
++                and speculative_config.uses_extract_hidden_states()
++                and self.max_num_batched_tokens == 8_192
++                and model_config.max_model_len == 8_193
++            ),
+         )
+ 
+         if not model_config.is_multimodal_model and self.default_mm_loras:
 diff --git a/vllm/model_executor/models/bailing_moe_v3.py b/vllm/model_executor/models/bailing_moe_v3.py
-index a2b105572..8451b0811 100644
+index a2b105572..c6d926ecf 100644
 --- a/vllm/model_executor/models/bailing_moe_v3.py
 +++ b/vllm/model_executor/models/bailing_moe_v3.py
-@@ -82,7 +82,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
+@@ -16,6 +16,8 @@ from typing import TypeGuard
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
++import triton
++import triton.language as tl
+ from einops import rearrange
+ from transformers.configuration_utils import PretrainedConfig
+ 
+@@ -77,12 +79,13 @@ from vllm.third_party.flash_linear_attention.ops.kda import (
+     fused_kda_gate,
+     fused_recurrent_kda,
+     fused_recurrent_kda_fwd,
++    rms_norm_gated,
+ )
+ from vllm.utils.torch_utils import direct_register_custom_op
  from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
  from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
  
@@ -333,7 +980,7 @@ index a2b105572..8451b0811 100644
  from .utils import (
      PPMissingLayer,
      WeightsMapper,
-@@ -92,6 +92,59 @@ from .utils import (
+@@ -92,6 +95,23 @@ from .utils import (
  )
  
  
@@ -354,46 +1001,517 @@ index a2b105572..8451b0811 100644
 +)
 +
 +
-+def _validate_ling_aux_hidden_states(
-+    aux_hidden_states: list[torch.Tensor],
-+    positions: torch.Tensor,
-+    hidden_size: int,
-+) -> None:
-+    if len(aux_hidden_states) != len(LING_AUX_HIDDEN_STATE_LAYERS):
-+        raise RuntimeError(
-+            "Ling auxiliary hidden-state count drift: expected "
-+            f"{len(LING_AUX_HIDDEN_STATE_LAYERS)}, got {len(aux_hidden_states)}"
-+        )
-+
-+    expected_shape = (positions.shape[0], hidden_size)
-+    storage_pointers: set[int] = set()
-+    for slot, hidden_state in zip(
-+        LING_AUX_HIDDEN_STATE_LAYERS, aux_hidden_states, strict=True
-+    ):
-+        if hidden_state.dtype is not torch.bfloat16:
-+            raise RuntimeError(
-+                f"Ling auxiliary hidden state {slot} dtype drift: expected "
-+                f"torch.bfloat16, got {hidden_state.dtype}"
-+            )
-+        if tuple(hidden_state.shape) != expected_shape:
-+            raise RuntimeError(
-+                f"Ling auxiliary hidden state {slot} shape drift: expected "
-+                f"{expected_shape}, got {tuple(hidden_state.shape)}"
-+            )
-+        if not bool(torch.isfinite(hidden_state).all()):
-+            raise RuntimeError(f"Ling auxiliary hidden state {slot} is non-finite")
-+        storage_pointer = hidden_state.untyped_storage().data_ptr()
-+        if storage_pointer in storage_pointers:
-+            raise RuntimeError(
-+                f"Ling auxiliary hidden state {slot} aliases another slot"
-+            )
-+        storage_pointers.add(storage_pointer)
-+
-+
  def bailing_v3_kda_attention(
      q_proj_states: torch.Tensor,
      k_proj_states: torch.Tensor,
-@@ -1215,6 +1268,7 @@ class BailingMoeV3DecoderLayer(nn.Module):
+@@ -114,6 +134,63 @@ def bailing_v3_kda_attention(
+     )
+ 
+ 
++def _record_ling_kda_cudagraph_capture(
++    layer: object,
++    attn_metadata_map: object,
++) -> None:
++    if not torch.cuda.is_current_stream_capturing():
++        return
++    if attn_metadata_map is None:
++        raise RuntimeError(
++            "Ling KDA CUDA Graph capture received attn_metadata=None; "
++            "capturing the early-return path is forbidden"
++        )
++    if not isinstance(attn_metadata_map, dict):
++        raise RuntimeError(
++            "Ling KDA CUDA Graph capture requires dictionary attention metadata"
++        )
++    count = getattr(layer, "_ling_cudagraph_capture_calls", None)
++    if type(count) is not int or count < 0:
++        raise RuntimeError("Ling KDA CUDA Graph capture counter drift")
++    layer._ling_cudagraph_capture_calls = count + 1
++
++
++def _bailing_v3_prefill_zero_indices(
++    attn_metadata: GDNAttentionMetadata,
++    state_indices: torch.Tensor,
++    has_initial_state: torch.Tensor,
++) -> torch.Tensor:
++    if getattr(attn_metadata, "_ling_exact_static_all_new_prefill", False) is True:
++        if (
++            state_indices.shape != (4,)
++            or state_indices.dtype != torch.int32
++        ):
++            raise RuntimeError(
++                "Ling exact-static KDA state_indices contract drift"
++            )
++        if (
++            has_initial_state.shape != (4,)
++            or has_initial_state.dtype != torch.bool
++            or has_initial_state.device != state_indices.device
++        ):
++            raise RuntimeError(
++                "Ling exact-static KDA has_initial_state contract drift"
++            )
++        return state_indices
++    return state_indices[~has_initial_state]
++
++
++def _bailing_v3_zero_prefill_states(
++    attn_metadata: GDNAttentionMetadata,
++    recurrent_state: torch.Tensor,
++    zero_idx: torch.Tensor,
++) -> None:
++    if getattr(attn_metadata, "_ling_exact_static_all_new_prefill", False) is True:
++        recurrent_state.index_fill_(0, zero_idx.to(dtype=torch.int64), 0)
++        return
++    recurrent_state[zero_idx] = 0
++
++
+ def bailing_v3_kda_attention_fake(
+     q_proj_states: torch.Tensor,
+     k_proj_states: torch.Tensor,
+@@ -134,6 +211,340 @@ direct_register_custom_op(
+ )
+ 
+ 
++def _validate_bailing_v3_beta_logits(beta_logits: torch.Tensor) -> None:
++    if beta_logits.dtype is not torch.bfloat16:
++        raise TypeError(
++            "Bailing V3 beta sigmoid requires BF16 beta_logits, "
++            f"got {beta_logits.dtype}"
++        )
++    if beta_logits.ndim != 2:
++        raise ValueError(
++            "Bailing V3 beta sigmoid requires rank-2 beta_logits, "
++            f"got rank {beta_logits.ndim}"
++        )
++    if beta_logits.shape[1] != 16:
++        raise ValueError(
++            "Bailing V3 beta sigmoid requires beta_logits with 16 columns, "
++            f"got {beta_logits.shape[1]}"
++        )
++
++
++def bailing_v3_beta_sigmoid_v1(beta_logits: torch.Tensor) -> torch.Tensor:
++    """Apply the fixed FP32 beta sigmoid provider in eager and compiled modes."""
++    _validate_bailing_v3_beta_logits(beta_logits)
++    return beta_logits.float().sigmoid().unsqueeze(0)
++
++
++def bailing_v3_beta_sigmoid_v1_fake(beta_logits: torch.Tensor) -> torch.Tensor:
++    _validate_bailing_v3_beta_logits(beta_logits)
++    return beta_logits.new_empty(
++        (1, beta_logits.shape[0], beta_logits.shape[1]), dtype=torch.float32
++    )
++
++
++direct_register_custom_op(
++    op_name="bailing_v3_beta_sigmoid_v1",
++    op_func=bailing_v3_beta_sigmoid_v1,
++    fake_impl=bailing_v3_beta_sigmoid_v1_fake,
++)
++
++
++def _validate_bailing_v3_gated_rms_norm(
++    core_attn_out: torch.Tensor,
++    gate: torch.Tensor,
++    weight: torch.Tensor,
++) -> None:
++    for label, tensor in (
++        ("core_attn_out", core_attn_out),
++        ("gate", gate),
++        ("weight", weight),
++    ):
++        if tensor.dtype is not torch.bfloat16:
++            raise TypeError(
++                "Bailing V3 gated RMSNorm requires BF16 "
++                f"{label}, got {tensor.dtype}"
++            )
++    if core_attn_out.ndim != 4:
++        raise ValueError(
++            "Bailing V3 gated RMSNorm requires rank-4 core_attn_out, "
++            f"got rank {core_attn_out.ndim}"
++        )
++    if core_attn_out.shape[0] != 1:
++        raise ValueError(
++            "Bailing V3 gated RMSNorm requires leading batch dimension 1, "
++            f"got {core_attn_out.shape[0]}"
++        )
++    if core_attn_out.shape[2] != 16:
++        raise ValueError(
++            "Bailing V3 gated RMSNorm requires 16 heads, "
++            f"got {core_attn_out.shape[2]}"
++        )
++    if core_attn_out.shape[3] != 128:
++        raise ValueError(
++            "Bailing V3 gated RMSNorm requires head dimension 128, "
++            f"got {core_attn_out.shape[3]}"
++        )
++    expected_gate_shape = tuple(core_attn_out.shape[1:])
++    if tuple(gate.shape) != expected_gate_shape:
++        raise ValueError(
++            "Bailing V3 gated RMSNorm gate shape drift: expected "
++            f"{expected_gate_shape}, got {tuple(gate.shape)}"
++        )
++    if tuple(weight.shape) != (128,):
++        raise ValueError(
++            "Bailing V3 gated RMSNorm weight shape drift: expected (128,), "
++            f"got {tuple(weight.shape)}"
++        )
++    if core_attn_out.device != gate.device or core_attn_out.device != weight.device:
++        raise ValueError("Bailing V3 gated RMSNorm tensors must share one device")
++    if not core_attn_out.is_contiguous():
++        raise ValueError("Bailing V3 gated RMSNorm core_attn_out must be contiguous")
++    if not gate.is_contiguous():
++        raise ValueError("Bailing V3 gated RMSNorm gate must be contiguous")
++    if not weight.is_contiguous():
++        raise ValueError("Bailing V3 gated RMSNorm weight must be contiguous")
++
++
++def bailing_v3_gated_rms_norm_v1(
++    core_attn_out: torch.Tensor,
++    gate: torch.Tensor,
++    weight: torch.Tensor,
++) -> torch.Tensor:
++    """Run the fixed CUDA gated RMSNorm provider in eager and compiled modes."""
++    _validate_bailing_v3_gated_rms_norm(core_attn_out, gate, weight)
++    work = core_attn_out.clone(memory_format=torch.contiguous_format)
++    output = rms_norm_gated(
++        work,
++        gate,
++        weight,
++        None,
++        "sigmoid",
++        residual=None,
++        eps=1e-6,
++        prenorm=False,
++        residual_in_fp32=False,
++    )
++    if (
++        not isinstance(output, torch.Tensor)
++        or tuple(output.shape) != tuple(core_attn_out.shape)
++        or output.dtype is not torch.bfloat16
++        or output.device != core_attn_out.device
++        or output.data_ptr() != work.data_ptr()
++    ):
++        raise RuntimeError("Bailing V3 gated RMSNorm CUDA provider contract drift")
++    return output
++
++
++def bailing_v3_gated_rms_norm_v1_fake(
++    core_attn_out: torch.Tensor,
++    gate: torch.Tensor,
++    weight: torch.Tensor,
++) -> torch.Tensor:
++    _validate_bailing_v3_gated_rms_norm(core_attn_out, gate, weight)
++    return torch.empty_like(
++        core_attn_out, memory_format=torch.contiguous_format
++    )
++
++
++direct_register_custom_op(
++    op_name="bailing_v3_gated_rms_norm_v1",
++    op_func=bailing_v3_gated_rms_norm_v1,
++    fake_impl=bailing_v3_gated_rms_norm_v1_fake,
++)
++
++
++@triton.jit
++def _bailing_v3_router_gemm_kernel_v1(
++    hidden_states,
++    weight,
++    output,
++    num_tokens,
++):
++    BLOCK_M: tl.constexpr = 64
++    BLOCK_N: tl.constexpr = 128
++    BLOCK_K: tl.constexpr = 32
++    GROUP_M: tl.constexpr = 8
++    hidden_size: tl.constexpr = 1536
++
++    program_id = tl.program_id(0)
++    num_m_blocks = tl.cdiv(num_tokens, BLOCK_M)
++    group_width = GROUP_M
++    group_id = program_id // group_width
++    first_m_block = group_id * GROUP_M
++    group_size = tl.minimum(num_m_blocks - first_m_block, GROUP_M)
++    block_m = first_m_block + (program_id % group_size)
++
++    offsets_m = block_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    offsets_n = tl.arange(0, BLOCK_N)
++    offsets_k = tl.arange(0, BLOCK_K)
++    accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++
++    for k_start in range(0, hidden_size, BLOCK_K):
++        k = k_start + offsets_k
++        hidden = tl.load(
++            hidden_states + offsets_m[:, None] * hidden_size + k[None, :],
++            mask=offsets_m[:, None] < num_tokens,
++            other=0.0,
++        )
++        transposed_weight = tl.load(
++            weight + offsets_n[None, :] * hidden_size + k[:, None]
++        )
++        accumulator += tl.dot(
++            hidden,
++            transposed_weight,
++            allow_tf32=False,
++            out_dtype=tl.float32,
++        )
++
++    tl.store(
++        output + offsets_m[:, None] * BLOCK_N + offsets_n[None, :],
++        accumulator,
++        mask=offsets_m[:, None] < num_tokens,
++    )
++
++
++def _validate_bailing_v3_router_gemm(
++    hidden_states: torch.Tensor,
++    weight: torch.Tensor,
++) -> None:
++    if hidden_states.dtype is not torch.float32:
++        raise TypeError(
++            "Bailing V3 router GEMM requires FP32 hidden_states, "
++            f"got {hidden_states.dtype}"
++        )
++    if weight.dtype is not torch.float32:
++        raise TypeError(
++            f"Bailing V3 router GEMM requires FP32 weight, got {weight.dtype}"
++        )
++    if hidden_states.ndim != 2:
++        raise ValueError(
++            "Bailing V3 router GEMM requires rank-2 hidden_states, "
++            f"got rank {hidden_states.ndim}"
++        )
++    if hidden_states.shape[0] <= 0:
++        raise ValueError("Bailing V3 router GEMM requires at least one token")
++    if hidden_states.shape[1] != 1536:
++        raise ValueError(
++            "Bailing V3 router GEMM requires hidden width 1536, "
++            f"got {hidden_states.shape[1]}"
++        )
++    if tuple(weight.shape) != (128, 1536):
++        raise ValueError(
++            "Bailing V3 router GEMM requires weight shape (128, 1536), "
++            f"got {tuple(weight.shape)}"
++        )
++    if not hidden_states.is_contiguous():
++        raise ValueError("Bailing V3 router GEMM hidden_states must be contiguous")
++    if not weight.is_contiguous():
++        raise ValueError("Bailing V3 router GEMM weight must be contiguous")
++    if hidden_states.device != weight.device:
++        raise ValueError("Bailing V3 router GEMM tensors must share one device")
++    if hidden_states.device.type != "cuda":
++        raise ValueError("Bailing V3 router GEMM requires CUDA tensors")
++
++
++def bailing_v3_router_gemm_v1(
++    hidden_states: torch.Tensor,
++    weight: torch.Tensor,
++) -> torch.Tensor:
++    """Run one fixed IEEE FP32 router GEMM in eager and compiled modes."""
++    _validate_bailing_v3_router_gemm(hidden_states, weight)
++    output = torch.empty(
++        (hidden_states.shape[0], 128),
++        dtype=torch.float32,
++        device=hidden_states.device,
++    )
++    grid = (triton.cdiv(hidden_states.shape[0], 64),)
++    _bailing_v3_router_gemm_kernel_v1[grid](
++        hidden_states,
++        weight,
++        output,
++        hidden_states.shape[0],
++        num_warps=4,
++        num_stages=3,
++    )
++    if (
++        output.dtype is not torch.float32
++        or tuple(output.shape) != (hidden_states.shape[0], 128)
++        or output.device != hidden_states.device
++        or not output.is_contiguous()
++    ):
++        raise RuntimeError("Bailing V3 router GEMM CUDA provider contract drift")
++    return output
++
++
++def bailing_v3_router_gemm_v1_fake(
++    hidden_states: torch.Tensor,
++    weight: torch.Tensor,
++) -> torch.Tensor:
++    _validate_bailing_v3_router_gemm(hidden_states, weight)
++    return hidden_states.new_empty(
++        (hidden_states.shape[0], 128), dtype=torch.float32
++    )
++
++
++direct_register_custom_op(
++    op_name="bailing_v3_router_gemm_v1",
++    op_func=bailing_v3_router_gemm_v1,
++    fake_impl=bailing_v3_router_gemm_v1_fake,
++)
++
++
++def _validate_bailing_v3_shared_silu_and_mul(x: torch.Tensor) -> None:
++    if x.dtype is not torch.bfloat16:
++        raise TypeError(
++            f"Bailing V3 shared SiLU requires BF16 input, got {x.dtype}"
++        )
++    if x.ndim != 2:
++        raise ValueError(
++            "Bailing V3 shared SiLU requires rank-2 input, "
++            f"got rank {x.ndim}"
++        )
++    if x.shape[0] <= 0:
++        raise ValueError("Bailing V3 shared SiLU requires at least one token")
++    if x.shape[1] != 1024:
++        raise ValueError(
++            "Bailing V3 shared SiLU requires input width 1024, "
++            f"got {x.shape[1]}"
++        )
++    if not x.is_contiguous():
++        raise ValueError("Bailing V3 shared SiLU input must be contiguous")
++    if x.device.type != "cuda":
++        raise ValueError("Bailing V3 shared SiLU requires a CUDA tensor")
++
++
++def bailing_v3_shared_silu_and_mul_v1(x: torch.Tensor) -> torch.Tensor:
++    """Run the fixed CUDA shared-expert SiLU provider in every mode."""
++    _validate_bailing_v3_shared_silu_and_mul(x)
++    output = torch.empty(
++        (x.shape[0], 512), dtype=torch.bfloat16, device=x.device
++    )
++    torch.ops._C.silu_and_mul(output, x)
++    if (
++        output.dtype is not torch.bfloat16
++        or tuple(output.shape) != (x.shape[0], 512)
++        or output.device != x.device
++        or not output.is_contiguous()
++        or output.data_ptr() == x.data_ptr()
++    ):
++        raise RuntimeError("Bailing V3 shared SiLU CUDA provider contract drift")
++    return output
++
++
++def bailing_v3_shared_silu_and_mul_v1_fake(
++    x: torch.Tensor,
++) -> torch.Tensor:
++    _validate_bailing_v3_shared_silu_and_mul(x)
++    return x.new_empty((x.shape[0], 512), dtype=torch.bfloat16)
++
++
++direct_register_custom_op(
++    op_name="bailing_v3_shared_silu_and_mul_v1",
++    op_func=bailing_v3_shared_silu_and_mul_v1,
++    fake_impl=bailing_v3_shared_silu_and_mul_v1_fake,
++)
++
++
+ def _is_kda_layer(
+     layer_idx: int, layer_group_size: int, num_hidden_layers: int
+ ) -> bool:
+@@ -386,10 +797,21 @@ class BailingMoeV3MLP(nn.Module):
+         self.act_fn = (
+             SwigluStepAndMul(limit=swiglu_limit) if swiglu_limit else SiluAndMul()
+         )
++        self._use_shared_silu_provider = ".shared_experts" in prefix
++        if self._use_shared_silu_provider and (
++            intermediate_size != 512 or swiglu_limit is not None
++        ):
++            raise ValueError(
++                "Bailing V3 shared SiLU requires intermediate_size=512 "
++                "and no swiglu_limit"
++            )
+ 
+     def forward(self, x):
+         x, _ = self.gate_up_proj(x)
+-        x = self.act_fn(x)
++        if self._use_shared_silu_provider:
++            x = torch.ops.vllm.bailing_v3_shared_silu_and_mul_v1(x)
++        else:
++            x = self.act_fn(x)
+         x, _ = self.down_proj(x)
+         return x
+ 
+@@ -598,6 +1020,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
+         self.model_config = model_config
+         self.cache_config = cache_config
+         self.num_speculative_tokens = num_speculative_tokens
++        self._ling_cudagraph_capture_calls = 0
+         self.safe_gate = getattr(config, "kda_safe_gate", True)
+         self.lower_bound = getattr(config, "kda_lower_bound", -5.0)
+         if not getattr(config, "no_kda_lora", False):
+@@ -699,12 +1122,6 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
+         if prefix in compilation_config.static_forward_context:
+             raise ValueError(f"Duplicate layer name: {prefix}")
+         compilation_config.static_forward_context[prefix] = self
+-        splitting_op = "vllm::bailing_v3_kda_attention"
+-        if (
+-            compilation_config.splitting_ops is not None
+-            and splitting_op not in compilation_config.splitting_ops
+-        ):
+-            compilation_config.splitting_ops.append(splitting_op)
+ 
+     def forward(
+         self,
+@@ -731,7 +1148,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
+                 ],
+                 dim=-1,
+             )
+-        beta = beta_logits.float().sigmoid().unsqueeze(0)
++        beta = torch.ops.vllm.bailing_v3_beta_sigmoid_v1(beta_logits)
+         g1 = self.f_proj(hidden_states)[0]
+         g1 = fused_kda_gate(
+             g1,
+@@ -753,7 +1170,9 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
+         torch.ops.vllm.bailing_v3_kda_attention(
+             q, k, v, g1, beta, core_attn_out, self.prefix
+         )
+-        core_attn_out = self.o_norm(core_attn_out, g2)
++        core_attn_out = torch.ops.vllm.bailing_v3_gated_rms_norm_v1(
++            core_attn_out, g2, self.o_norm.weight
++        )
+         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
+         output[:] = self.o_proj(core_attn_out)[0]
+ 
+@@ -768,6 +1187,7 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
+     ) -> None:
+         forward_context = get_forward_context()
+         attn_metadata_map = forward_context.attn_metadata
++        _record_ling_kda_cudagraph_capture(self, attn_metadata_map)
+         if attn_metadata_map is None:
+             return
+ 
+@@ -1014,8 +1434,16 @@ class BailingMoeV3KimiDeltaAttention(PluggableLayer, MambaBase):
+             assert g1_non_spec is not None and beta_non_spec is not None
+             assert state_indices is not None
+             assert has_initial_state is not None
+-            zero_idx = state_indices[~has_initial_state]
+-            recurrent_state[zero_idx] = 0
++            zero_idx = _bailing_v3_prefill_zero_indices(
++                attn_metadata,
++                state_indices,
++                has_initial_state,
++            )
++            _bailing_v3_zero_prefill_states(
++                attn_metadata,
++                recurrent_state,
++                zero_idx,
++            )
+             initial_state = recurrent_state_active[state_indices].contiguous()
+             out, last_state = chunk_kda(
+                 q=q,
+@@ -1085,8 +1513,8 @@ class BailingMoeV3Gate(nn.Module):
+         )
+ 
+     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+-        return F.linear(hidden_states.to(self.weight.dtype), self.weight).to(
+-            hidden_states.dtype
++        return torch.ops.vllm.bailing_v3_router_gemm_v1(
++            hidden_states.to(self.weight.dtype), self.weight
+         )
+ 
+ 
+@@ -1215,6 +1643,7 @@ class BailingMoeV3DecoderLayer(nn.Module):
          hidden_states: torch.Tensor,
          positions: torch.Tensor,
          residual: torch.Tensor | None = None,
@@ -401,7 +1519,7 @@ index a2b105572..8451b0811 100644
      ) -> tuple[torch.Tensor, torch.Tensor | None]:
          if residual is None:
              residual = hidden_states
-@@ -1229,6 +1283,8 @@ class BailingMoeV3DecoderLayer(nn.Module):
+@@ -1229,6 +1658,8 @@ class BailingMoeV3DecoderLayer(nn.Module):
              attn_output = self.self_attn(hidden_states, positions)
  
          hidden_states, residual = self.post_attention_layernorm(attn_output, residual)
@@ -410,7 +1528,7 @@ index a2b105572..8451b0811 100644
          hidden_states = self.mlp(hidden_states)
          return hidden_states, residual
  
-@@ -1258,6 +1314,7 @@ class BailingMoeV3Model(nn.Module):
+@@ -1258,6 +1689,7 @@ class BailingMoeV3Model(nn.Module):
          self.vocab_size = config.vocab_size
          self.embed_dim = config.hidden_size
          self.num_layers = config.num_hidden_layers
@@ -418,7 +1536,7 @@ index a2b105572..8451b0811 100644
  
          if get_pp_group().is_first_rank:
              self.word_embeddings = VocabParallelEmbedding(
-@@ -1303,6 +1360,50 @@ class BailingMoeV3Model(nn.Module):
+@@ -1303,6 +1735,50 @@ class BailingMoeV3Model(nn.Module):
          intermediate_tensors: IntermediateTensors | None = None,
          inputs_embeds: torch.Tensor | None = None,
      ) -> torch.Tensor | IntermediateTensors:
@@ -469,7 +1587,7 @@ index a2b105572..8451b0811 100644
          if get_pp_group().is_first_rank:
              hidden_states = (
                  self.word_embeddings(input_ids)
-@@ -1315,18 +1416,38 @@ class BailingMoeV3Model(nn.Module):
+@@ -1315,18 +1791,33 @@ class BailingMoeV3Model(nn.Module):
              hidden_states = intermediate_tensors["hidden_states"]
              residual = intermediate_tensors["residual"]
  
@@ -506,16 +1624,11 @@ index a2b105572..8451b0811 100644
 +            )
 +        final_normalized, final_residual = self.norm(hidden_states, residual)
 +        aux_hidden_states.append(final_residual.clone())
-+        _validate_ling_aux_hidden_states(
-+            aux_hidden_states,
-+            positions,
-+            self.embed_dim,
-+        )
 +        return final_normalized, aux_hidden_states
  
      def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
          return fused_moe_make_expert_params_mapping(
-@@ -1338,7 +1459,9 @@ class BailingMoeV3Model(nn.Module):
+@@ -1338,7 +1829,9 @@ class BailingMoeV3Model(nn.Module):
          )
  
  
@@ -526,7 +1639,7 @@ index a2b105572..8451b0811 100644
      hf_to_vllm_mapper = WeightsMapper(orig_to_new_substr={".attention.": ".self_attn."})
  
      packed_modules_mapping = {
-@@ -1354,6 +1477,13 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
+@@ -1354,6 +1847,13 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
          _configure_ling_fp8_quant_config(quant_config)
          self.config = config
          self.quant_config = quant_config
@@ -540,7 +1653,7 @@ index a2b105572..8451b0811 100644
          self.model = BailingMoeV3Model(
              vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
          )
-@@ -1371,6 +1501,26 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
+@@ -1371,6 +1871,26 @@ class BailingMoeV3ForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsPP):
      def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
          return self.model.embed_input_ids(input_ids)
  
@@ -810,10 +1923,22 @@ index 598bddf47..017daf684 100644
                  raise NotImplementedError(
                      f"Unsupported KV cache spec type: {type(kv_cache_spec)}"
 diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
-index 43f5c4532..0741a4e4e 100644
+index 43f5c4532..90b3a432d 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
 +++ b/vllm/v1/worker/gpu_model_runner.py
-@@ -219,7 +219,10 @@ from vllm.v1.worker.cp_utils import (
+@@ -139,7 +139,10 @@ from vllm.v1.attention.backend import (
+     AttentionType,
+     CommonAttentionMetadata,
+ )
+-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
++from vllm.v1.attention.backends.gdn_attn import (
++    GDNAttentionMetadata,
++    GDNAttentionMetadataBuilder,
++)
+ from vllm.v1.attention.backends.linear_attn import (
+     BailingLinearAttentionMetadataBuilder,
+ )
+@@ -219,7 +222,10 @@ from vllm.v1.worker.cp_utils import (
  )
  from vllm.v1.worker.dp_utils import coordinate_batch_across_dp
  from vllm.v1.worker.ec_connector_model_runner_mixin import ECConnectorModelRunnerMixin
@@ -825,7 +1950,1415 @@ index 43f5c4532..0741a4e4e 100644
  from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
  from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
  from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
-@@ -7536,9 +7539,12 @@ class GPUModelRunner(
+@@ -250,6 +256,905 @@ if TYPE_CHECKING:
+ 
+ logger = init_logger(__name__)
+ 
++_LING_STATIC_TEACHER_REQUEST_LENGTHS = (4_096, 2_048, 1_024, 1_024)
++_LING_STATIC_TEACHER_SINGLE_REQUEST_LENGTHS = (8_192,)
++_LING_STATIC_TEACHER_SUPPORTED_REQUEST_LENGTHS = (
++    _LING_STATIC_TEACHER_REQUEST_LENGTHS,
++    _LING_STATIC_TEACHER_SINGLE_REQUEST_LENGTHS,
++)
++
++
++@dataclass(frozen=True)
++class _LingStaticGDNMetadataBinding:
++    metadata: GDNAttentionMetadata
++    query_start_loc_contract: tuple[object, ...]
++    state_indices_contract: tuple[object, ...]
++    state_capacity: int
++    frozen_tensors: tuple[tuple[str, torch.Tensor], ...]
++    frozen_contracts: tuple[tuple[str, tuple[object, ...]], ...]
++    frozen_expected: tuple[tuple[str, torch.Tensor], ...]
++
++
++def _ling_tensor_contract(
++    tensor: torch.Tensor,
++) -> tuple[object, ...]:
++    return (
++        tuple(tensor.shape),
++        tuple(tensor.stride()),
++        tensor.dtype,
++        str(tensor.device),
++        tensor.storage_offset(),
++        tensor.data_ptr(),
++    )
++
++
++def _validate_ling_static_gdn_common_contract(
++    common_attn_metadata: object,
++) -> None:
++    actual = (
++        getattr(common_attn_metadata, "num_reqs", None),
++        getattr(common_attn_metadata, "num_actual_tokens", None),
++        getattr(common_attn_metadata, "max_query_len", None),
++    )
++    if actual != (4, 8_192, 4_096):
++        raise RuntimeError(
++            "Ling exact-static GDN common metadata contract drift: "
++            f"{actual!r}"
++        )
++    query_cpu = getattr(common_attn_metadata, "query_start_loc_cpu", None)
++    seq_lens_cpu = getattr(common_attn_metadata, "seq_lens_cpu_upper_bound", None)
++    if not isinstance(query_cpu, torch.Tensor) or not isinstance(
++        seq_lens_cpu, torch.Tensor
++    ):
++        raise RuntimeError("Ling exact-static GDN CPU metadata is missing")
++    expected_query = torch.tensor(
++        (0, 4_096, 6_144, 7_168, 8_192),
++        dtype=query_cpu.dtype,
++        device=query_cpu.device,
++    )
++    expected_lengths = torch.tensor(
++        _LING_STATIC_TEACHER_REQUEST_LENGTHS,
++        dtype=seq_lens_cpu.dtype,
++        device=seq_lens_cpu.device,
++    )
++    if not torch.equal(query_cpu, expected_query):
++        raise RuntimeError("Ling exact-static GDN query schedule drift")
++    if not torch.equal(seq_lens_cpu, expected_lengths):
++        raise RuntimeError("Ling exact-static GDN fresh-context contract drift")
++    if not torch.equal(seq_lens_cpu - torch.diff(query_cpu), torch.zeros_like(seq_lens_cpu)):
++        raise RuntimeError("Ling exact-static GDN fresh-context contract drift")
++    query_gpu = getattr(common_attn_metadata, "query_start_loc", None)
++    block_table = getattr(common_attn_metadata, "block_table_tensor", None)
++    if (
++        not isinstance(query_gpu, torch.Tensor)
++        or query_gpu.shape != (5,)
++        or query_gpu.dtype != torch.int32
++        or not isinstance(block_table, torch.Tensor)
++        or block_table.ndim != 2
++        or block_table.shape[0] != 4
++        or block_table.shape[1] < 1
++        or block_table.dtype != torch.int32
++        or block_table.device != query_gpu.device
++    ):
++        raise RuntimeError("Ling exact-static GDN persistent buffer contract drift")
++
++
++def _ling_exact_static_gdn_expected_tensors(
++    device: torch.device,
++) -> dict[str, torch.Tensor]:
++    chunk_rows: list[tuple[int, int]] = []
++    for request, chunks in enumerate((64, 32, 16, 16)):
++        chunk_rows.extend((request, offset) for offset in range(chunks))
++    batch_ptr = torch.full((2_048,), -1, dtype=torch.int32, device=device)
++    token_chunk_offset_ptr = torch.full(
++        (2_048,), -1, dtype=torch.int32, device=device
++    )
++    cursor = 0
++    for request, count in enumerate((512, 256, 128, 128)):
++        batch_ptr[cursor : cursor + count] = request
++        token_chunk_offset_ptr[cursor : cursor + count] = torch.arange(
++            count, dtype=torch.int32, device=device
++        )
++        cursor += count
++    nums = torch.tensor((512, 256, 128, 128), dtype=torch.int32)
++    mlist = torch.repeat_interleave(
++        torch.arange(4, dtype=torch.int64), nums.to(torch.int64)
++    )
++    offsetlist = torch.cat(
++        tuple(torch.arange(count, dtype=torch.int32) for count in nums.tolist())
++    )
++    return {
++        "has_initial_state": torch.zeros(4, dtype=torch.bool, device=device),
++        "chunk_indices": torch.tensor(chunk_rows, dtype=torch.int32, device=device),
++        "chunk_offsets": torch.tensor(
++            (0, 64, 96, 112, 128), dtype=torch.int32, device=device
++        ),
++        "batch_ptr": batch_ptr,
++        "token_chunk_offset_ptr": token_chunk_offset_ptr,
++        "nums_dict.nums": nums,
++        "nums_dict.mlist": mlist,
++        "nums_dict.offsetlist": offsetlist,
++    }
++
++
++def _ling_static_gdn_frozen_tensors(
++    metadata: GDNAttentionMetadata,
++) -> dict[str, torch.Tensor]:
++    nums_dict = metadata.nums_dict
++    if not isinstance(nums_dict, dict) or set(nums_dict) != {8}:
++        raise RuntimeError("Ling exact-static GDN causal-conv metadata drift")
++    entry = nums_dict[8]
++    if not isinstance(entry, dict):
++        raise RuntimeError("Ling exact-static GDN causal-conv metadata drift")
++    tensors = {
++        "has_initial_state": metadata.has_initial_state,
++        "chunk_indices": metadata.chunk_indices,
++        "chunk_offsets": metadata.chunk_offsets,
++        "batch_ptr": metadata.batch_ptr,
++        "token_chunk_offset_ptr": metadata.token_chunk_offset_ptr,
++        "nums_dict.nums": entry.get("nums"),
++        "nums_dict.mlist": entry.get("mlist"),
++        "nums_dict.offsetlist": entry.get("offsetlist"),
++    }
++    if any(not isinstance(value, torch.Tensor) for value in tensors.values()):
++        raise RuntimeError("Ling exact-static GDN frozen tensor is missing")
++    return cast(dict[str, torch.Tensor], tensors)
++
++
++def _validate_ling_static_all_new_prefill_state(
++    metadata: GDNAttentionMetadata,
++    common_attn_metadata: object,
++    *,
++    state_capacity: int,
++) -> None:
++    has_initial_state = metadata.has_initial_state
++    state_indices = metadata.non_spec_state_indices_tensor
++    common_state = getattr(common_attn_metadata, "block_table_tensor")[:, 0]
++    if (
++        not isinstance(has_initial_state, torch.Tensor)
++        or has_initial_state.shape != (4,)
++        or has_initial_state.dtype != torch.bool
++    ):
++        raise RuntimeError(
++            "Ling exact-static has_initial_state shape/dtype contract drift"
++        )
++    if torch.count_nonzero(has_initial_state).item() != 0:
++        raise RuntimeError(
++            "Ling exact-static has_initial_state must be all-false before capture"
++        )
++    if (
++        not isinstance(state_indices, torch.Tensor)
++        or state_indices.shape != (4,)
++        or state_indices.dtype != torch.int32
++        or _ling_tensor_contract(state_indices) != _ling_tensor_contract(common_state)
++    ):
++        raise RuntimeError(
++            "Ling exact-static state_indices shape/dtype/alias contract drift"
++        )
++    if type(state_capacity) is not int or state_capacity < 4:
++        raise RuntimeError("Ling exact-static KDA state capacity drift")
++    values = state_indices.detach().cpu().tolist()
++    if len(set(values)) != 4:
++        raise RuntimeError("Ling exact-static state_indices must be unique")
++    if min(values) < 0 or max(values) >= state_capacity:
++        raise RuntimeError(
++            "Ling exact-static state_indices out of range: "
++            f"values={values!r} capacity={state_capacity}"
++        )
++
++
++def _ling_exact_static_gdn_state_capacity(runner: object) -> int:
++    context = getattr(
++        getattr(runner, "compilation_config", None),
++        "static_forward_context",
++        None,
++    )
++    if not isinstance(context, dict):
++        raise RuntimeError("Ling exact-static KDA forward context is unavailable")
++    expected = tuple(
++        f"model.layers.{index}.self_attn"
++        for index in range(24)
++        if index not in {3, 7, 11, 15, 19, 23}
++    )
++    capacities: set[int] = set()
++    for layer_name in expected:
++        layer = context.get(layer_name)
++        kv_cache = getattr(layer, "kv_cache", None)
++        if (
++            not isinstance(kv_cache, (list, tuple))
++            or len(kv_cache) != 2
++            or not isinstance(kv_cache[1], torch.Tensor)
++            or kv_cache[1].ndim != 4
++            or kv_cache[1].shape[0] < 4
++        ):
++            raise RuntimeError(
++                "Ling exact-static KDA recurrent-state capacity unavailable: "
++                f"{layer_name}"
++            )
++        capacities.add(kv_cache[1].shape[0])
++    if len(capacities) != 1:
++        raise RuntimeError(
++            "Ling exact-static KDA recurrent-state capacity drift: "
++            f"{sorted(capacities)!r}"
++        )
++    return capacities.pop()
++
++
++def _validate_ling_static_gdn_scalar_and_alias_contract(
++    metadata: GDNAttentionMetadata,
++    common_attn_metadata: object,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    scalars = (
++        metadata.num_prefills,
++        metadata.num_prefill_tokens,
++        metadata.num_decodes,
++        metadata.num_decode_tokens,
++        metadata.num_spec_decodes,
++        metadata.num_spec_decode_tokens,
++        metadata.num_actual_tokens,
++    )
++    spec_fields = (
++        metadata.spec_query_start_loc,
++        metadata.spec_state_indices_tensor,
++        metadata.spec_sequence_masks,
++        metadata.spec_token_indx,
++        metadata.non_spec_token_indx,
++        metadata.num_accepted_tokens,
++    )
++    if scalars != (4, 8_192, 0, 0, 0, 0, 8_192) or any(
++        value is not None for value in spec_fields
++    ):
++        raise RuntimeError("Ling exact-static GDN scalar/spec contract drift")
++    query = metadata.non_spec_query_start_loc
++    state = metadata.non_spec_state_indices_tensor
++    if not isinstance(query, torch.Tensor) or not isinstance(state, torch.Tensor):
++        raise RuntimeError("Ling exact-static GDN dynamic tensor is missing")
++    common_query = getattr(common_attn_metadata, "query_start_loc")
++    common_state = getattr(common_attn_metadata, "block_table_tensor")[:, 0]
++    if _ling_tensor_contract(query) != _ling_tensor_contract(common_query):
++        raise RuntimeError("Ling persistent query_start_loc alias drift")
++    if _ling_tensor_contract(state) != _ling_tensor_contract(common_state):
++        raise RuntimeError("Ling persistent block_table state_indices alias drift")
++    if (
++        _ling_tensor_contract(metadata.prefill_query_start_loc)
++        != _ling_tensor_contract(query)
++        or _ling_tensor_contract(metadata.prefill_state_indices)
++        != _ling_tensor_contract(state)
++        or _ling_tensor_contract(metadata.prefill_has_initial_state)
++        != _ling_tensor_contract(cast(torch.Tensor, metadata.has_initial_state))
++    ):
++        raise RuntimeError("Ling exact-static GDN prefill alias drift")
++    nums = metadata.nums_dict
++    if not isinstance(nums, dict) or set(nums) != {8}:
++        raise RuntimeError("Ling exact-static GDN causal-conv metadata drift")
++    entry = nums[8]
++    if (
++        not isinstance(entry, dict)
++        or entry.get("tot") != 1_024
++        or entry.get("mlist_len") != 1_024
++        or entry.get("batch_ptr") is not metadata.batch_ptr
++        or entry.get("token_chunk_offset_ptr") is not metadata.token_chunk_offset_ptr
++    ):
++        raise RuntimeError("Ling exact-static GDN causal-conv metadata drift")
++    return query, state
++
++
++def _bind_ling_static_gdn_metadata(
++    metadata: GDNAttentionMetadata,
++    common_attn_metadata: object,
++    *,
++    state_capacity: int,
++) -> _LingStaticGDNMetadataBinding:
++    _validate_ling_static_gdn_common_contract(common_attn_metadata)
++    query, state = _validate_ling_static_gdn_scalar_and_alias_contract(
++        metadata, common_attn_metadata
++    )
++    _validate_ling_static_all_new_prefill_state(
++        metadata,
++        common_attn_metadata,
++        state_capacity=state_capacity,
++    )
++    if hasattr(metadata, "_ling_exact_static_all_new_prefill"):
++        raise RuntimeError("Ling exact-static KDA metadata marker already exists")
++    metadata._ling_exact_static_all_new_prefill = True
++    frozen = _ling_static_gdn_frozen_tensors(metadata)
++    expected = _ling_exact_static_gdn_expected_tensors(query.device)
++    for name, tensor in frozen.items():
++        if not torch.equal(tensor, expected[name]):
++            raise RuntimeError(
++                f"Ling exact-static GDN frozen tensor value drift: {name}"
++            )
++    return _LingStaticGDNMetadataBinding(
++        metadata=metadata,
++        query_start_loc_contract=_ling_tensor_contract(query),
++        state_indices_contract=_ling_tensor_contract(state),
++        state_capacity=state_capacity,
++        frozen_tensors=tuple((name, frozen[name]) for name in sorted(frozen)),
++        frozen_contracts=tuple(
++            (name, _ling_tensor_contract(frozen[name])) for name in sorted(frozen)
++        ),
++        frozen_expected=tuple((name, expected[name]) for name in sorted(expected)),
++    )
++
++
++def _validate_ling_static_gdn_metadata(
++    binding: _LingStaticGDNMetadataBinding,
++    common_attn_metadata: object,
++    *,
++    phase: str,
++    state_capacity: int,
++) -> None:
++    if phase not in {"capture", "prearm", "replay"}:
++        raise RuntimeError(f"Ling exact-static GDN phase drift: {phase!r}")
++    _validate_ling_static_gdn_common_contract(common_attn_metadata)
++    query, state = _validate_ling_static_gdn_scalar_and_alias_contract(
++        binding.metadata, common_attn_metadata
++    )
++    if (
++        binding.state_capacity != state_capacity
++        or getattr(
++            binding.metadata, "_ling_exact_static_all_new_prefill", None
++        )
++        is not True
++    ):
++        raise RuntimeError("Ling exact-static KDA all-new marker/capacity drift")
++    _validate_ling_static_all_new_prefill_state(
++        binding.metadata,
++        common_attn_metadata,
++        state_capacity=state_capacity,
++    )
++    if _ling_tensor_contract(query) != binding.query_start_loc_contract:
++        raise RuntimeError("Ling persistent query_start_loc alias drift")
++    if _ling_tensor_contract(state) != binding.state_indices_contract:
++        raise RuntimeError("Ling persistent block_table state_indices alias drift")
++    frozen = _ling_static_gdn_frozen_tensors(binding.metadata)
++    bound_tensors = dict(binding.frozen_tensors)
++    bound_contracts = dict(binding.frozen_contracts)
++    for name, expected in binding.frozen_expected:
++        if (
++            frozen[name] is not bound_tensors[name]
++            or _ling_tensor_contract(frozen[name]) != bound_contracts[name]
++        ):
++            raise RuntimeError(
++                f"Ling exact-static GDN frozen tensor address/shape drift: {name}"
++            )
++        if not torch.equal(frozen[name], expected):
++            raise RuntimeError(
++                f"Ling exact-static GDN frozen tensor value drift: {name}"
++            )
++
++
++def _resolve_ling_static_gdn_metadata(
++    *,
++    runner: object,
++    key: tuple[int, int],
++    builder: object,
++    common_attn_metadata: object,
++    phase: str,
++    extra_attn_metadata_args: dict[str, object],
++    state_capacity: int,
++) -> GDNAttentionMetadata:
++    if extra_attn_metadata_args:
++        raise RuntimeError("Ling exact-static GDN forbids speculative metadata")
++    bindings = getattr(runner, "_ling_static_gdn_metadata", None)
++    if bindings is None:
++        bindings = {}
++        runner._ling_static_gdn_metadata = bindings
++    if not isinstance(bindings, dict):
++        raise RuntimeError("Ling exact-static GDN binding store drift")
++    lifecycles = getattr(runner, "_ling_static_gdn_lifecycle", None)
++    if lifecycles is None:
++        lifecycles = {}
++        runner._ling_static_gdn_lifecycle = lifecycles
++    if not isinstance(lifecycles, dict):
++        raise RuntimeError("Ling exact-static GDN lifecycle store drift")
++    if phase == "prepare":
++        if key in bindings or key in lifecycles:
++            raise RuntimeError("Ling exact-static GDN metadata prepared more than once")
++        build = getattr(builder, "build", None)
++        if not callable(build):
++            raise RuntimeError("Ling exact-static GDN builder is unavailable")
++        metadata = build(
++            common_prefix_len=0,
++            common_attn_metadata=common_attn_metadata,
++        )
++        if not isinstance(metadata, GDNAttentionMetadata):
++            raise RuntimeError("Ling exact-static GDN builder output drift")
++        bindings[key] = _bind_ling_static_gdn_metadata(
++            metadata,
++            common_attn_metadata,
++            state_capacity=state_capacity,
++        )
++        lifecycles[key] = "prepared"
++        return metadata
++    expected_lifecycle = {
++        "capture": {"prepared"},
++        "prearm": {"captured"},
++        "replay": {"prearmed", "replay"},
++    }
++    actual_lifecycle = lifecycles.get(key)
++    if (
++        phase not in expected_lifecycle
++        or key not in bindings
++        or actual_lifecycle not in expected_lifecycle[phase]
++    ):
++        raise RuntimeError(
++            "Ling exact-static GDN lifecycle phase drift: "
++            f"phase={phase!r} actual={actual_lifecycle!r}"
++        )
++    binding = bindings[key]
++    if not isinstance(binding, _LingStaticGDNMetadataBinding):
++        raise RuntimeError("Ling exact-static GDN binding type drift")
++    _validate_ling_static_gdn_metadata(
++        binding,
++        common_attn_metadata,
++        phase=phase,
++        state_capacity=state_capacity,
++    )
++    lifecycles[key] = {
++        "capture": "captured",
++        "prearm": "prearmed",
++        "replay": "replay",
++    }[phase]
++    return binding.metadata
++
++
++def _ling_static_dummy_schedule(
++    *,
++    num_tokens: int,
++    max_num_reqs: int,
++    requested: tuple[int, ...] | None,
++) -> np.ndarray | None:
++    if requested is None:
++        return None
++    if requested not in _LING_STATIC_TEACHER_SUPPORTED_REQUEST_LENGTHS:
++        raise RuntimeError(
++            "Ling teacher dummy schedule requires one of the supported static "
++            "schedules 4096/2048/1024/1024 or 8192, got "
++            f"{requested!r}"
++        )
++    if num_tokens != sum(requested) or max_num_reqs < len(requested):
++        raise RuntimeError(
++            "Ling teacher dummy schedule is incompatible with runner capacity: "
++            f"num_tokens={num_tokens}, max_num_reqs={max_num_reqs}"
++        )
++    return np.asarray(requested, dtype=np.int32)
++
++
++def _ling_static_seq_lens(schedule: np.ndarray) -> torch.Tensor:
++    if (
++        type(schedule) is not np.ndarray
++        or schedule.dtype != np.dtype(np.int32)
++        or schedule.shape not in {(4,), (1,)}
++        or not schedule.flags.c_contiguous
++        or tuple(int(value) for value in schedule.tolist())
++        not in _LING_STATIC_TEACHER_SUPPORTED_REQUEST_LENGTHS
++    ):
++        raise RuntimeError("Ling exact-static seq_lens adapter contract drift")
++    return torch.from_numpy(schedule)
++
++
++def _ling_teacher_model_execute_timing_start(runner: object) -> torch.cuda.Event | None:
++    if not getattr(runner, "_ling_teacher_model_timing_armed", False):
++        return None
++    events = getattr(runner, "_ling_teacher_model_execute_events", None)
++    if not isinstance(events, list) or events:
++        raise RuntimeError(
++            "Ling teacher model-execute timing must be armed with one empty event list"
++        )
++    start = torch.cuda.Event(enable_timing=True)
++    start.record()
++    return start
++
++
++def _ling_teacher_model_execute_timing_finish(
++    runner: object,
++    start: torch.cuda.Event | None,
++) -> None:
++    armed = getattr(runner, "_ling_teacher_model_timing_armed", False)
++    if not armed:
++        if start is not None:
++            raise RuntimeError(
++                "Ling teacher model-execute timing produced an event while unarmed"
++            )
++        return
++    if start is None:
++        raise RuntimeError("Ling teacher model-execute timing is armed without start event")
++    events = getattr(runner, "_ling_teacher_model_execute_events", None)
++    if not isinstance(events, list) or events:
++        raise RuntimeError(
++            "Ling teacher model-execute timing event ledger drifted before finish"
++        )
++    end = torch.cuda.Event(enable_timing=True)
++    end.record()
++    events.append((start, end))
++
++
++def _stage_ling_static_dummy_gdn_state_rows(
++    input_batch: object,
++    *,
++    num_reqs: int,
++) -> dict[str, object]:
++    if num_reqs not in {1, 4}:
++        raise RuntimeError(
++            "Ling exact-static dummy GDN state staging requires one or four requests"
++        )
++    multi_group = getattr(input_batch, "block_table", None)
++    block_tables = getattr(multi_group, "block_tables", None)
++    if not isinstance(block_tables, list) or not block_tables:
++        raise RuntimeError("Ling exact-static dummy block tables are unavailable")
++    gdn_tables = [
++        table
++        for table in block_tables
++        if getattr(table, "slot_mapping_mode", None) == SlotMappingMode.NONE
++    ]
++    if len(gdn_tables) != 3:
++        raise RuntimeError(
++            "Ling exact-static requires exactly three GDN state block tables: "
++            f"found={len(gdn_tables)}"
++        )
++    staged_tables: list[tuple[np.ndarray, np.ndarray]] = []
++    for group_index, table in enumerate(gdn_tables):
++        block_table_np = getattr(getattr(table, "block_table", None), "np", None)
++        num_blocks_per_row = getattr(table, "num_blocks_per_row", None)
++        if (
++            not isinstance(block_table_np, np.ndarray)
++            or block_table_np.dtype != np.int32
++            or block_table_np.ndim != 2
++            or block_table_np.shape[0] < num_reqs
++            or block_table_np.shape[1] < 1
++            or not isinstance(num_blocks_per_row, np.ndarray)
++            or num_blocks_per_row.dtype != np.int32
++            or num_blocks_per_row.shape[0] < num_reqs
++            or getattr(table, "max_num_blocks_per_req", 0) < 1
++        ):
++            raise RuntimeError(
++                "Ling exact-static dummy GDN block table contract drift: "
++                f"group={group_index}"
++            )
++        staged_tables.append((block_table_np, num_blocks_per_row))
++    state_indices = np.arange(num_reqs, dtype=np.int32)
++    for block_table_np, num_blocks_per_row in staged_tables:
++        block_table_np[:num_reqs, 0] = state_indices
++        num_blocks_per_row[:num_reqs] = 1
++    return {
++        "groups": 3,
++        "state_indices": tuple(int(value) for value in state_indices),
++    }
++
++LING_AUX_HIDDEN_STATE_LAYERS = (
++    2,
++    4,
++    6,
++    8,
++    10,
++    12,
++    14,
++    16,
++    18,
++    20,
++    22,
++    24,
++    25,
++)
++LING_AUX_VALIDATION_KINDS = frozenset({"real", "dummy", "capture", "replay"})
++
++
++def _validate_ling_aux_hidden_states_at_runner_boundary(
++    runner: object,
++    aux_hidden_states: list[torch.Tensor],
++    *,
++    expected_layers: tuple[int, ...],
++    expected_tokens: int,
++    hidden_size: int,
++    execution_kind: str,
++) -> None:
++    if expected_layers != LING_AUX_HIDDEN_STATE_LAYERS:
++        raise RuntimeError(
++            "Ling auxiliary hidden-state layer order drift: expected "
++            f"{LING_AUX_HIDDEN_STATE_LAYERS}, got {expected_layers}"
++        )
++    if execution_kind not in LING_AUX_VALIDATION_KINDS:
++        raise RuntimeError(
++            f"Ling auxiliary hidden-state execution kind is invalid: {execution_kind!r}"
++        )
++    if type(expected_tokens) is not int or expected_tokens <= 0:
++        raise RuntimeError("Ling auxiliary hidden-state token count must be positive")
++    if type(hidden_size) is not int or hidden_size <= 0:
++        raise RuntimeError("Ling auxiliary hidden-state width must be positive")
++    if len(aux_hidden_states) != len(expected_layers):
++        raise RuntimeError(
++            "Ling auxiliary hidden-state count drift: expected "
++            f"{len(expected_layers)}, got {len(aux_hidden_states)}"
++        )
++
++    expected_shape = (expected_tokens, hidden_size)
++    storage_pointers: set[int] = set()
++    finite_checks: list[torch.Tensor] = []
++    for slot, hidden_state in zip(expected_layers, aux_hidden_states, strict=True):
++        if hidden_state.dtype is not torch.bfloat16:
++            raise RuntimeError(
++                f"Ling auxiliary hidden state {slot} dtype drift: expected "
++                f"torch.bfloat16, got {hidden_state.dtype}"
++            )
++        if tuple(hidden_state.shape) != expected_shape:
++            raise RuntimeError(
++                f"Ling auxiliary hidden state {slot} shape drift: expected "
++                f"{expected_shape}, got {tuple(hidden_state.shape)}"
++            )
++        finite_checks.append(torch.isfinite(hidden_state).all())
++        storage_pointer = hidden_state.untyped_storage().data_ptr()
++        if storage_pointer in storage_pointers:
++            raise RuntimeError(
++                f"Ling auxiliary hidden state {slot} aliases another slot"
++            )
++        storage_pointers.add(storage_pointer)
++
++    if execution_kind == "capture":
++        pending_checks = getattr(
++            runner, "_ling_aux_pending_capture_finite_checks", None
++        )
++        if not isinstance(pending_checks, list):
++            raise RuntimeError(
++                "Ling auxiliary pending capture validations are unavailable"
++            )
++        pending_checks.append(tuple(finite_checks))
++        return
++
++    for slot, finite_check in zip(expected_layers, finite_checks, strict=True):
++        if not bool(finite_check):
++            raise RuntimeError(f"Ling auxiliary hidden state {slot} is non-finite")
++    _increment_ling_aux_validation_count(runner, execution_kind)
++
++
++def _increment_ling_aux_validation_count(runner: object, execution_kind: str) -> None:
++    counts = getattr(runner, "_ling_aux_validation_counts", None)
++    if not isinstance(counts, dict):
++        raise RuntimeError("Ling auxiliary runner validation counters are unavailable")
++    count = counts.get(execution_kind, 0)
++    if type(count) is not int or count < 0:
++        raise RuntimeError("Ling auxiliary runner validation counter drift")
++    counts[execution_kind] = count + 1
++
++
++def _finalize_ling_aux_capture_validation(runner: object) -> None:
++    pending_checks = getattr(runner, "_ling_aux_pending_capture_finite_checks", None)
++    if not isinstance(pending_checks, list) or not pending_checks:
++        raise RuntimeError("Ling auxiliary capture validation evidence is missing")
++    for finite_checks in pending_checks:
++        if len(finite_checks) != len(LING_AUX_HIDDEN_STATE_LAYERS):
++            raise RuntimeError("Ling auxiliary capture validation evidence drift")
++        for slot, finite_check in zip(
++            LING_AUX_HIDDEN_STATE_LAYERS, finite_checks, strict=True
++        ):
++            if not bool(finite_check):
++                raise RuntimeError(
++                    f"Ling auxiliary hidden state {slot} is non-finite during capture"
++                )
++        _increment_ling_aux_validation_count(runner, "capture")
++    pending_checks.clear()
++
++
++def _ling_aux_expected_layers(runner: object) -> tuple[int, ...]:
++    speculative_config = getattr(runner, "speculative_config", None)
++    draft_config = getattr(speculative_config, "draft_model_config", None)
++    hf_config = getattr(draft_config, "hf_config", None)
++    layers = getattr(hf_config, "eagle_aux_hidden_state_layer_ids", None)
++    if not isinstance(layers, (list, tuple)):
++        raise RuntimeError("Ling auxiliary hidden-state layer metadata is missing")
++    return tuple(layers)
++
++
++def _ling_exact_static_piecewise_capture_schedule(
++    runner: object,
++    descriptor: BatchDescriptor,
++    runtime_mode: CUDAGraphMode,
++) -> tuple[int, ...] | None:
++    if runtime_mode != CUDAGraphMode.PIECEWISE:
++        return None
++    if not getattr(runner, "use_aux_hidden_state_outputs", False):
++        return None
++
++    compilation_config = getattr(runner, "compilation_config", None)
++    scheduler_config = getattr(runner, "scheduler_config", None)
++    model_config = getattr(runner, "model_config", None)
++    expected = {
++        "mode": CompilationMode.VLLM_COMPILE,
++        "compile_sizes": [8_192],
++        "compile_ranges_endpoints": [],
++        "cudagraph_mode": CUDAGraphMode.PIECEWISE,
++        "cudagraph_capture_sizes": [8_192],
++        "cudagraph_copy_inputs": True,
++        "splitting_ops": ["vllm::unified_mla_attention_with_output"],
++    }
++    actual = {
++        key: getattr(compilation_config, key, None) for key in expected
++    }
++    if actual != expected:
++        raise RuntimeError(
++            "Ling exact-static PIECEWISE capture contract drift; expected "
++            f"{expected!r}, got {actual!r}. cudagraph_copy_inputs=True is required"
++        )
++    if (
++        getattr(scheduler_config, "max_num_batched_tokens", None) != 8_192
++        or getattr(model_config, "max_model_len", None) != 8_193
++        or _ling_aux_expected_layers(runner) != LING_AUX_HIDDEN_STATE_LAYERS
++    ):
++        raise RuntimeError("Ling exact-static PIECEWISE model contract drift")
++    descriptor_contract = (
++        descriptor.num_tokens,
++        descriptor.num_reqs,
++        descriptor.uniform,
++        descriptor.has_lora,
++        descriptor.num_active_loras,
++    )
++    if descriptor_contract != (8_192, None, False, False, 0):
++        raise RuntimeError(
++            "Ling exact-static PIECEWISE batch descriptor drift: "
++            f"{descriptor_contract!r}"
++        )
++    return _LING_STATIC_TEACHER_REQUEST_LENGTHS
++
++
++def _ling_for_cudagraph_capture_builder(
++    *,
++    runtime_mode: CUDAGraphMode,
++    is_graph_capturing: bool,
++    ling_static_gdn_phase: str | None,
++) -> bool:
++    if ling_static_gdn_phase is None:
++        return bool(is_graph_capturing or runtime_mode == CUDAGraphMode.FULL)
++    expected = {
++        "prepare": (CUDAGraphMode.NONE, False),
++        "prearm": (CUDAGraphMode.NONE, False),
++        "capture": (CUDAGraphMode.PIECEWISE, True),
++    }
++    actual = (runtime_mode, is_graph_capturing)
++    if ling_static_gdn_phase not in expected or actual != expected[ling_static_gdn_phase]:
++        raise RuntimeError(
++            "Ling exact-static builder capture phase drift: "
++            f"phase={ling_static_gdn_phase!r} actual={actual!r}"
++        )
++    return False
++
++
++def _validate_ling_static_split_mla_builder(
++    *,
++    builder: object,
++    layer_names: list[str],
++    splitting_ops: list[str] | None,
++) -> tuple[str, ...]:
++    if splitting_ops != ["vllm::unified_mla_attention_with_output"]:
++        raise RuntimeError(
++            "Ling exact-static PIECEWISE splitting_ops drift: "
++            f"{splitting_ops!r}"
++        )
++    builder_type = type(builder)
++    if (
++        builder_type.__module__
++        != "vllm.v1.attention.backends.mla.triton_mla"
++        or builder_type.__name__ != "TritonMLAMetadataBuilder"
++    ):
++        raise RuntimeError(
++            "Ling exact-static PIECEWISE Triton MLA provider drift: "
++            f"{builder_type.__module__}.{builder_type.__name__}"
++        )
++    expected = tuple(
++        f"model.layers.{index}.self_attn.attn"
++        for index in (3, 7, 11, 15, 19, 23)
++    )
++    actual = tuple(layer_names)
++    if actual != expected:
++        raise RuntimeError(
++            "Ling exact-static PIECEWISE requires exactly six MLA split layers: "
++            f"expected={expected!r} actual={actual!r}"
++        )
++    return actual
++
++
++def _is_ling_static_cache_only_builder(builder: object) -> bool:
++    builder_type = type(builder)
++    return (
++        builder_type.__module__
++        == "vllm.model_executor.models.extract_hidden_states"
++        and builder_type.__name__ == "CacheOnlyAttentionMetadataBuilder"
++    )
++
++
++def _validate_ling_static_cache_only_builder(
++    *,
++    builder: object,
++    layer_names: list[str],
++    splitting_ops: list[str] | None,
++) -> tuple[str, ...]:
++    if splitting_ops != ["vllm::unified_mla_attention_with_output"]:
++        raise RuntimeError(
++            "Ling exact-static PIECEWISE splitting_ops drift while binding "
++            f"CacheOnly storage metadata: {splitting_ops!r}"
++        )
++    if not _is_ling_static_cache_only_builder(builder):
++        builder_type = type(builder)
++        raise RuntimeError(
++            "Ling exact-static CacheOnly provider drift: "
++            f"{builder_type.__module__}.{builder_type.__name__}"
++        )
++    expected = ("cache_only_layers.24",)
++    actual = tuple(layer_names)
++    if actual != expected:
++        raise RuntimeError(
++            "Ling exact-static requires exactly one CacheOnly storage layer: "
++            f"expected={expected!r} actual={actual!r}"
++        )
++    return actual
++
++
++def _validate_ling_static_cache_only_metadata(
++    *,
++    metadata: object,
++    common_attn_metadata: CommonAttentionMetadata,
++) -> None:
++    metadata_type = type(metadata)
++    if (
++        metadata_type.__module__
++        != "vllm.model_executor.models.extract_hidden_states"
++        or metadata_type.__name__ != "CacheOnlyAttentionMetadata"
++    ):
++        raise RuntimeError(
++            "Ling exact-static CacheOnly metadata provider drift: "
++            f"{metadata_type.__module__}.{metadata_type.__name__}"
++        )
++    slot_mapping = getattr(metadata, "slot_mapping", None)
++    if slot_mapping is not common_attn_metadata.slot_mapping:
++        raise RuntimeError(
++            "Ling exact-static CacheOnly slot_mapping must alias the current "
++            "persistent common metadata buffer"
++        )
++
++
++def _reset_ling_kda_capture_validation(runner: object) -> None:
++    model = getattr(runner, "model", None)
++    modules_fn = getattr(model, "modules", None)
++    if not callable(modules_fn):
++        raise RuntimeError("Ling KDA CUDA Graph capture model modules are unavailable")
++    modules = [
++        module
++        for module in modules_fn()
++        if hasattr(module, "_ling_cudagraph_capture_calls")
++    ]
++    if len(modules) != 18:
++        raise RuntimeError(
++            "Ling exact-static capture requires 18 KDA layers, "
++            f"found {len(modules)}"
++        )
++    for module in modules:
++        count = getattr(module, "_ling_cudagraph_capture_calls")
++        if type(count) is not int or count < 0:
++            raise RuntimeError("Ling KDA CUDA Graph capture counter drift")
++        module._ling_cudagraph_capture_calls = 0
++
++
++def _finalize_ling_kda_capture_validation(runner: object) -> None:
++    model = getattr(runner, "model", None)
++    modules_fn = getattr(model, "modules", None)
++    if not callable(modules_fn):
++        raise RuntimeError("Ling KDA CUDA Graph capture model modules are unavailable")
++    modules = [
++        module
++        for module in modules_fn()
++        if hasattr(module, "_ling_cudagraph_capture_calls")
++    ]
++    counts = [getattr(module, "_ling_cudagraph_capture_calls") for module in modules]
++    if len(modules) != 18 or any(type(count) is not int or count != 1 for count in counts):
++        raise RuntimeError(
++            "Ling exact-static capture requires all 18 KDA layers to enter the "
++            f"CUDA Graph exactly once, got counts={counts!r}"
++        )
++    logger.info(
++        "Ling exact-static PIECEWISE captured all 18 KDA layers exactly once"
++    )
++    for module in modules:
++        module._ling_cudagraph_capture_calls = 0
++
+ 
+ def _get_parameter_for_reload(model: nn.Module, name: str) -> nn.Parameter:
+     """Resolve checkpoint names without changing the model's module tree."""
+@@ -617,6 +1522,12 @@ class GPUModelRunner(
+         self.encoder_cudagraph_manager: EncoderCudaGraphManager | None = None
+ 
+         self.use_aux_hidden_state_outputs = False
++        self._ling_aux_validation_counts: dict[str, int] = {
++            kind: 0 for kind in LING_AUX_VALIDATION_KINDS
++        }
++        self._ling_aux_pending_capture_finite_checks: list[
++            tuple[torch.Tensor, ...]
++        ] = []
+         # Set up speculative decoding.
+         # NOTE(Jiayi): currently we put the entire draft model on
+         # the last PP rank. This is not ideal if there are many
+@@ -2336,6 +3247,7 @@ class GPUModelRunner(
+         num_scheduled_tokens: dict[str, int] | None = None,
+         cascade_attn_prefix_lens: list[list[int]] | None = None,
+         slot_mappings: dict[int, torch.Tensor] | None = None,
++        ling_static_gdn_phase: str | None = None,
+     ) -> tuple[PerLayerAttnMetadata, CommonAttentionMetadata | None]:
+         """
+         Returns:
+@@ -2345,6 +3257,51 @@ class GPUModelRunner(
+         if len(self.kv_cache_config.kv_cache_groups) == 0:
+             return {}, None
+ 
++        if ling_static_gdn_phase is not None:
++            if ling_static_gdn_phase not in {
++                "prepare",
++                "prearm",
++                "capture",
++                "replay",
++            }:
++                raise RuntimeError(
++                    "Ling exact-static GDN phase drift: "
++                    f"{ling_static_gdn_phase!r}"
++                )
++            if ling_static_gdn_phase == "prearm":
++                bindings = getattr(self, "_ling_static_gdn_metadata", None)
++                lifecycles = getattr(self, "_ling_static_gdn_lifecycle", None)
++                if (
++                    not isinstance(bindings, dict)
++                    or not isinstance(lifecycles, dict)
++                    or len(bindings) != 3
++                    or set(lifecycles) != set(bindings)
++                    or any(state != "captured" for state in lifecycles.values())
++                ):
++                    raise RuntimeError(
++                        "Ling exact-static prearm requires exactly three captured "
++                        "GDN bindings"
++                    )
++            if (
++                not self.use_aux_hidden_state_outputs
++                or ubatch_slices is not None
++                or use_spec_decode
++                or cascade_attn_prefix_lens is not None
++                or num_tokens != 8_192
++                or num_reqs != 4
++                or num_tokens_padded not in {None, 8_192}
++                or num_reqs_padded not in {None, 4}
++                or max_query_len != 4_096
++                or self.cache_config.mamba_cache_mode != "none"
++            ):
++                raise RuntimeError(
++                    "Ling exact-static GDN build contract drift"
++                )
++            if for_cudagraph_capture:
++                raise RuntimeError(
++                    "Ling exact-static GDN/MLA builder capture flag drift"
++                )
++
+         num_tokens_padded = num_tokens_padded or num_tokens
+         num_reqs_padded = num_reqs_padded or num_reqs
+         assert num_reqs_padded is not None and num_tokens_padded is not None
+@@ -2517,6 +3474,9 @@ class GPUModelRunner(
+         cached_attn_metadata: dict[
+             tuple[KVCacheSpec, type[AttentionMetadataBuilder]], AttentionMetadata
+         ] = {}
++        ling_static_gdn_layer_names: set[str] = set()
++        ling_static_mla_layer_names: set[str] = set()
++        ling_static_cache_only_layer_names: set[str] = set()
+ 
+         def _build_attn_group_metadata(
+             kv_cache_gid: int,
+@@ -2563,7 +3523,95 @@ class GPUModelRunner(
+                         self.mamba_prev_last_scheduled_idx.gpu[:num_reqs_padded]
+                     )
+ 
+-            if for_cudagraph_capture:
++            if ling_static_gdn_phase is not None and isinstance(
++                builder, GDNAttentionMetadataBuilder
++            ):
++                if (
++                    ubid is not None
++                    or cascade_attn_prefix_len != 0
++                    or extra_attn_metadata_args
++                ):
++                    raise RuntimeError(
++                        "Ling exact-static GDN forbids ubatch/cascade/spec metadata"
++                    )
++                duplicate_layers = ling_static_gdn_layer_names.intersection(
++                    attn_group.layer_names
++                )
++                if duplicate_layers:
++                    raise RuntimeError(
++                        "Ling exact-static GDN layer assignment duplicated: "
++                        f"{sorted(duplicate_layers)!r}"
++                    )
++                ling_static_gdn_layer_names.update(attn_group.layer_names)
++                attn_metadata_i = _resolve_ling_static_gdn_metadata(
++                    runner=self,
++                    key=(kv_cache_gid, attn_gid),
++                    builder=builder,
++                    common_attn_metadata=common_attn_metadata,
++                    phase=ling_static_gdn_phase,
++                    extra_attn_metadata_args=extra_attn_metadata_args,
++                    state_capacity=_ling_exact_static_gdn_state_capacity(self),
++                )
++            elif ling_static_gdn_phase is not None and _is_ling_static_cache_only_builder(
++                builder
++            ):
++                if (
++                    ubid is not None
++                    or cascade_attn_prefix_len != 0
++                    or extra_attn_metadata_args
++                ):
++                    raise RuntimeError(
++                        "Ling exact-static CacheOnly metadata forbids "
++                        "ubatch/cascade/spec metadata"
++                    )
++                layer_names = _validate_ling_static_cache_only_builder(
++                    builder=builder,
++                    layer_names=attn_group.layer_names,
++                    splitting_ops=self.compilation_config.splitting_ops,
++                )
++                duplicate_layers = ling_static_cache_only_layer_names.intersection(
++                    layer_names
++                )
++                if duplicate_layers:
++                    raise RuntimeError(
++                        "Ling exact-static CacheOnly layer assignment duplicated: "
++                        f"{sorted(duplicate_layers)!r}"
++                    )
++                ling_static_cache_only_layer_names.update(layer_names)
++                attn_metadata_i = builder.build(
++                    common_prefix_len=0,
++                    common_attn_metadata=common_attn_metadata,
++                )
++                _validate_ling_static_cache_only_metadata(
++                    metadata=attn_metadata_i,
++                    common_attn_metadata=common_attn_metadata,
++                )
++            elif ling_static_gdn_phase is not None:
++                if (
++                    ubid is not None
++                    or cascade_attn_prefix_len != 0
++                    or extra_attn_metadata_args
++                ):
++                    raise RuntimeError(
++                        "Ling exact-static split MLA forbids ubatch/cascade/spec metadata"
++                    )
++                layer_names = _validate_ling_static_split_mla_builder(
++                    builder=builder,
++                    layer_names=attn_group.layer_names,
++                    splitting_ops=self.compilation_config.splitting_ops,
++                )
++                duplicate_layers = ling_static_mla_layer_names.intersection(layer_names)
++                if duplicate_layers:
++                    raise RuntimeError(
++                        "Ling exact-static MLA layer assignment duplicated: "
++                        f"{sorted(duplicate_layers)!r}"
++                    )
++                ling_static_mla_layer_names.update(layer_names)
++                attn_metadata_i = builder.build(
++                    common_prefix_len=0,
++                    common_attn_metadata=common_attn_metadata,
++                )
++            elif for_cudagraph_capture:
+                 attn_metadata_i = builder.build_for_cudagraph_capture(
+                     common_attn_metadata
+                 )
+@@ -2645,6 +3693,32 @@ class GPUModelRunner(
+                 else:
+                     _build_attn_group_metadata(kv_cache_gid, attn_gid, cm)
+ 
++        if (
++            ling_static_gdn_phase is not None
++            and len(ling_static_gdn_layer_names) != 18
++        ):
++            raise RuntimeError(
++                "Ling exact-static GDN requires metadata for exactly 18 layers, "
++                f"found {len(ling_static_gdn_layer_names)}"
++            )
++        if (
++            ling_static_gdn_phase is not None
++            and len(ling_static_mla_layer_names) != 6
++        ):
++            raise RuntimeError(
++                "Ling exact-static PIECEWISE requires metadata for exactly six MLA "
++                f"split layers, found {len(ling_static_mla_layer_names)}"
++            )
++        if (
++            ling_static_gdn_phase is not None
++            and ling_static_cache_only_layer_names != {"cache_only_layers.24"}
++        ):
++            raise RuntimeError(
++                "Ling exact-static requires metadata for exactly one CacheOnly "
++                "storage layer cache_only_layers.24, found "
++                f"{sorted(ling_static_cache_only_layer_names)!r}"
++            )
++
+         if spec_decode_common_attn_metadata is not None and (
+             num_reqs != num_reqs_padded or num_tokens != num_tokens_padded
+         ):
+@@ -4379,6 +5453,33 @@ class GPUModelRunner(
+                 num_tokens_across_dp,
+             )
+ 
++            ling_static_replay_schedule = (
++                _ling_exact_static_piecewise_capture_schedule(
++                    self,
++                    batch_desc,
++                    cudagraph_mode,
++                )
++            )
++            ling_static_gdn_phase = None
++            if ling_static_replay_schedule is not None:
++                actual_schedule = tuple(
++                    int(value) for value in num_scheduled_tokens_np.tolist()
++                )
++                if (
++                    actual_schedule != ling_static_replay_schedule
++                    or num_reqs != 4
++                    or num_tokens_unpadded != 8_192
++                    or max_num_scheduled_tokens != 4_096
++                    or should_ubatch
++                    or cascade_attn_prefix_lens is not None
++                    or scheduler_output.scheduled_spec_decode_tokens
++                    or scheduler_output.scheduled_encoder_inputs
++                ):
++                    raise RuntimeError(
++                        "Ling exact-static PIECEWISE replay schedule/context drift"
++                    )
++                ling_static_gdn_phase = "replay"
++
+             num_tokens_padded = batch_desc.num_tokens
+             num_reqs_padded = (
+                 batch_desc.num_reqs if batch_desc.num_reqs is not None else num_reqs
+@@ -4455,6 +5556,10 @@ class GPUModelRunner(
+                     )
+ 
+             use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
++            if ling_static_gdn_phase is not None and use_spec_decode:
++                raise RuntimeError(
++                    "Ling exact-static PIECEWISE replay forbids speculative decode"
++                )
+             ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
+ 
+             slot_mappings_by_group, slot_mappings = self._get_slot_mappings(
+@@ -4481,6 +5586,7 @@ class GPUModelRunner(
+                     num_scheduled_tokens=scheduler_output.num_scheduled_tokens,
+                     cascade_attn_prefix_lens=cascade_attn_prefix_lens,
+                     slot_mappings=slot_mappings_by_group,
++                    ling_static_gdn_phase=ling_static_gdn_phase,
+                 )
+             )
+ 
+@@ -4532,6 +5638,7 @@ class GPUModelRunner(
+                 defer_finalize=defer_kv_connector_finalize,
+             ) as kv_connector_output,
+         ):
++            ling_teacher_model_timing = _ling_teacher_model_execute_timing_start(self)
+             model_output = self._model_forward(
+                 input_ids=input_ids,
+                 positions=positions,
+@@ -4539,11 +5646,31 @@ class GPUModelRunner(
+                 inputs_embeds=inputs_embeds,
+                 **model_kwargs,
+             )
++            _ling_teacher_model_execute_timing_finish(
++                self, ling_teacher_model_timing
++            )
+ 
+         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
+             if self.use_aux_hidden_state_outputs:
+                 # True when EAGLE 3 is used.
+                 hidden_states, aux_hidden_states = model_output
++                if (
++                    self.speculative_config is not None
++                    and self.speculative_config.uses_extract_hidden_states()
++                ):
++                    execution_kind = (
++                        "replay"
++                        if cudagraph_mode == CUDAGraphMode.PIECEWISE
++                        else "real"
++                    )
++                    _validate_ling_aux_hidden_states_at_runner_boundary(
++                        self,
++                        aux_hidden_states,
++                        expected_layers=_ling_aux_expected_layers(self),
++                        expected_tokens=num_tokens_padded,
++                        hidden_size=self.model_config.get_hidden_size(),
++                        execution_kind=execution_kind,
++                    )
+             else:
+                 # Common case.
+                 hidden_states = model_output
+@@ -5917,6 +7044,8 @@ class GPUModelRunner(
+         num_active_loras: int = 0,
+         profile_seq_lens: int | None = None,
+         randomize_inputs: bool = False,
++        ling_static_num_scheduled_tokens: tuple[int, ...] | None = None,
++        ling_static_gdn_phase: str | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         """
+         Run a dummy forward pass to warm up/profile run or capture the
+@@ -5976,7 +7105,29 @@ class GPUModelRunner(
+         # has num_tokens in total.
+         assert num_tokens <= self.max_num_tokens
+         max_num_reqs = self.scheduler_config.max_num_seqs
+-        if create_mixed_batch:
++        ling_static_schedule = _ling_static_dummy_schedule(
++            num_tokens=num_tokens,
++            max_num_reqs=max_num_reqs,
++            requested=ling_static_num_scheduled_tokens,
++        )
++        if ling_static_schedule is None and ling_static_gdn_phase is not None:
++            raise RuntimeError(
++                "Ling exact-static schedule/GDN phase lifecycle drift"
++            )
++        if ling_static_gdn_phase not in {None, "prepare", "prearm", "capture"}:
++            raise RuntimeError(
++                f"Ling exact-static dummy GDN phase drift: {ling_static_gdn_phase!r}"
++            )
++        if ling_static_schedule is not None:
++            if uniform_decode or create_mixed_batch:
++                raise RuntimeError(
++                    "Ling teacher exact-static dummy cannot be decode or mixed"
++                )
++            num_scheduled_tokens = ling_static_schedule
++            num_reqs = len(ling_static_schedule)
++            max_query_len = int(ling_static_schedule.max())
++            num_scheduled_tokens_list = ling_static_schedule.tolist()
++        elif create_mixed_batch:
+             assert not uniform_decode
+             # Create mixed batch:
+             # first half decode tokens, second half one prefill
+@@ -6088,7 +7239,13 @@ class GPUModelRunner(
+             # If force_attention is True, we always capture attention.
+             # Otherwise, it only happens for cudagraph_runtime_mode=FULL.
+             if force_attention or cudagraph_runtime_mode == CUDAGraphMode.FULL:
+-                if profile_seq_lens is not None:
++                if ling_static_schedule is not None:
++                    if profile_seq_lens is not None or dcp_dummy_context_len != 0:
++                        raise RuntimeError(
++                            "Ling exact-static GDN forbids profile/DCP context drift"
++                        )
++                    seq_lens = _ling_static_seq_lens(ling_static_schedule)
++                elif profile_seq_lens is not None:
+                     seq_lens = profile_seq_lens  # type: ignore[assignment]
+                 elif create_mixed_batch:
+                     # In the mixed batch mode (used for FI warmup), we use
+@@ -6137,6 +7294,11 @@ class GPUModelRunner(
+                 # remove_request() are visible to the attention metadata
+                 # builder. Without this, stale block IDs from finished
+                 # requests can corrupt Mamba state.
++                if ling_static_schedule is not None:
++                    _stage_ling_static_dummy_gdn_state_rows(
++                        self.input_batch,
++                        num_reqs=num_reqs,
++                    )
+                 self.input_batch.block_table.commit_block_table(num_reqs_padded)
+ 
+                 pad_attn = cudagraph_runtime_mode == CUDAGraphMode.FULL
+@@ -6149,12 +7311,18 @@ class GPUModelRunner(
+                     # FULL replay reads capture-time metadata buffers. Re-stage them
+                     # from the zeroed dummy block tables instead of retaining state
+                     # indices from the previous real batch.
+-                    for_cudagraph_capture=(
+-                        is_graph_capturing
+-                        or cudagraph_runtime_mode == CUDAGraphMode.FULL
++                    for_cudagraph_capture=_ling_for_cudagraph_capture_builder(
++                        runtime_mode=cudagraph_runtime_mode,
++                        is_graph_capturing=is_graph_capturing,
++                        ling_static_gdn_phase=ling_static_gdn_phase,
+                     ),
+                     slot_mappings=slot_mappings_by_group,
+-                    use_spec_decode=self.speculative_config is not None,
++                    use_spec_decode=(
++                        False
++                        if ling_static_schedule is not None
++                        else self.speculative_config is not None
++                    ),
++                    ling_static_gdn_phase=ling_static_gdn_phase,
+                 )
+ 
+         with self.maybe_dummy_run_with_lora(
+@@ -6237,7 +7405,26 @@ class GPUModelRunner(
+                 )
+ 
+             if self.use_aux_hidden_state_outputs:
+-                hidden_states, _ = outputs
++                hidden_states, aux_hidden_states = outputs
++                if (
++                    self.speculative_config is not None
++                    and self.speculative_config.uses_extract_hidden_states()
++                ):
++                    execution_kind = (
++                        "capture"
++                        if is_graph_capturing
++                        else "replay"
++                        if cudagraph_runtime_mode == CUDAGraphMode.PIECEWISE
++                        else "dummy"
++                    )
++                    _validate_ling_aux_hidden_states_at_runner_boundary(
++                        self,
++                        aux_hidden_states,
++                        expected_layers=_ling_aux_expected_layers(self),
++                        expected_tokens=num_tokens_padded,
++                        hidden_size=self.model_config.get_hidden_size(),
++                        execution_kind=execution_kind,
++                    )
+             else:
+                 hidden_states = outputs
+ 
+@@ -6850,6 +8037,8 @@ class GPUModelRunner(
+                         encoder_memory_estimate / (1 << 20),
+                         encoder_graphs,
+                     )
++            if self.use_aux_hidden_state_outputs:
++                _finalize_ling_aux_capture_validation(self)
+         finally:
+             set_cudagraph_capturing_enabled(False)
+             CUDAGraphWrapper.clear_all_graphs()
+@@ -6967,6 +8156,9 @@ class GPUModelRunner(
+             torch.accelerator.synchronize()
+             end_free_gpu_memory = torch.accelerator.get_memory_info()[0]
+ 
++        if self.use_aux_hidden_state_outputs:
++            _finalize_ling_aux_capture_validation(self)
++
+         # Disable cudagraph capturing globally, so any unexpected cudagraph
+         # capturing will be detected and raise an error after here.
+         # Note: We don't put it into graph_capture context manager because
+@@ -7005,7 +8197,19 @@ class GPUModelRunner(
+             profiler = nullcontext()
+         if num_warmups is None:
+             num_warmups = self.compilation_config.cudagraph_num_of_warmups
+-        force_attention = cudagraph_runtime_mode == CUDAGraphMode.FULL
++        ling_static_schedule = _ling_exact_static_piecewise_capture_schedule(
++            self,
++            desc,
++            cudagraph_runtime_mode,
++        )
++        force_attention = (
++            cudagraph_runtime_mode == CUDAGraphMode.FULL
++            or ling_static_schedule is not None
++        )
++        if ling_static_schedule is not None and num_warmups != 1:
++            raise RuntimeError(
++                "Ling exact-static PIECEWISE requires exactly one metadata warmup"
++            )
+         for _ in range(num_warmups):
+             self._dummy_run(
+                 desc.num_tokens,
+@@ -7017,6 +8221,10 @@ class GPUModelRunner(
+                 remove_lora=False,
+                 num_active_loras=desc.num_active_loras,
+                 profile_seq_lens=profile_seq_lens,
++                ling_static_num_scheduled_tokens=ling_static_schedule,
++                ling_static_gdn_phase=(
++                    "prepare" if ling_static_schedule is not None else None
++                ),
+             )
+         if num_warmups > 0:
+             # Warmups may use auxiliary streams. Ensure all of their work has
+@@ -7028,9 +8236,12 @@ class GPUModelRunner(
+                 f"capture_{desc.num_tokens}_{cudagraph_runtime_mode.name}"
+             ),
+         ):
++            if ling_static_schedule is not None:
++                _reset_ling_kda_capture_validation(self)
+             self._dummy_run(
+                 desc.num_tokens,
+                 cudagraph_runtime_mode=cudagraph_runtime_mode,
++                force_attention=force_attention,
+                 uniform_decode=desc.uniform,
+                 allow_microbatching=allow_microbatching,
+                 skip_eplb=True,
+@@ -7038,7 +8249,13 @@ class GPUModelRunner(
+                 num_active_loras=desc.num_active_loras,
+                 is_graph_capturing=True,
+                 profile_seq_lens=profile_seq_lens,
++                ling_static_num_scheduled_tokens=ling_static_schedule,
++                ling_static_gdn_phase=(
++                    "capture" if ling_static_schedule is not None else None
++                ),
+             )
++            if ling_static_schedule is not None:
++                _finalize_ling_kda_capture_validation(self)
+ 
+     def _capture_cudagraphs(
+         self,
+@@ -7536,9 +8753,12 @@ class GPUModelRunner(
                      # each block's bytes into its conv/ssm state views. Keeping
                      # one tensor per layer lets the KV connector register it
                      # without special-casing Mamba.
@@ -841,3 +3374,898 @@ index 43f5c4532..0741a4e4e 100644
                  else:
                      raise NotImplementedError
  
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index bee85c6ec..ac41745b3 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -4,7 +4,9 @@
+ 
+ import gc
+ import os
++import stat
+ import time
++import traceback
+ from collections.abc import Callable
+ from contextlib import AbstractContextManager, contextmanager, nullcontext
+ from datetime import timedelta
+@@ -87,6 +89,729 @@ from .utils import request_memory
+ 
+ logger = init_logger(__name__)
+ 
++_LING_PREARM_RESET_VALIDATION_CHUNK_BYTES = 64 * 1024 * 1024
++_LING_CACHE_PREPARATION_ATTESTATION_MARKER = (
++    ".ling-teacher-cache-preparation-attestation"
++)
++_LING_CACHE_PREPARATION_ATTESTATION_PATTERN = re.compile(
++    r"ling-teacher-prep-v1:([0-9a-f]{64}):([0-9a-f]{64})"
++)
++
++
++def _ling_cache_preparation_marker_path() -> str | None:
++    raw_root = os.environ.get("VLLM_CACHE_ROOT")
++    if raw_root is None:
++        return None
++    if not os.path.isabs(raw_root):
++        raise RuntimeError("Ling teacher VLLM_CACHE_ROOT must be absolute")
++    try:
++        root_metadata = os.lstat(raw_root)
++    except FileNotFoundError as error:
++        raise RuntimeError("Ling teacher VLLM_CACHE_ROOT does not exist") from error
++    if not stat.S_ISDIR(root_metadata.st_mode) or stat.S_ISLNK(root_metadata.st_mode):
++        raise RuntimeError("Ling teacher VLLM_CACHE_ROOT must be a real directory")
++    if root_metadata.st_uid != os.getuid():
++        raise RuntimeError("Ling teacher VLLM_CACHE_ROOT must be owned by this uid")
++    return os.path.join(raw_root, _LING_CACHE_PREPARATION_ATTESTATION_MARKER)
++
++
++def _consume_ling_cache_preparation_attestation() -> str | None:
++    marker = _ling_cache_preparation_marker_path()
++    if marker is None:
++        return None
++    try:
++        marker_metadata = os.lstat(marker)
++    except FileNotFoundError:
++        return None
++    if (
++        not stat.S_ISREG(marker_metadata.st_mode)
++        or stat.S_IMODE(marker_metadata.st_mode) != 0o600
++        or marker_metadata.st_uid != os.getuid()
++        or marker_metadata.st_nlink != 1
++    ):
++        raise RuntimeError("Ling teacher cache preparation marker is unsafe")
++    descriptor = os.open(marker, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
++    try:
++        opened_metadata = os.fstat(descriptor)
++        if (
++            opened_metadata.st_dev != marker_metadata.st_dev
++            or opened_metadata.st_ino != marker_metadata.st_ino
++        ):
++            raise RuntimeError(
++                "Ling teacher cache preparation marker identity changed during open"
++            )
++        payload = os.read(descriptor, 512)
++        if len(payload) == 512 or os.read(descriptor, 1):
++            raise RuntimeError("Ling teacher cache preparation marker is oversized")
++        observed_metadata = os.lstat(marker)
++        if (
++            observed_metadata.st_dev != marker_metadata.st_dev
++            or observed_metadata.st_ino != marker_metadata.st_ino
++        ):
++            raise RuntimeError(
++                "Ling teacher cache preparation marker identity changed before consume"
++            )
++        os.unlink(marker)
++        directory_descriptor = os.open(
++            os.path.dirname(marker),
++            os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY,
++        )
++        try:
++            os.fsync(directory_descriptor)
++        finally:
++            os.close(directory_descriptor)
++    finally:
++        os.close(descriptor)
++    try:
++        raw_attestation = payload.decode("ascii")
++    except UnicodeDecodeError as error:
++        raise RuntimeError(
++            "Ling teacher cache preparation attestation is invalid"
++        ) from error
++    if not raw_attestation.endswith("\n") or "\n" in raw_attestation[:-1]:
++        raise RuntimeError("Ling teacher cache preparation attestation is invalid")
++    raw_attestation = raw_attestation[:-1]
++    match = _LING_CACHE_PREPARATION_ATTESTATION_PATTERN.fullmatch(raw_attestation)
++    if match is None:
++        raise RuntimeError("Ling teacher cache preparation attestation is invalid")
++    logger.info(
++        "Consumed Ling teacher cache preparation attestation: "
++        "runtime_receipt_sha256=%s cache_identity_sha256=%s",
++        match.group(1),
++        match.group(2),
++    )
++    return raw_attestation
++
++
++def _is_ling_teacher_workload(vllm_config: VllmConfig) -> bool:
++    return bool(
++        vllm_config.parallel_config.worker_extension_cls
++        == "benchmark_ling_teacher_prefill.LingTeacherWorkerExtension"
++        and vllm_config.speculative_config is not None
++        and vllm_config.speculative_config.uses_extract_hidden_states()
++        and vllm_config.scheduler_config.max_num_batched_tokens == 8_192
++        and vllm_config.model_config is not None
++        and vllm_config.model_config.max_model_len == 8_193
++    )
++
++
++def _is_ling_exact_static_teacher(vllm_config: VllmConfig) -> bool:
++    return bool(
++        _is_ling_teacher_workload(vllm_config)
++        and vllm_config.compilation_config.mode == CompilationMode.VLLM_COMPILE
++    )
++
++
++_LING_MLA_SPLITTING_OP = "vllm::unified_mla_attention_with_output"
++_LING_PLATFORM_ATTENTION_OPS_PREIMAGE = (
++    "vllm::unified_attention_with_output",
++    _LING_MLA_SPLITTING_OP,
++    "vllm::mamba_mixer2",
++    "vllm::mamba_mixer",
++    "vllm::short_conv",
++    "vllm::linear_attention",
++    "vllm::qwen_gdn_attention_core",
++    "vllm::gdn_attention_core_xpu",
++    "vllm::olmo_hybrid_gdn_full_forward",
++    "vllm::sparse_attn_indexer",
++    "vllm::rocm_aiter_sparse_attn_indexer",
++    "vllm::deepseek_v4_attention",
++    "vllm::hpc_rope_norm_forward",
++)
++
++
++def _configure_ling_piecewise_mla_dispatch(vllm_config: VllmConfig) -> bool:
++    if not _is_ling_teacher_workload(vllm_config):
++        return False
++    compilation = vllm_config.compilation_config
++    if (
++        compilation.mode != CompilationMode.VLLM_COMPILE
++        or compilation.cudagraph_mode != CUDAGraphMode.PIECEWISE
++    ):
++        return False
++    if compilation.splitting_ops != [_LING_MLA_SPLITTING_OP]:
++        raise RuntimeError(
++            "Ling exact-static PIECEWISE splitting_ops drift: "
++            f"{compilation.splitting_ops!r}"
++        )
++    if tuple(compilation._attention_ops) != _LING_PLATFORM_ATTENTION_OPS_PREIMAGE:
++        raise RuntimeError(
++            "Ling exact-static PIECEWISE platform attention-op preimage drift: "
++            f"{compilation._attention_ops!r}"
++        )
++    compilation._attention_ops = [_LING_MLA_SPLITTING_OP]
++    if not compilation.is_attention_compiled_piecewise():
++        raise RuntimeError(
++            "Ling exact-static PIECEWISE MLA dispatcher contract was not activated"
++        )
++    logger.info(
++        "Ling exact-static PIECEWISE dispatcher bound to one MLA op and six "
++        "model occurrences"
++    )
++    return True
++
++
++def _ling_triton_compilation_event_identity(kwargs: dict[str, Any]) -> str:
++    src = kwargs.get("src")
++    kernel = getattr(src, "name", None)
++    if not isinstance(kernel, str) or not kernel:
++        metadata = kwargs.get("metadata")
++        kernel = metadata.get("name") if isinstance(metadata, dict) else None
++    if not isinstance(kernel, str) or not kernel:
++        kernel = "<unknown>"
++    source = getattr(src, "path", None)
++    if not isinstance(source, str) or not source:
++        source = getattr(getattr(src, "fn", None), "__module__", None)
++    if not isinstance(source, str) or not source:
++        source = "<unknown>"
++    callsite = "<unknown>"
++    for frame in reversed(traceback.extract_stack(limit=32)[:-1]):
++        if frame.filename.endswith("/triton/compiler/compiler.py"):
++            continue
++        if frame.filename == __file__:
++            continue
++        callsite = f"{frame.filename}:{frame.lineno}:{frame.name}"
++        break
++    return f"kernel={kernel} source={source} callsite={callsite}"
++
++
++def _install_ling_teacher_triton_compilation_listener(
++    owner: Any,
++    vllm_config: VllmConfig,
++    *,
++    preparation_attestation: str | None,
++) -> None:
++    owner._ling_triton_listener_state = None
++    if not _is_ling_teacher_workload(vllm_config):
++        return
++    compilation_config = vllm_config.compilation_config
++    if compilation_config.mode == CompilationMode.VLLM_COMPILE:
++        if (
++            compilation_config.compile_sizes != [8_192]
++            or compilation_config.compile_ranges_endpoints != []
++        ):
++            raise RuntimeError(
++                "Ling teacher persistent Triton listener requires the exact-static "
++                "compile contract"
++            )
++    elif compilation_config.mode == CompilationMode.NONE:
++        if (
++            compilation_config.compile_sizes != []
++            or compilation_config.compile_ranges_endpoints != [8_192]
++            or compilation_config.cudagraph_mode != CUDAGraphMode.NONE
++        ):
++            raise RuntimeError(
++                "Ling teacher persistent Triton listener requires the exact eager "
++                "oracle contract"
++            )
++    else:
++        raise RuntimeError(
++            "Ling teacher persistent Triton listener found an unsupported mode: "
++            f"{compilation_config.mode!r}"
++        )
++    if vllm_config.observability_config.jit_monitor_mode != "error":
++        raise RuntimeError(
++            "Ling teacher persistent Triton listener requires jit_monitor_mode=error"
++        )
++    if (
++        preparation_attestation is not None
++        and _LING_CACHE_PREPARATION_ATTESTATION_PATTERN.fullmatch(
++            preparation_attestation
++        )
++        is None
++    ):
++        raise RuntimeError("Ling teacher cache preparation attestation is invalid")
++
++    from triton import knobs
++
++    previous_listener = knobs.compilation.listener
++    state: dict[str, Any] = {
++        "phase": "initializing",
++        "hits": 0,
++        "misses": 0,
++        "preparation": preparation_attestation is not None,
++        "previous_listener": previous_listener,
++        "listener": None,
++        "restored": False,
++    }
++
++    def record_compilation(**kwargs: Any) -> None:
++        cache_hit = kwargs.get("cache_hit")
++        if type(cache_hit) is not bool:
++            raise RuntimeError("Triton compilation listener omitted cache_hit evidence")
++        if cache_hit:
++            state["hits"] += 1
++        else:
++            state["misses"] += 1
++        if previous_listener is not None:
++            previous_listener(**kwargs)
++        if not cache_hit and not state["preparation"]:
++            identity = _ling_triton_compilation_event_identity(kwargs)
++            raise RuntimeError(
++                "Ling teacher candidate Triton compiler cache miss during "
++                f"{state['phase']}: {identity}"
++            )
++
++    state["listener"] = record_compilation
++    owner._ling_triton_listener_state = state
++    knobs.compilation.listener = record_compilation
++    logger.info(
++        "Ling teacher persistent Triton compiler listener installed: "
++        "phase=initializing preparation=%s",
++        state["preparation"],
++    )
++
++
++def _set_ling_teacher_triton_listener_phase(owner: Any, phase: str) -> None:
++    state = getattr(owner, "_ling_triton_listener_state", None)
++    if state is None:
++        return
++    if phase not in {"prearm", "monitor_arming", "service", "shutdown"}:
++        raise RuntimeError(f"Invalid Ling teacher Triton listener phase: {phase}")
++    if state["restored"]:
++        raise RuntimeError("Ling teacher Triton listener was restored before service")
++    state["phase"] = phase
++    logger.info(
++        "Ling teacher persistent Triton compiler listener phase=%s hits=%d misses=%d",
++        phase,
++        state["hits"],
++        state["misses"],
++    )
++
++
++def _restore_ling_teacher_triton_compilation_listener(owner: Any) -> None:
++    state = getattr(owner, "_ling_triton_listener_state", None)
++    if state is None or state["restored"]:
++        return
++    from triton import knobs
++
++    if knobs.compilation.listener is not state["listener"]:
++        raise RuntimeError(
++            "Ling teacher persistent Triton compiler listener was displaced"
++        )
++    knobs.compilation.listener = state["previous_listener"]
++    state["restored"] = True
++    state["phase"] = "shutdown"
++    logger.info(
++        "Ling teacher persistent Triton compiler listener restored: "
++        "hits=%d misses=%d preparation=%s",
++        state["hits"],
++        state["misses"],
++        state["preparation"],
++    )
++
++
++def _ling_post_compile_dummy_shape(
++    vllm_config: VllmConfig,
++    *,
++    default_tokens: int,
++) -> tuple[int, int]:
++    if type(default_tokens) is not int or default_tokens < 1:
++        raise RuntimeError("post-compile dummy token count must be a positive integer")
++
++    compilation_config = vllm_config.compilation_config
++    if (
++        not _is_ling_exact_static_teacher(vllm_config)
++        or compilation_config.mode != CompilationMode.VLLM_COMPILE
++    ):
++        return default_tokens, default_tokens
++    if (
++        compilation_config.compile_sizes != [8_192]
++        or compilation_config.compile_ranges_endpoints != []
++    ):
++        raise RuntimeError(
++            "Ling teacher post-compile dummy violates exact-static compile contract: "
++            f"sizes={compilation_config.compile_sizes!r}, "
++            f"endpoints={compilation_config.compile_ranges_endpoints!r}"
++        )
++    return 8_192, default_tokens
++
++
++def _reset_ling_exact_static_prearm_state(model_runner: Any) -> dict[str, int]:
++    """Restore every cache resource touched by the exact pre-service dummy."""
++    kv_cache_config = getattr(model_runner, "kv_cache_config", None)
++    groups = getattr(kv_cache_config, "kv_cache_groups", None)
++    if not groups:
++        raise RuntimeError("Ling teacher prearm reset found no KV cache groups")
++    runner_entries = getattr(model_runner, "kv_caches", None)
++    if not isinstance(runner_entries, list) or not runner_entries:
++        raise RuntimeError("Ling teacher prearm reset found no runner KV backings")
++
++    def tensors_in(entry: Any, *, label: str) -> list[torch.Tensor]:
++        if isinstance(entry, torch.Tensor):
++            tensors = [entry]
++        elif isinstance(entry, (list, tuple)) and entry:
++            tensors = list(entry)
++        else:
++            raise RuntimeError(f"Ling teacher prearm reset invalid cache {label}")
++        if not all(isinstance(tensor, torch.Tensor) for tensor in tensors):
++            raise RuntimeError(
++                f"Ling teacher prearm reset found a non-tensor cache in {label}"
++            )
++        if any(tensor.numel() == 0 for tensor in tensors):
++            raise RuntimeError(
++                f"Ling teacher prearm reset found an empty cache tensor in {label}"
++            )
++        return tensors
++
++    def storage_key(tensor: torch.Tensor) -> tuple[str, int, int]:
++        storage = tensor.untyped_storage()
++        if storage.nbytes() <= 0:
++            raise RuntimeError("Ling teacher prearm reset found empty cache storage")
++        return str(tensor.device), storage.data_ptr(), storage.nbytes()
++
++    runner_backings: dict[tuple[str, int, int], torch.Tensor] = {}
++    for entry_idx, entry in enumerate(runner_entries):
++        for tensor in tensors_in(entry, label=f"runner entry {entry_idx}"):
++            runner_backings.setdefault(storage_key(tensor), tensor)
++
++    forward_context = getattr(
++        getattr(model_runner, "compilation_config", None),
++        "static_forward_context",
++        None,
++    )
++    if not isinstance(forward_context, dict):
++        raise RuntimeError("Ling teacher prearm reset has no static forward context")
++
++    expected_layers: list[str] = []
++    covered_backings: set[tuple[str, int, int]] = set()
++    mamba_state_shapes = 0
++    for group_idx, group in enumerate(groups):
++        layer_names = getattr(group, "layer_names", None)
++        if not isinstance(layer_names, list) or not layer_names:
++            raise RuntimeError(
++                f"Ling teacher prearm reset found empty KV cache group {group_idx}"
++            )
++        group_backings: set[tuple[str, int, int]] = set()
++        for layer_name in layer_names:
++            if layer_name in expected_layers:
++                raise RuntimeError(
++                    "Ling teacher prearm reset found duplicate KV cache layer: "
++                    f"{layer_name}"
++                )
++            expected_layers.append(layer_name)
++            layer = forward_context.get(layer_name)
++            if layer is None or not hasattr(layer, "kv_cache"):
++                raise RuntimeError(
++                    "Ling teacher prearm reset missing bound cache layer: "
++                    f"{layer_name}"
++                )
++            layer_tensors = tensors_in(
++                layer.kv_cache,
++                label=f"bound layer {layer_name}",
++            )
++            get_state_shape = getattr(layer, "get_state_shape", None)
++            if callable(get_state_shape):
++                expected_shapes = tuple(tuple(shape) for shape in get_state_shape())
++                actual_shapes = tuple(
++                    tuple(tensor.shape[1:]) for tensor in layer_tensors
++                )
++                if actual_shapes != expected_shapes:
++                    raise RuntimeError(
++                        "Ling teacher prearm reset Mamba/KDA shape drift for "
++                        f"{layer_name}: expected={expected_shapes!r}, "
++                        f"actual={actual_shapes!r}"
++                    )
++                mamba_state_shapes += len(expected_shapes)
++            for tensor in layer_tensors:
++                key = storage_key(tensor)
++                if key not in runner_backings:
++                    raise RuntimeError(
++                        "Ling teacher prearm reset found a bound cache view that "
++                        f"does not alias a runner backing: {layer_name}"
++                    )
++                group_backings.add(key)
++        if not group_backings:
++            raise RuntimeError(
++                f"Ling teacher prearm reset left KV cache group {group_idx} uncovered"
++            )
++        covered_backings.update(group_backings)
++
++    orphaned = set(runner_backings) - covered_backings
++    if orphaned:
++        raise RuntimeError(
++            "Ling teacher prearm reset found runner backings outside the KV group "
++            f"alias closure: count={len(orphaned)}"
++        )
++
++    input_batch = getattr(model_runner, "input_batch", None)
++    if (
++        input_batch is None
++        or input_batch.num_reqs != 0
++        or input_batch.req_ids
++        or input_batch.req_id_to_index
++    ):
++        raise RuntimeError(
++            "Ling teacher prearm reset requires an empty pre-service input batch"
++        )
++    if getattr(model_runner, "mamba_state_idx", None) != {}:
++        raise RuntimeError(
++            "Ling teacher prearm reset found live Mamba request-state metadata"
++        )
++    if getattr(model_runner, "_mamba_bufs", None) is not None:
++        raise RuntimeError(
++            "Ling teacher prearm reset cannot prove coverage of align-mode "
++            "Mamba buffers"
++        )
++    if getattr(model_runner, "mamba_prev_last_scheduled_idx", None) is not None:
++        raise RuntimeError(
++            "Ling teacher prearm reset cannot prove coverage of speculative "
++            "Mamba metadata"
++        )
++
++    total_bytes = 0
++    has_accelerator_backing = False
++    for tensor in runner_backings.values():
++        storage = tensor.untyped_storage()
++        byte_view = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
++            storage,
++            0,
++            (storage.nbytes(),),
++        )
++        byte_view.zero_()
++        total_bytes += storage.nbytes()
++        has_accelerator_backing |= tensor.device.type != "cpu"
++
++    input_batch.block_table.clear()
++    block_tables = getattr(input_batch.block_table, "block_tables", None)
++    if not isinstance(block_tables, list) or len(block_tables) != len(groups):
++        raise RuntimeError(
++            "Ling teacher prearm reset block-table/KV-group count drift"
++        )
++    for group_idx, block_table in enumerate(block_tables):
++        num_blocks = getattr(block_table, "num_blocks_per_row", None)
++        if not isinstance(num_blocks, np.ndarray):
++            raise RuntimeError(
++                f"Ling teacher prearm reset missing block counts for group {group_idx}"
++            )
++        num_blocks.fill(0)
++        block_table.slot_mapping.cpu.fill_(-1)
++        block_table.slot_mapping.gpu.fill_(-1)
++
++    if has_accelerator_backing:
++        torch.accelerator.synchronize()
++
++    validation_chunk_bytes = _LING_PREARM_RESET_VALIDATION_CHUNK_BYTES
++    if type(validation_chunk_bytes) is not int or validation_chunk_bytes < 1:
++        raise RuntimeError(
++            "Ling teacher prearm reset validation chunk size must be positive"
++        )
++    for key, tensor in runner_backings.items():
++        storage = tensor.untyped_storage()
++        byte_view = torch.empty(0, dtype=torch.uint8, device=tensor.device).set_(
++            storage,
++            0,
++            (storage.nbytes(),),
++        )
++        for offset in range(0, byte_view.numel(), validation_chunk_bytes):
++            chunk = byte_view[offset : offset + validation_chunk_bytes]
++            if torch.count_nonzero(chunk).item() != 0:
++                raise RuntimeError(
++                    "Ling teacher prearm reset failed chunked zero validation for "
++                    f"backing {key!r} at byte offset {offset}"
++                )
++    for group_idx, block_table in enumerate(block_tables):
++        if (
++            np.count_nonzero(block_table.num_blocks_per_row)
++            or torch.count_nonzero(block_table.block_table.cpu).item()
++            or torch.count_nonzero(block_table.block_table.gpu).item()
++            or not torch.all(block_table.slot_mapping.cpu == -1).item()
++            or not torch.all(block_table.slot_mapping.gpu == -1).item()
++        ):
++            raise RuntimeError(
++                f"Ling teacher prearm reset metadata validation failed for group "
++                f"{group_idx}"
++            )
++
++    evidence = {
++        "groups": len(groups),
++        "layers": len(expected_layers),
++        "backings": len(runner_backings),
++        "bytes": total_bytes,
++        "mamba_state_shapes": mamba_state_shapes,
++        # Every logical view aliases a fully bitwise-zero backing. Floating
++        # views therefore contain only finite +0 values without allocating a
++        # backing-sized bool tensor for torch.isfinite.
++        "finite_from_bitwise_zero": len(expected_layers),
++    }
++    logger.info("Ling teacher exact-static prearm reset evidence: %s", evidence)
++    return evidence
++
++
++def _run_ling_exact_static_prearm(
++    vllm_config: VllmConfig,
++    model_runner: Any,
++    *,
++    preparation_attestation: str | None = None,
++    persistent_listener_state: dict[str, Any] | None = None,
++) -> bool:
++    residual_attestation = _consume_ling_cache_preparation_attestation()
++    if residual_attestation is not None:
++        raise RuntimeError(
++            "Ling teacher cache preparation attestation was not consumed during "
++            "worker construction"
++        )
++    if (
++        preparation_attestation is not None
++        and _LING_CACHE_PREPARATION_ATTESTATION_PATTERN.fullmatch(
++            preparation_attestation
++        )
++        is None
++    ):
++        raise RuntimeError("Ling teacher cache preparation attestation is invalid")
++    if not _is_ling_teacher_workload(vllm_config):
++        if preparation_attestation is not None:
++            raise RuntimeError(
++                "Ling teacher cache preparation attestation reached a non-Ling "
++                "teacher workload"
++            )
++        return False
++    compilation_config = vllm_config.compilation_config
++    if compilation_config.mode == CompilationMode.VLLM_COMPILE:
++        if not _is_ling_exact_static_teacher(vllm_config):
++            raise RuntimeError("Ling teacher compile prearm lost exact-static mode")
++    elif compilation_config.mode == CompilationMode.NONE:
++        if (
++            compilation_config.compile_sizes != []
++            or compilation_config.compile_ranges_endpoints != [8_192]
++            or compilation_config.cudagraph_mode != CUDAGraphMode.NONE
++        ):
++            raise RuntimeError("Ling teacher eager prearm contract drift")
++    else:
++        raise RuntimeError(
++            "Ling teacher prearm found an unsupported compilation mode: "
++            f"{compilation_config.mode!r}"
++        )
++    if vllm_config.observability_config.jit_monitor_mode != "error":
++        raise RuntimeError(
++            "Ling teacher exact-static prearm requires jit_monitor_mode=error"
++        )
++    if getattr(model_runner, "_ling_exact_static_prearm_state", None) is not None:
++        raise RuntimeError("Ling teacher exact-static prearm was invoked more than once")
++    model_runner._ling_exact_static_prearm_state = "prearming"
++    _ling_post_compile_dummy_shape(vllm_config, default_tokens=1)
++    formal_request_lengths = (4_096, 2_048, 1_024, 1_024)
++    production_request_lengths = (8_192,)
++    from triton import knobs
++
++    cache_events: list[bool] = []
++    previous_listener = knobs.compilation.listener
++    is_piecewise = (
++        compilation_config.mode == CompilationMode.VLLM_COMPILE
++        and compilation_config.cudagraph_mode == CUDAGraphMode.PIECEWISE
++    )
++    lifecycles_before = getattr(
++        model_runner, "_ling_static_gdn_lifecycle", None
++    )
++    piecewise_started_from_captured = (
++        isinstance(lifecycles_before, dict)
++        and len(lifecycles_before) == 3
++        and all(state == "captured" for state in lifecycles_before.values())
++    )
++
++    def record_cache_event(**kwargs: Any) -> None:
++        cache_hit = kwargs.get("cache_hit")
++        if type(cache_hit) is not bool:
++            raise RuntimeError("Triton compilation listener omitted cache_hit evidence")
++        cache_events.append(cache_hit)
++        if previous_listener is not None:
++            previous_listener(**kwargs)
++
++    knobs.compilation.listener = record_cache_event
++    leaked_attestation = None
++    schedules = (
++        (formal_request_lengths,)
++        if is_piecewise
++        else (formal_request_lengths, production_request_lengths)
++    )
++    try:
++        for request_lengths in schedules:
++            dummy_kwargs = {
++                "num_tokens": sum(request_lengths),
++                "force_attention": True,
++                "skip_eplb": True,
++                "cudagraph_runtime_mode": CUDAGraphMode.NONE,
++                "ling_static_num_scheduled_tokens": request_lengths,
++            }
++            if is_piecewise:
++                dummy_kwargs["ling_static_gdn_phase"] = "prearm"
++            hidden_states, last_hidden_states = model_runner._dummy_run(**dummy_kwargs)
++            if (
++                hidden_states.shape[0] != 8_192
++                or last_hidden_states.shape[0] != len(request_lengths)
++            ):
++                raise RuntimeError(
++                    "Ling teacher exact-static prearm output shape drift: expected "
++                    f"8192 model rows and {len(request_lengths)} request rows, got "
++                    f"{hidden_states.shape[0]} and {last_hidden_states.shape[0]}"
++                )
++            residual_attestation = _consume_ling_cache_preparation_attestation()
++            if residual_attestation is not None:
++                leaked_attestation = residual_attestation
++                break
++    finally:
++        knobs.compilation.listener = previous_listener
++        residual_attestation = _consume_ling_cache_preparation_attestation()
++        if residual_attestation is not None:
++            leaked_attestation = residual_attestation
++    if leaked_attestation is not None:
++        model_runner._ling_exact_static_prearm_state = "failed"
++        raise RuntimeError(
++            "Ling teacher cache preparation attestation leaked after consumption"
++        )
++    if not cache_events:
++        lifecycles_after = getattr(
++            model_runner, "_ling_static_gdn_lifecycle", None
++        )
++        if (
++            not is_piecewise
++            or not piecewise_started_from_captured
++            or not isinstance(lifecycles_after, dict)
++            or len(lifecycles_after) != 3
++            or all(
++                state == "prearmed" for state in lifecycles_after.values()
++            ) is not True
++            or not isinstance(persistent_listener_state, dict)
++            or persistent_listener_state.get("phase") != "prearm"
++            or persistent_listener_state.get("listener") is not previous_listener
++            or persistent_listener_state.get("restored") is not False
++            or persistent_listener_state.get("preparation")
++            is not (preparation_attestation is not None)
++            or type(persistent_listener_state.get("hits")) is not int
++            or type(persistent_listener_state.get("misses")) is not int
++            or persistent_listener_state["hits"] < 0
++            or persistent_listener_state["misses"] < 0
++            or persistent_listener_state["hits"]
++            + persistent_listener_state["misses"]
++            == 0
++        ):
++            raise RuntimeError(
++                "Ling teacher exact-static prearm zero-event runtime evidence drift"
++            )
++        logger.info(
++            "Ling teacher exact-static PIECEWISE prearm reused resident kernels "
++            "with zero new Triton compilation events: persistent_hits=%d "
++            "persistent_misses=%d",
++            persistent_listener_state["hits"],
++            persistent_listener_state["misses"],
++        )
++    cache_hits = sum(cache_events)
++    cache_misses = len(cache_events) - cache_hits
++    logger.info(
++        "Ling teacher exact-static prearm Triton cache evidence: hits=%d misses=%d",
++        cache_hits,
++        cache_misses,
++    )
++    if preparation_attestation is None and cache_misses:
++        raise RuntimeError(
++            "Ling teacher candidate observed a Triton cache miss before service: "
++            f"hits={cache_hits}, misses={cache_misses}"
++        )
++    _reset_ling_exact_static_prearm_state(model_runner)
++    model_runner._ling_exact_static_prearm_state = "armed"
++    return True
++
++
+ if TYPE_CHECKING:
+     from vllm.device_allocator.sleep_mode_backend import SleepModeBackend
+     from vllm.model_executor.model_loader.tensorizer import TensorizerConfig
+@@ -134,13 +859,26 @@ class Worker(WorkerBase):
+         distributed_init_method: str,
+         is_driver_worker: bool = False,
+     ):
+-        super().__init__(
+-            vllm_config=vllm_config,
+-            local_rank=local_rank,
+-            rank=rank,
+-            distributed_init_method=distributed_init_method,
+-            is_driver_worker=is_driver_worker,
++        _configure_ling_piecewise_mla_dispatch(vllm_config)
++        self._ling_cache_preparation_attestation = (
++            _consume_ling_cache_preparation_attestation()
++        )
++        _install_ling_teacher_triton_compilation_listener(
++            self,
++            vllm_config,
++            preparation_attestation=self._ling_cache_preparation_attestation,
+         )
++        try:
++            super().__init__(
++                vllm_config=vllm_config,
++                local_rank=local_rank,
++                rank=rank,
++                distributed_init_method=distributed_init_method,
++                is_driver_worker=is_driver_worker,
++            )
++        except BaseException:
++            _restore_ling_teacher_triton_compilation_listener(self)
++            raise
+ 
+         # configure float32 matmul precision according to vLLM env.
+         precision = envs.VLLM_FLOAT32_MATMUL_PRECISION
+@@ -806,16 +1544,38 @@ class Worker(WorkerBase):
+             )
+ 
+             # We skip EPLB here since we don't want to record dummy metrics
++            dummy_tokens, expected_sampler_rows = _ling_post_compile_dummy_shape(
++                self.vllm_config,
++                default_tokens=max_num_reqs,
++            )
+             hidden_states, last_hidden_states = self.model_runner._dummy_run(
+-                num_tokens=max_num_reqs,
++                num_tokens=dummy_tokens,
+                 skip_eplb=True,
+                 cudagraph_runtime_mode=CUDAGraphMode.NONE,
+             )
++            if last_hidden_states.shape[0] != expected_sampler_rows:
++                raise RuntimeError(
++                    "post-compile dummy sampler row count drift: expected "
++                    f"{expected_sampler_rows}, got {last_hidden_states.shape[0]}"
++                )
+             if self.model_runner.is_pooling_model:
+                 self.model_runner._dummy_pooler_run(hidden_states)
+             else:
+                 self.model_runner._dummy_sampler_run(hidden_states=last_hidden_states)
+ 
++            _set_ling_teacher_triton_listener_phase(self, "prearm")
++            _run_ling_exact_static_prearm(
++                self.vllm_config,
++                self.model_runner,
++                preparation_attestation=(
++                    self._ling_cache_preparation_attestation
++                ),
++                persistent_listener_state=(
++                    self._ling_triton_listener_state
++                ),
++            )
++            self._ling_cache_preparation_attestation = None
++
+         # Reset the seed to ensure that the random state is not affected by
+         # the model initialization and profiling.
+         set_random_seed(self.model_config.seed)
+@@ -834,10 +1594,12 @@ class Worker(WorkerBase):
+         # compilations that would cause latency spikes during inference.
+         from vllm.utils.jit_monitor import activate as activate_jit_monitor
+ 
++        _set_ling_teacher_triton_listener_phase(self, "monitor_arming")
+         activate_jit_monitor(
+             mode=self.observability_config.jit_monitor_mode,
+             verbose=self.observability_config.jit_monitor_verbose,
+         )
++        _set_ling_teacher_triton_listener_phase(self, "service")
+ 
+         # Freeze the worker heap so the GC won't scan static objects
+         # (model weights, KV caches, CUDA graphs) during inference.
+@@ -1323,32 +2085,38 @@ class Worker(WorkerBase):
+             self.model_runner.reset_lora_state()
+ 
+     def shutdown(self) -> None:
+-        gc.unfreeze()
+-
+-        # has_kv_transfer_group can be None during interpreter shutdown.
+-        if ensure_kv_transfer_shutdown is not None:
+-            ensure_kv_transfer_shutdown()
+-        if ensure_ec_transfer_shutdown is not None:
+-            ensure_ec_transfer_shutdown()
+-        if self.profiler is not None:
+-            self.profiler.shutdown()
+-
+-        if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
+-            weight_transfer_engine.shutdown()
+-
+-        # Release GPU resources held by the model runner so that memory
+-        # can be reclaimed when running in-process
+-        if model_runner := getattr(self, "model_runner", None):
+-            model_runner.shutdown()
+-
+-        # Release kept-alive cumem pools while the pluggable allocator wrappers
+-        # and callbacks are still alive, so MemPool teardown is not deferred to
+-        # interpreter finalization (pytorch/pytorch#145168).
+-        if current_platform.is_cuda_alike():
+-            from vllm.device_allocator.cumem import CuMemAllocator
+-
+-            if CuMemAllocator.instance is not None:
+-                CuMemAllocator.instance.release_pools()
++        _set_ling_teacher_triton_listener_phase(self, "shutdown")
++        try:
++            gc.unfreeze()
++
++            # has_kv_transfer_group can be None during interpreter shutdown.
++            if ensure_kv_transfer_shutdown is not None:
++                ensure_kv_transfer_shutdown()
++            if ensure_ec_transfer_shutdown is not None:
++                ensure_ec_transfer_shutdown()
++            if self.profiler is not None:
++                self.profiler.shutdown()
++
++            if weight_transfer_engine := getattr(
++                self, "weight_transfer_engine", None
++            ):
++                weight_transfer_engine.shutdown()
++
++            # Release GPU resources held by the model runner so that memory
++            # can be reclaimed when running in-process
++            if model_runner := getattr(self, "model_runner", None):
++                model_runner.shutdown()
++
++            # Release kept-alive cumem pools while the pluggable allocator wrappers
++            # and callbacks are still alive, so MemPool teardown is not deferred to
++            # interpreter finalization (pytorch/pytorch#145168).
++            if current_platform.is_cuda_alike():
++                from vllm.device_allocator.cumem import CuMemAllocator
++
++                if CuMemAllocator.instance is not None:
++                    CuMemAllocator.instance.release_pools()
++        finally:
++            _restore_ling_teacher_triton_compilation_listener(self)
+ 
+     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
+         return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)

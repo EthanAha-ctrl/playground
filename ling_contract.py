@@ -136,6 +136,14 @@ class RuntimeContract:
     xformers_commit: str
     xformers_source_sha256: str
     xformers_submodules: Mapping[str, str]
+    torch_attention_meta_patch: Path
+    torch_attention_meta_patch_sha256: str
+    torch_attention_meta_relative_path: str
+    torch_attention_meta_preimage_sha256: str
+    torch_attention_meta_postimage_sha256: str
+    static_kda_source: Path
+    static_kda_source_digest: str
+    static_attention_backend: Mapping[str, object]
     vllm_source: Path
     vllm_commit: str
     flashinfer: str
@@ -409,7 +417,8 @@ class InstalledDistributionInventory:
 
 
 LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION = 1
-RUNTIME_RECEIPT_SCHEMA_VERSION = 2
+STATIC_ATTENTION_RUNTIME_RECEIPT_SCHEMA_VERSION = 2
+RUNTIME_RECEIPT_SCHEMA_VERSION = 3
 SETUPTOOLS_VERSION = "80.9.0"
 
 
@@ -587,6 +596,21 @@ _CANONICAL_PAYLOAD: dict[str, object] = {
             "third_party/composable_kernel_tiled": "50fad035248b154cdfa4505cf5de7465ce146149",
             "third_party/cutlass": "8afb19d9047afc26816a046059afe66763e68aa5",
         },
+        "torch_attention_meta_patch": "patches/torch-2.13-efficient-attention-backward-meta.patch",
+        "torch_attention_meta_patch_sha256": "475809ebf80cde189f44c54ad43c55467ac37b613c016cf959c800fbd97c0de4",
+        "torch_attention_meta_relative_path": "torch/_meta_registrations.py",
+        "torch_attention_meta_preimage_sha256": "382cfd231f3d8ca0de04aae57e9a523e23eb7d8055c9485f4effb046eb7807d0",
+        "torch_attention_meta_postimage_sha256": "1eeb2396f3ef545711c5518ec251ad7c9be267d642872e11fcbc01abef598afd",
+        "static_kda_source": "ling_static_kda.py",
+        "static_kda_source_digest": "6fda53edd4b30da50ec3d5406b7eb9f37274f58432f188a56bc2dc908594621f",
+        "static_attention_backend": {
+            "kda_provider_sha256": "5b6aef8b3d3c50b37e86aa8337e4e0329ca33328847b0e68ff2fb7a00c71f6e4",
+            "mla_provider_sha256": "1dc2ebd5b71fdc5150ab5ce4343d6f7e1b703826f753a12c6919dbef8de7243f",
+            "compute_capability": [8, 9],
+            "kda_chunk_size": 64,
+            "max_seqlen": 8192,
+            "numeric_oracle_sha256": "957c558533ec45397d74c4c88549decaac94fb176815bc42856d1e305d1c1c97",
+        },
         "vllm_source": "/mnt/s8t/scratch-up-llm/playground/cache/vllm-ling-v3",
         "vllm_commit": "ba1cdcfcf05f581d1f58cc911644fed62317c8c6",
         "flashinfer": "0.6.16.post4",
@@ -608,10 +632,16 @@ _CANONICAL_PAYLOAD: dict[str, object] = {
         "runtime_receipt": "ling-runtime.json",
         "vllm_patch": "patches/vllm_bailing_moe_v3_taps.patch",
         "vllm_patch_preimages": {
+            "vllm/compilation/compiler_interface.py": "8d84e2864bf83f754bae9e9f77119e0287cca9f97f5fa5ec2535e07b5ad88944",
+            "vllm/compilation/decorators.py": "dd7167637a478aeaea3f2410a727ddefc702bda1d9bf632831c2a8b4811ebb1e",
+            "vllm/config/scheduler.py": "3cf5d41a5d662ab0eada6f3128e2538abc0a250d6aef82acab7df7dd84e498bc",
+            "vllm/config/vllm.py": "e5998e73e1ca0b2de5e4eb1c8ec898b6e1fe65d658f13b3e8971b28b4f87d9bc",
+            "vllm/engine/arg_utils.py": "b469c8356b1df4ed9d9ef40767938f6b2bfe372c0279df4369732962bee7c721",
             "vllm/model_executor/models/bailing_moe_v3.py": "da00743087b350e5c9f734df7f957e5d19c3309362587e4868914612d55c4aa9",
             "vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py": "f7addcd445c0e55581d475beba99351f67d1539608ff73d1d5b158db84f160a7",
             "vllm/v1/core/kv_cache_utils.py": "7789a6c9f1f0663f2d0a199909ee9699d045c08782cd7f9c978ad0d6ed0ac7da",
             "vllm/v1/worker/gpu/attn_utils.py": "5f889b6694eb83cdfa1f2d099e646e2c985d5213a68168edc821038de58946a0",
+            "vllm/v1/worker/gpu_worker.py": "b07bf9e21c2ec380e9be874bd2df57ba672189bde404d61816ca92b003b799ab",
             "vllm/v1/worker/gpu_model_runner.py": "36dc040b14a00ee787243082f6596f33fb631f89ed85acf06e1822a531d55c9a",
         },
         "allowed_dirty_files": {
@@ -993,6 +1023,10 @@ def load_config(path: Path) -> LingConfig:
                 "vllm_source": Path(runtime["vllm_source"]),
                 "runtime_receipt": Path(runtime["runtime_receipt"]),
                 "vllm_patch": Path(runtime["vllm_patch"]),
+                "torch_attention_meta_patch": Path(
+                    runtime["torch_attention_meta_patch"]
+                ),
+                "static_kda_source": Path(runtime["static_kda_source"]),
                 "vllm_patch_preimages": MappingProxyType(
                     dict(runtime["vllm_patch_preimages"])
                 ),
@@ -1001,6 +1035,9 @@ def load_config(path: Path) -> LingConfig:
                 ),
                 "allowed_dirty_files": MappingProxyType(
                     dict(runtime["allowed_dirty_files"])
+                ),
+                "static_attention_backend": MappingProxyType(
+                    dict(runtime["static_attention_backend"])
                 ),
             }
         ),
@@ -1080,6 +1117,38 @@ def _canonical_digest(payload: Mapping[str, object]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _configured_static_attention_provider_payload(value: object) -> object:
+    if type(value) in {type(None), bool, int, str}:
+        return value
+    if isinstance(value, list):
+        return [
+            _configured_static_attention_provider_payload(item) for item in value
+        ]
+    if isinstance(value, dict):
+        return {
+            key: _configured_static_attention_provider_payload(item)
+            for key, item in value.items()
+            if key not in {
+                "configured_identity_sha256",
+                "device",
+                "inode",
+            }
+        }
+    raise RuntimeError(
+        "static attention provider identity contains a non-canonical value of "
+        f"type {type(value).__module__}.{type(value).__qualname__}"
+    )
+
+
+def _configured_static_attention_provider_digest(
+    provider: Mapping[str, object],
+) -> str:
+    payload = _configured_static_attention_provider_payload(dict(provider))
+    if not isinstance(payload, dict):
+        raise AssertionError("static attention configured provider is not an object")
+    return _canonical_digest(payload)
+
+
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     try:
@@ -1115,6 +1184,85 @@ def _required_file_sha256(path: Path, label: str) -> str:
     except OSError as error:
         raise RuntimeError(f"failed to hash {label} {path}: {error}") from error
     return digest.hexdigest()
+
+
+def _secure_regular_file_identity(
+    path: Path,
+    label: str,
+    *,
+    relative_path: str,
+) -> dict[str, object]:
+    try:
+        before = os.lstat(path)
+    except OSError as error:
+        raise RuntimeError(f"failed inspecting {label} {path}: {error}") from error
+    if stat.S_ISLNK(before.st_mode):
+        raise RuntimeError(f"{label} is an unsafe symlink: {path}")
+    if not stat.S_ISREG(before.st_mode):
+        raise RuntimeError(f"{label} is not a regular file: {path}")
+    if before.st_uid != os.getuid():
+        raise RuntimeError(
+            f"{label} owner drift: expected uid {os.getuid()}, got {before.st_uid}"
+        )
+    if before.st_nlink != 1:
+        raise RuntimeError(f"{label} link-count drift: expected 1, got {before.st_nlink}")
+    identity = lambda value: (
+        value.st_dev,
+        value.st_ino,
+        value.st_size,
+        value.st_uid,
+        value.st_nlink,
+        stat.S_IFMT(value.st_mode),
+    )
+    descriptor: int | None = None
+    digest = hashlib.sha256()
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+        )
+        opened = os.fstat(descriptor)
+        if identity(opened) != identity(before):
+            raise RuntimeError(f"{label} identity changed while opening: {path}")
+        while True:
+            block = os.read(descriptor, 1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+        after_read = os.fstat(descriptor)
+        after_path = os.lstat(path)
+        if (
+            identity(after_read) != identity(before)
+            or identity(after_path) != identity(before)
+        ):
+            raise RuntimeError(f"{label} identity changed while reading: {path}")
+    except OSError as error:
+        raise RuntimeError(f"failed securely reading {label} {path}: {error}") from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    return {
+        "relative_path": relative_path,
+        "sha256": digest.hexdigest(),
+        "device": before.st_dev,
+        "inode": before.st_ino,
+        "size": before.st_size,
+        "owner_uid": before.st_uid,
+        "nlink": before.st_nlink,
+        "regular": True,
+    }
+
+
+def _secure_regular_file_sha256(path: Path, label: str) -> str:
+    identity = _secure_regular_file_identity(
+        path,
+        label,
+        relative_path=path.name,
+    )
+    sha256 = identity["sha256"]
+    if not isinstance(sha256, str):
+        raise AssertionError("secure regular-file digest is malformed")
+    return sha256
 
 
 def build_toolchain_inventory(
@@ -1836,6 +1984,7 @@ def _expected_runtime_snapshot(
 ) -> dict[str, object]:
     if schema_version not in {
         LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION,
+        STATIC_ATTENTION_RUNTIME_RECEIPT_SCHEMA_VERSION,
         RUNTIME_RECEIPT_SCHEMA_VERSION,
     }:
         raise RuntimeError(
@@ -1871,7 +2020,7 @@ def _expected_runtime_snapshot(
         "pillow": config.runtime.pillow,
         "fsspec": config.runtime.fsspec,
     }
-    if schema_version == RUNTIME_RECEIPT_SCHEMA_VERSION:
+    if schema_version >= STATIC_ATTENTION_RUNTIME_RECEIPT_SCHEMA_VERSION:
         packages["setuptools"] = SETUPTOOLS_VERSION
     return {
         "python": config.runtime.python,
@@ -1884,6 +2033,109 @@ def _expected_runtime_snapshot(
 
 def _runtime_contract_path(path: Path) -> Path:
     return path if path.is_absolute() else Path(__file__).resolve().parent / path
+
+
+def current_static_attention_patched_file_hashes(
+    config: LingConfig,
+) -> dict[str, str]:
+    installed = metadata.distribution("torch")
+    runtime_root = Path(installed.locate_file("")).resolve()
+    relative = config.runtime.torch_attention_meta_relative_path
+    pure = PurePosixPath(relative)
+    if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+        raise RuntimeError(f"unsafe patched Torch runtime path: {relative!r}")
+    target = runtime_root.joinpath(*pure.parts)
+    return {
+        relative: _secure_regular_file_sha256(
+            target,
+            "patched Torch runtime file",
+        )
+    }
+
+
+def current_static_cutlass_backend(config: LingConfig) -> dict[str, object]:
+    import torch
+
+    installed = metadata.distribution("torch")
+    runtime_root = Path(installed.locate_file("")).absolute()
+    try:
+        root_metadata = os.lstat(runtime_root)
+        root_relative = runtime_root.relative_to(
+            Path(sys.prefix).absolute()
+        ).as_posix()
+    except (OSError, ValueError) as error:
+        raise RuntimeError(
+            f"Torch distribution root is unsafe: {runtime_root}"
+        ) from error
+    if (
+        stat.S_ISLNK(root_metadata.st_mode)
+        or not stat.S_ISDIR(root_metadata.st_mode)
+        or root_metadata.st_uid != os.getuid()
+    ):
+        raise RuntimeError(
+            f"Torch distribution root identity drift: {runtime_root}"
+        )
+    relative = config.runtime.torch_attention_meta_relative_path
+    pure = PurePosixPath(relative)
+    if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+        raise RuntimeError(f"unsafe patched Torch runtime path: {relative!r}")
+    patched_meta = _secure_regular_file_identity(
+        runtime_root.joinpath(*pure.parts),
+        "patched Torch runtime file",
+        relative_path=relative,
+    )
+    forward = "aten::_efficient_attention_forward"
+    backward = "aten::_efficient_attention_backward"
+    evidence = {
+        "backend": (
+            f"{installed.metadata['Name']}=={installed.version}:"
+            "aten-efficient-attention"
+        ),
+        "distribution": {
+            "name": installed.metadata["Name"],
+            "version": installed.version,
+            "root_relative_path": root_relative,
+            "device": root_metadata.st_dev,
+            "inode": root_metadata.st_ino,
+            "owner_uid": root_metadata.st_uid,
+            "directory": True,
+        },
+        "forward_schema": str(
+            torch.ops.aten._efficient_attention_forward.default._schema
+        ),
+        "backward_schema": str(
+            torch.ops.aten._efficient_attention_backward.default._schema
+        ),
+        "cuda_dispatch": {
+            forward: torch._C._dispatch_has_kernel_for_dispatch_key(
+                forward,
+                "CUDA",
+            ),
+            backward: torch._C._dispatch_has_kernel_for_dispatch_key(
+                backward,
+                "CUDA",
+            ),
+        },
+        "patched_meta_source": patched_meta,
+    }
+    return {
+        **evidence,
+        "configured_identity_sha256": (
+            _configured_static_attention_provider_digest(evidence)
+        ),
+    }
+
+
+def _reject_pending_runtime_artifacts(receipt_path: Path) -> None:
+    pending = {
+        "transition": receipt_path.parent / ".ling-runtime-transition.json",
+        "receipt candidate": receipt_path.with_name(
+            f".{receipt_path.name}.candidate"
+        ),
+    }
+    for label, path in pending.items():
+        if os.path.lexists(path):
+            raise RuntimeError(f"pending runtime {label} artifact is fatal: {path}")
 
 
 def _git_text(repository: Path, *arguments: str) -> str:
@@ -2003,6 +2255,286 @@ def _require_runtime_receipt_exact(
         )
 
 
+def _validate_static_attention_probe(
+    probe: object,
+    config: LingConfig,
+) -> None:
+    if not isinstance(probe, dict):
+        raise RuntimeError("static attention fresh probe is not an object")
+    _require_receipt_keys(
+        probe,
+        {"schema_version", "device", "provider", "executions", "oracle"},
+        "static attention fresh probe",
+    )
+    provider = probe["provider"]
+    if not isinstance(provider, dict):
+        raise RuntimeError("static attention fresh probe provider is not an object")
+    _require_receipt_keys(provider, {"kda", "mla"}, "static attention provider")
+    for name in ("kda", "mla"):
+        if not isinstance(provider[name], dict):
+            raise RuntimeError(
+                f"static attention {name} provider evidence is not an object"
+            )
+    backend = dict(config.runtime.static_attention_backend)
+    _require_receipt_keys(
+        backend,
+        {
+            "kda_provider_sha256",
+            "mla_provider_sha256",
+            "compute_capability",
+            "kda_chunk_size",
+            "max_seqlen",
+            "numeric_oracle_sha256",
+        },
+        "configured static attention backend",
+    )
+    kda_provider = provider["kda"]
+    mla_provider = provider["mla"]
+    if not isinstance(kda_provider, dict) or not isinstance(mla_provider, dict):
+        raise AssertionError("static attention provider narrowing failed")
+    for name, evidence, configured_digest in (
+        ("KDA", kda_provider, backend["kda_provider_sha256"]),
+        ("MLA", mla_provider, backend["mla_provider_sha256"]),
+    ):
+        actual_digest = evidence.get("configured_identity_sha256")
+        if not isinstance(actual_digest, str) or re.fullmatch(
+            r"[0-9a-f]{64}", actual_digest
+        ) is None:
+            raise RuntimeError(
+                f"static {name} provider identity digest is malformed"
+            )
+        _require_runtime_receipt_exact(
+            actual_digest,
+            _configured_static_attention_provider_digest(evidence),
+            f"static {name} provider identity digest evidence",
+        )
+        _require_runtime_receipt_exact(
+            actual_digest,
+            configured_digest,
+            f"static {name} provider identity digest",
+        )
+    _require_runtime_receipt_exact(
+        kda_provider.get("compute_capability"),
+        backend["compute_capability"],
+        "static KDA provider compute capability",
+    )
+    _require_runtime_receipt_exact(
+        kda_provider.get("chunk_size"),
+        backend["kda_chunk_size"],
+        "static KDA provider chunk size",
+    )
+    _require_runtime_receipt_exact(
+        mla_provider.get("cuda_dispatch"),
+        {
+            "aten::_efficient_attention_forward": True,
+            "aten::_efficient_attention_backward": True,
+        },
+        "static MLA CUDA dispatch",
+    )
+    patched_meta = mla_provider.get("patched_meta_source")
+    if not isinstance(patched_meta, dict):
+        raise RuntimeError("static MLA patched meta provider is malformed")
+    _require_runtime_receipt_exact(
+        patched_meta.get("sha256"),
+        config.runtime.torch_attention_meta_postimage_sha256,
+        "static MLA patched meta source digest",
+    )
+    oracle = probe["oracle"]
+    if not isinstance(oracle, dict):
+        raise RuntimeError("static attention numeric oracle is not an object")
+    _require_receipt_keys(
+        oracle,
+        {
+            "schema_version",
+            "tensor_digest_algorithm",
+            "seed",
+            "cu_seqlens",
+            "inputs",
+            "executions",
+            "canonical_sha256",
+        },
+        "static attention numeric oracle",
+    )
+    _require_runtime_receipt_exact(
+        oracle["schema_version"],
+        2,
+        "static attention numeric oracle schema",
+    )
+    _require_runtime_receipt_exact(
+        oracle["tensor_digest_algorithm"],
+        "sha256-canonical-tensor-v3",
+        "static attention numeric oracle tensor digest algorithm",
+    )
+    _require_runtime_receipt_exact(
+        oracle["seed"],
+        20260823,
+        "static attention numeric oracle seed",
+    )
+    _require_runtime_receipt_exact(
+        oracle["cu_seqlens"],
+        [0, 0, 2048, 6144, 8192, 8192],
+        "static attention numeric oracle packed layout",
+    )
+    oracle_inputs = oracle["inputs"]
+    oracle_executions = oracle["executions"]
+    if not isinstance(oracle_inputs, dict) or not isinstance(
+        oracle_executions, dict
+    ):
+        raise RuntimeError("static attention numeric oracle evidence is malformed")
+    _require_receipt_keys(
+        oracle_inputs,
+        {"kda", "mla"},
+        "static attention numeric oracle inputs",
+    )
+    _require_receipt_keys(
+        oracle_executions,
+        {"kda", "mla"},
+        "static attention numeric oracle executions",
+    )
+
+    def require_digests(value: object, count: int, label: str) -> None:
+        if not isinstance(value, list) or len(value) != count:
+            raise RuntimeError(f"{label} count drift")
+        for digest in value:
+            if not isinstance(digest, str) or re.fullmatch(
+                r"[0-9a-f]{64}", digest
+            ) is None:
+                raise RuntimeError(f"{label} contains a malformed digest")
+
+    for name, count in (("kda", 7), ("mla", 3)):
+        require_digests(
+            oracle_inputs[name],
+            count,
+            f"static attention {name} numeric oracle input digest",
+        )
+        execution = oracle_executions[name]
+        if not isinstance(execution, dict):
+            raise RuntimeError(
+                f"static attention {name} numeric oracle execution is malformed"
+            )
+        _require_receipt_keys(
+            execution,
+            {
+                "output_digest_mode",
+                "output_sha256",
+                "gradient_digest_modes",
+                "gradient_sha256",
+            },
+            f"static attention {name} numeric oracle execution",
+        )
+        _require_runtime_receipt_exact(
+            execution["output_digest_mode"],
+            "raw-bytes-v1",
+            f"static attention {name} numeric oracle output digest mode",
+        )
+        _require_runtime_receipt_exact(
+            execution["gradient_digest_modes"],
+            (
+                ["raw-bytes-v1"] * count
+                if name == "kda"
+                else ["ordered-quantized-elements-v1"] * count
+            ),
+            f"static attention {name} numeric oracle gradient digest modes",
+        )
+        output_digest = execution["output_sha256"]
+        if not isinstance(output_digest, str) or re.fullmatch(
+            r"[0-9a-f]{64}", output_digest
+        ) is None:
+            raise RuntimeError(
+                f"static attention {name} numeric oracle output digest is malformed"
+            )
+        require_digests(
+            execution["gradient_sha256"],
+            count,
+            f"static attention {name} numeric oracle gradient digest",
+        )
+    canonical_sha256 = oracle["canonical_sha256"]
+    if not isinstance(canonical_sha256, str) or re.fullmatch(
+        r"[0-9a-f]{64}", canonical_sha256
+    ) is None:
+        raise RuntimeError("static attention numeric oracle digest is malformed")
+    oracle_body = {
+        name: value
+        for name, value in oracle.items()
+        if name != "canonical_sha256"
+    }
+    _require_runtime_receipt_exact(
+        canonical_sha256,
+        _canonical_digest(oracle_body),
+        "static attention numeric oracle canonical digest",
+    )
+    _require_runtime_receipt_exact(
+        canonical_sha256,
+        backend["numeric_oracle_sha256"],
+        "static attention numeric oracle digest",
+    )
+    expected_runtime_evidence = {
+        "schema_version": 1,
+        "device": {
+            "type": "cuda",
+            "uuid": "GPU-a0614648-4da7-b87c-08cf-b1d9f91ba1b9",
+            "compute_capability": [8, 9],
+        },
+        "executions": {
+            "kda": {
+                "output_shape": [1, 8192, 2, 32],
+                "output_dtype": "torch.bfloat16",
+                "gradient_shapes": [
+                    [1, 8192, 2, 32],
+                    [1, 8192, 2, 32],
+                    [1, 8192, 2, 32],
+                    [1, 8192, 2, 32],
+                    [1, 8192, 2],
+                    [2],
+                    [64],
+                ],
+                "gradient_dtypes": [
+                    "torch.bfloat16",
+                    "torch.bfloat16",
+                    "torch.bfloat16",
+                    "torch.bfloat16",
+                    "torch.bfloat16",
+                    "torch.float32",
+                    "torch.float32",
+                ],
+                "all_finite": True,
+                **oracle_executions["kda"],
+            },
+            "mla": {
+                "output_shape": [1, 8192, 2, 32],
+                "output_dtype": "torch.bfloat16",
+                "gradient_shapes": [
+                    [1, 8192, 2, 64],
+                    [1, 8192, 2, 64],
+                    [1, 8192, 2, 32],
+                ],
+                "gradient_dtypes": [
+                    "torch.bfloat16",
+                    "torch.bfloat16",
+                    "torch.bfloat16",
+                ],
+                "all_finite": True,
+                **oracle_executions["mla"],
+            },
+        },
+        "oracle": oracle,
+    }
+    for key, expected in expected_runtime_evidence.items():
+        _require_runtime_receipt_exact(
+            probe[key],
+            expected,
+            f"static attention fresh forward/backward probe.{key}",
+        )
+
+
+def validate_static_attention_probe(
+    probe: object,
+    config: LingConfig,
+) -> None:
+    """Validate one fresh real CUDA static-attention forward/backward probe."""
+    _validate_static_attention_probe(probe, config)
+
+
 def _validate_runtime_receipt_payload(
     payload: Mapping[str, object],
     config: LingConfig,
@@ -2011,20 +2543,41 @@ def _validate_runtime_receipt_payload(
     xformers_snapshot: Mapping[str, object],
     installed_inventories: Mapping[str, InstalledDistributionInventory],
     cuda_toolkit: Mapping[str, object] | CudaToolkitSnapshot,
+    patched_file_hashes: Mapping[str, str],
     schema_version: int = RUNTIME_RECEIPT_SCHEMA_VERSION,
 ) -> None:
+    if schema_version not in {
+        LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION,
+        STATIC_ATTENTION_RUNTIME_RECEIPT_SCHEMA_VERSION,
+        RUNTIME_RECEIPT_SCHEMA_VERSION,
+    }:
+        raise RuntimeError(
+            f"unsupported runtime receipt payload schema: {schema_version!r}"
+        )
+    expected_payload_keys = {
+        "provenance_digest",
+        "fla_core",
+        "xformers",
+        "xformers_abi",
+        "host_compiler",
+        "cuda_toolkit",
+        "vllm_patch",
+        "runtime",
+    }
+    if schema_version >= STATIC_ATTENTION_RUNTIME_RECEIPT_SCHEMA_VERSION:
+        expected_payload_keys.update(
+            {
+                "torch_attention_meta_patch",
+                "static_kda_source_digest",
+                "patched_file_hashes",
+                "static_attention_backend",
+            }
+        )
+    if schema_version == RUNTIME_RECEIPT_SCHEMA_VERSION:
+        expected_payload_keys.add("static_attention_probe")
     _require_receipt_keys(
         payload,
-        {
-            "provenance_digest",
-            "fla_core",
-            "xformers",
-            "xformers_abi",
-            "host_compiler",
-            "cuda_toolkit",
-            "vllm_patch",
-            "runtime",
-        },
+        expected_payload_keys,
         "payload",
     )
     if type(payload["provenance_digest"]) is not str or payload[
@@ -2138,6 +2691,82 @@ def _validate_runtime_receipt_payload(
     ) is None:
         raise RuntimeError("vLLM runtime receipt patch digest is malformed")
 
+    if schema_version == LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION:
+        _require_runtime_receipt_exact(
+            payload["runtime"],
+            _expected_runtime_snapshot(config, schema_version=schema_version),
+            "legacy runtime receipt installed package snapshot",
+        )
+        return
+
+    expected_torch_patch = {
+        "relative_path": config.runtime.torch_attention_meta_relative_path,
+        "patch_sha256": config.runtime.torch_attention_meta_patch_sha256,
+        "preimage_sha256": (
+            config.runtime.torch_attention_meta_preimage_sha256
+        ),
+        "postimage_sha256": (
+            config.runtime.torch_attention_meta_postimage_sha256
+        ),
+    }
+    _require_runtime_receipt_exact(
+        payload["torch_attention_meta_patch"],
+        expected_torch_patch,
+        "Torch efficient-attention meta patch receipt",
+    )
+    torch_patch = _runtime_contract_path(
+        config.runtime.torch_attention_meta_patch
+    )
+    actual_torch_patch_sha256 = _secure_regular_file_sha256(
+        torch_patch,
+        "Torch efficient-attention meta patch",
+    )
+    _require_runtime_receipt_exact(
+        actual_torch_patch_sha256,
+        config.runtime.torch_attention_meta_patch_sha256,
+        "Torch efficient-attention current patch digest",
+    )
+    static_kda_source = _runtime_contract_path(config.runtime.static_kda_source)
+    actual_static_kda_digest = _secure_regular_file_sha256(
+        static_kda_source,
+        "static KDA source",
+    )
+    _require_runtime_receipt_exact(
+        payload["static_kda_source_digest"],
+        config.runtime.static_kda_source_digest,
+        "static KDA receipt source digest",
+    )
+    _require_runtime_receipt_exact(
+        actual_static_kda_digest,
+        config.runtime.static_kda_source_digest,
+        "static KDA current source digest",
+    )
+    expected_patched_files = {
+        config.runtime.torch_attention_meta_relative_path: (
+            config.runtime.torch_attention_meta_postimage_sha256
+        )
+    }
+    _require_runtime_receipt_exact(
+        dict(patched_file_hashes),
+        expected_patched_files,
+        "current patched runtime files",
+    )
+    _require_runtime_receipt_exact(
+        payload["patched_file_hashes"],
+        expected_patched_files,
+        "runtime receipt patched files",
+    )
+    _require_runtime_receipt_exact(
+        payload["static_attention_backend"],
+        dict(config.runtime.static_attention_backend),
+        "static attention backend receipt",
+    )
+    if schema_version == RUNTIME_RECEIPT_SCHEMA_VERSION:
+        _validate_static_attention_probe(
+            payload["static_attention_probe"],
+            config,
+        )
+
     runtime = payload["runtime"]
     _require_runtime_receipt_exact(
         runtime,
@@ -2199,6 +2828,11 @@ def build_runtime_receipt(
     host_compiler: Mapping[str, object] | HostCompilerSnapshot,
     cuda_toolkit: Mapping[str, object] | CudaToolkitSnapshot,
     vllm_patch: Mapping[str, object],
+    torch_attention_meta_patch: Mapping[str, object],
+    static_kda_source_digest: str,
+    patched_file_hashes: Mapping[str, str],
+    static_attention_backend: Mapping[str, object],
+    static_attention_probe: Mapping[str, object],
     runtime: Mapping[str, object],
 ) -> dict[str, object]:
     fla_inventory = fla_core.get("installed_files")
@@ -2215,6 +2849,11 @@ def build_runtime_receipt(
         "host_compiler": _jsonable(host_compiler),
         "cuda_toolkit": _jsonable(cuda_toolkit),
         "vllm_patch": _jsonable(vllm_patch),
+        "torch_attention_meta_patch": _jsonable(torch_attention_meta_patch),
+        "static_kda_source_digest": static_kda_source_digest,
+        "patched_file_hashes": dict(patched_file_hashes),
+        "static_attention_backend": _jsonable(static_attention_backend),
+        "static_attention_probe": _jsonable(static_attention_probe),
         "runtime": _jsonable(runtime),
     }
     if not isinstance(payload["fla_core"], dict) or not isinstance(
@@ -2232,6 +2871,7 @@ def build_runtime_receipt(
         xformers_snapshot=xformers_abi,
         installed_inventories=current_inventories,
         cuda_toolkit=cuda_toolkit,
+        patched_file_hashes=patched_file_hashes,
     )
     vllm_payload = payload["vllm_patch"]
     if not isinstance(vllm_payload, dict):
@@ -2252,6 +2892,7 @@ def validate_runtime_receipt(
     xformers_snapshot: Mapping[str, object],
     installed_inventories: Mapping[str, InstalledDistributionInventory],
     cuda_toolkit: Mapping[str, object] | CudaToolkitSnapshot,
+    patched_file_hashes: Mapping[str, str],
 ) -> None:
     try:
         envelope = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -2266,11 +2907,19 @@ def validate_runtime_receipt(
         {"schema_version", "payload", "digest"},
         "envelope",
     )
-    if type(envelope["schema_version"]) is not int or envelope[
-        "schema_version"
-    ] != RUNTIME_RECEIPT_SCHEMA_VERSION:
+    schema_version = envelope["schema_version"]
+    if type(schema_version) is int and (
+        schema_version == STATIC_ATTENTION_RUNTIME_RECEIPT_SCHEMA_VERSION
+    ):
         raise RuntimeError(
-            f"runtime receipt schema version drift: {envelope['schema_version']!r}"
+            "runtime receipt schema v2 lacks a fresh static-attention "
+            "forward/backward probe and requires fresh versioned reinstall"
+        )
+    if type(schema_version) is not int or (
+        schema_version != RUNTIME_RECEIPT_SCHEMA_VERSION
+    ):
+        raise RuntimeError(
+            f"runtime receipt schema version drift: {schema_version!r}"
         )
     payload = envelope["payload"]
     digest = envelope["digest"]
@@ -2293,6 +2942,7 @@ def validate_runtime_receipt(
         xformers_snapshot=xformers_snapshot,
         installed_inventories=installed_inventories,
         cuda_toolkit=cuda_toolkit,
+        patched_file_hashes=patched_file_hashes,
     )
     vllm_patch = payload["vllm_patch"]
     if not isinstance(vllm_patch, dict):
@@ -2498,6 +3148,9 @@ def _migrate_runtime_receipt_v1_to_v2_locked(
             xformers_snapshot=xformers_snapshot,
             installed_inventories=installed_inventories,
             cuda_toolkit=cuda_toolkit,
+            patched_file_hashes=current_static_attention_patched_file_hashes(
+                config
+            ),
             schema_version=LEGACY_RUNTIME_RECEIPT_SCHEMA_VERSION,
         )
         legacy_vllm_patch = legacy_payload["vllm_patch"]
@@ -2518,6 +3171,33 @@ def _migrate_runtime_receipt_v1_to_v2_locked(
         if not isinstance(migrated_packages, dict):
             raise RuntimeError("legacy runtime receipt package section is malformed")
         migrated_packages["setuptools"] = SETUPTOOLS_VERSION
+        migrated_payload.update(
+            {
+                "torch_attention_meta_patch": {
+                    "relative_path": (
+                        config.runtime.torch_attention_meta_relative_path
+                    ),
+                    "patch_sha256": (
+                        config.runtime.torch_attention_meta_patch_sha256
+                    ),
+                    "preimage_sha256": (
+                        config.runtime.torch_attention_meta_preimage_sha256
+                    ),
+                    "postimage_sha256": (
+                        config.runtime.torch_attention_meta_postimage_sha256
+                    ),
+                },
+                "static_kda_source_digest": (
+                    config.runtime.static_kda_source_digest
+                ),
+                "patched_file_hashes": (
+                    current_static_attention_patched_file_hashes(config)
+                ),
+                "static_attention_backend": dict(
+                    config.runtime.static_attention_backend
+                ),
+            }
+        )
         _validate_runtime_receipt_payload(
             migrated_payload,
             config,
@@ -2525,6 +3205,10 @@ def _migrate_runtime_receipt_v1_to_v2_locked(
             xformers_snapshot=xformers_snapshot,
             installed_inventories=installed_inventories,
             cuda_toolkit=cuda_toolkit,
+            patched_file_hashes=current_static_attention_patched_file_hashes(
+                config
+            ),
+            schema_version=STATIC_ATTENTION_RUNTIME_RECEIPT_SCHEMA_VERSION,
         )
         migrated_vllm_patch = migrated_payload["vllm_patch"]
         if not isinstance(migrated_vllm_patch, dict):
@@ -2532,7 +3216,7 @@ def _migrate_runtime_receipt_v1_to_v2_locked(
         _validate_current_vllm_state(config, migrated_vllm_patch)
 
         envelope_body = {
-            "schema_version": RUNTIME_RECEIPT_SCHEMA_VERSION,
+            "schema_version": STATIC_ATTENTION_RUNTIME_RECEIPT_SCHEMA_VERSION,
             "payload": migrated_payload,
         }
         migrated_envelope: dict[str, object] = {
@@ -2590,13 +3274,23 @@ def _migrate_runtime_receipt_v1_to_v2_locked(
             os.fsync(parent_descriptor)
         finally:
             os.close(parent_descriptor)
-        validate_runtime_receipt(
+        published_payload = _validate_receipt_envelope_digest(
+            json.loads(path.read_text(encoding="utf-8")),
+            expected_schema_version=(
+                STATIC_ATTENTION_RUNTIME_RECEIPT_SCHEMA_VERSION
+            ),
+        )
+        _validate_runtime_receipt_payload(
+            published_payload,
             config,
-            path,
             provenance=provenance,
             xformers_snapshot=xformers_snapshot,
             installed_inventories=installed_inventories,
             cuda_toolkit=cuda_toolkit,
+            patched_file_hashes=current_static_attention_patched_file_hashes(
+                config
+            ),
+            schema_version=STATIC_ATTENTION_RUNTIME_RECEIPT_SCHEMA_VERSION,
         )
         return migrated_envelope
     finally:
@@ -2681,6 +3375,7 @@ def validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport
             if config.runtime.runtime_receipt.is_absolute()
             else Path(sys.prefix) / config.runtime.runtime_receipt
         )
+        _reject_pending_runtime_artifacts(receipt_path)
         if not receipt_path.is_file():
             raise RuntimeError(
                 f"required atomic runtime receipt is missing: {receipt_path}"
@@ -2700,6 +3395,9 @@ def validate_runtime(config: LingConfig, *, require_cuda: bool) -> RuntimeReport
             xformers_snapshot=xformers_snapshot,
             installed_inventories=installed_inventories,
             cuda_toolkit=cuda_toolkit,
+            patched_file_hashes=current_static_attention_patched_file_hashes(
+                config
+            ),
         )
 
     device_name = torch.cuda.get_device_name(0) if cuda_available else None

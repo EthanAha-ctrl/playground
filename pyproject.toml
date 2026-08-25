@@ -21,3 +21,10 @@ dependencies = [
     "transformers==5.15.0",
     "triton==3.7.1",
 ]
+
+[tool.pytest.ini_options]
+addopts = "-m 'not cuda'"
+testpaths = ["tests"]
+markers = [
+    "cuda: requires exclusive access to the configured real NVIDIA GPU",
+]

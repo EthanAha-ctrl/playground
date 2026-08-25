@@ -19,6 +19,11 @@ from safetensors import safe_open
 from torch import Tensor, nn
 from torch.utils import checkpoint as activation_checkpoint
 
+from ling_static_kda import static_kda
+
+
+_STATIC_CAUSAL_CONV: object | None = None
+
 
 ATTENTION_SOURCES: tuple[int, ...] = (
     2,
@@ -966,6 +971,7 @@ def validate_packed_attention(meta: PackedAttention, token_count: int) -> None:
 def validate_training_backends() -> None:
     """Require the explicitly approved training kernels before any model work."""
 
+    validate_static_attention_runtime()
     flash_kda = os.environ.get("FLA_FLASH_KDA")
     if flash_kda is None:
         raise RuntimeError(
@@ -984,6 +990,49 @@ def validate_training_backends() -> None:
         raise RuntimeError(
             f"TileLang is forbidden for training; require FLA_TILELANG=0, got {tilelang!r}"
         )
+
+
+def validate_static_attention_runtime() -> None:
+    """Require the opaque KDA registration and sealed FLA environment."""
+
+    from ling_static_kda import validate_kda_environment
+
+    validate_kda_environment()
+    expected = {
+        "kda_fwd": (
+            "ling::kda_fwd(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
+            "Tensor A_log, Tensor dt_bias, Tensor cu_seqlens) -> Tensor"
+        ),
+        "kda_bwd": (
+            "ling::kda_bwd(Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
+            "Tensor A_log, Tensor dt_bias, Tensor cu_seqlens, Tensor grad_output) "
+            "-> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)"
+        ),
+    }
+    for name, expected_schema in expected.items():
+        try:
+            schema = str(getattr(torch.ops.ling, name).default._schema)
+        except (AttributeError, RuntimeError) as error:
+            raise RuntimeError(f"required static attention op is missing: ling::{name}") from error
+        if schema != expected_schema:
+            raise RuntimeError(
+                f"static attention op schema drift for ling::{name}: {schema!r}"
+            )
+
+
+def prepare_static_student_runtime() -> None:
+    """Resolve the last Python runtime dependency before Dynamo graph entry."""
+
+    global _STATIC_CAUSAL_CONV
+    if _STATIC_CAUSAL_CONV is not None:
+        return
+    from ling_static_student import (
+        prepare_static_causal_conv_runtime,
+        static_student_causal_conv,
+    )
+
+    prepare_static_causal_conv_runtime()
+    _STATIC_CAUSAL_CONV = static_student_causal_conv
 
 
 def _assert_finite(hidden: Tensor, message: str) -> None:
@@ -1028,13 +1077,6 @@ class _SharedExpert(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(hidden)) * self.up_proj(hidden))
 
 
-def _packed_lengths(attention: PackedAttention) -> tuple[int, ...]:
-    values = tuple(
-        int(value) for value in attention.cu_seqlens.detach().cpu().tolist()
-    )
-    return tuple(right - left for left, right in zip(values, values[1:]))
-
-
 def _triton_causal_short_conv(
     hidden: Tensor, convolution: nn.Conv1d, attention: PackedAttention
 ) -> Tensor:
@@ -1066,30 +1108,19 @@ def _triton_causal_short_conv(
     return output.squeeze(0)
 
 
-def _triton_chunk_kda():
-    try:
-        from fla.ops.kda import chunk_kda
-    except Exception as exc:
-        raise RuntimeError(f"failed importing FLA KDA training kernel: {exc}") from exc
-
-    implementation = chunk_kda
-    seen: set[int] = set()
-    while hasattr(implementation, "__wrapped__"):
-        identity = id(implementation)
-        if identity in seen:
-            raise RuntimeError("FLA chunk_kda wrapper cycle detected")
-        seen.add(identity)
-        implementation = implementation.__wrapped__
-    if (
-        not callable(implementation)
-        or implementation.__name__ != "chunk_kda"
-        or implementation.__module__ != "fla.ops.kda.chunk"
-    ):
-        raise RuntimeError(
-            "unable to resolve the FLA Triton chunk_kda implementation; "
-            f"got {implementation!r}"
-        )
-    return implementation
+def _static_causal_short_conv(
+    hidden: Tensor,
+    convolution: nn.Conv1d,
+    attention: PackedAttention,
+) -> Tensor:
+    if _STATIC_CAUSAL_CONV is None:
+        raise RuntimeError("static Student causal convolution was not prepared")
+    output = _STATIC_CAUSAL_CONV(
+        hidden.unsqueeze(0),
+        convolution.weight.reshape(hidden.shape[-1], -1),
+        attention.cu_seqlens,
+    )
+    return output.squeeze(0)
 
 
 class KDAAttention(nn.Module):
@@ -1123,17 +1154,16 @@ class KDAAttention(nn.Module):
         self.o_norm = _RMSNorm(config.head_dim, config.rms_norm_eps, config.dtype)
         self.o_proj = nn.Linear(projection, config.hidden_size, **factory)
 
-    def forward(self, hidden: Tensor, attention: PackedAttention) -> Tensor:
-        self._executed_backend = None
-        if hidden.device.type != "cuda" or hidden.dtype is not torch.bfloat16:
-            raise RuntimeError(
-                "KDA training requires CUDA BF16 hidden states, got "
-                f"{hidden.device}/{hidden.dtype}"
-            )
+    def _compute(
+        self,
+        hidden: Tensor,
+        attention: PackedAttention,
+        causal_convolution: object,
+    ) -> Tensor:
         tokens = hidden.shape[0]
-        q = _triton_causal_short_conv(self.q_proj(hidden), self.q_conv1d, attention)
-        k = _triton_causal_short_conv(self.k_proj(hidden), self.k_conv1d, attention)
-        v = _triton_causal_short_conv(self.v_proj(hidden), self.v_conv1d, attention)
+        q = causal_convolution(self.q_proj(hidden), self.q_conv1d, attention)
+        k = causal_convolution(self.k_proj(hidden), self.k_conv1d, attention)
+        v = causal_convolution(self.v_proj(hidden), self.v_conv1d, attention)
         raw_gate = self.f_proj(hidden)
         beta = self.b_proj(hidden).float().sigmoid().to(hidden.dtype)
         q = q.view(1, tokens, self.config.num_heads, self.config.head_dim)
@@ -1143,24 +1173,16 @@ class KDAAttention(nn.Module):
             1, tokens, self.config.num_heads, self.config.head_dim
         )
         beta = beta.view(1, tokens, self.config.num_heads)
-        chunk_kda = _triton_chunk_kda()
-        output, final_state = chunk_kda(
-            q=q,
-            k=k,
-            v=v,
-            g=raw_gate,
-            beta=beta,
-            A_log=self.A_log,
-            dt_bias=self.dt_bias,
-            output_final_state=False,
-            use_qk_l2norm_in_kernel=True,
-            use_gate_in_kernel=True,
-            safe_gate=self.config.safe_gate,
-            lower_bound=self.config.lower_bound,
-            cu_seqlens=attention.cu_seqlens,
+        output = static_kda(
+            q,
+            k,
+            v,
+            raw_gate,
+            beta,
+            self.A_log,
+            self.dt_bias,
+            attention.cu_seqlens,
         )
-        if final_state is not None:
-            raise RuntimeError("KDA returned an unexpected final state during training")
         expected = (1, tokens, self.config.num_heads, self.config.head_dim)
         if tuple(output.shape) != expected:
             raise RuntimeError(
@@ -1171,7 +1193,28 @@ class KDAAttention(nn.Module):
             1, tokens, self.config.num_heads, self.config.head_dim
         )
         output = output * output_gate.float().sigmoid().to(output.dtype)
-        result = self.o_proj(output.reshape(tokens, -1))
+        return self.o_proj(output.reshape(tokens, -1))
+
+    def forward_static(
+        self,
+        hidden: Tensor,
+        positions: Tensor,
+        cu_seqlens: Tensor,
+    ) -> Tensor:
+        return self._compute(
+            hidden,
+            PackedAttention(cu_seqlens, positions, 8_192),
+            _static_causal_short_conv,
+        )
+
+    def forward(self, hidden: Tensor, attention: PackedAttention) -> Tensor:
+        self._executed_backend = None
+        if hidden.device.type != "cuda" or hidden.dtype is not torch.bfloat16:
+            raise RuntimeError(
+                "KDA training requires CUDA BF16 hidden states, got "
+                f"{hidden.device}/{hidden.dtype}"
+            )
+        result = self._compute(hidden, attention, _triton_causal_short_conv)
         self._executed_backend = "triton"
         return result
 
@@ -1179,6 +1222,116 @@ class KDAAttention(nn.Module):
 def _rotate_half(hidden: Tensor) -> Tensor:
     first, second = hidden.chunk(2, dim=-1)
     return torch.cat((-second, first), dim=-1)
+
+
+def _validate_cutlass_grad_bias_placeholder(grad_bias: Tensor | None) -> None:
+    if grad_bias is None:
+        return
+    if grad_bias.ndim != 0:
+        raise RuntimeError(
+            "static CUTLASS attention bias-gradient placeholder shape drift: "
+            f"got {tuple(grad_bias.shape)}"
+        )
+
+
+class _StaticCutlassAttentionFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx: object,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        cu_seqlens: Tensor,
+        scale: float,
+    ) -> Tensor:
+        output, logsumexp, seed, offset, _, _ = (
+            torch.ops.aten._efficient_attention_forward.default(
+                query,
+                key,
+                value,
+                None,
+                cu_seqlens,
+                cu_seqlens,
+                8192,
+                8192,
+                0.0,
+                1,
+                True,
+                scale=scale,
+                seqlen_k=None,
+                window_size=None,
+            )
+        )
+        ctx.save_for_backward(  # type: ignore[attr-defined]
+            query,
+            key,
+            value,
+            output,
+            cu_seqlens,
+            logsumexp,
+            seed,
+            offset,
+        )
+        ctx.scale = scale  # type: ignore[attr-defined]
+        return output
+
+    @staticmethod
+    def backward(
+        ctx: object,
+        grad_output: Tensor,
+    ) -> tuple[Tensor | None, ...]:
+        (
+            query,
+            key,
+            value,
+            output,
+            cu_seqlens,
+            logsumexp,
+            seed,
+            offset,
+        ) = ctx.saved_tensors  # type: ignore[attr-defined]
+        grad_query, grad_key, grad_value, grad_bias = (
+            torch.ops.aten._efficient_attention_backward.default(
+                grad_output.contiguous(),
+                query,
+                key,
+                value,
+                None,
+                output,
+                cu_seqlens,
+                cu_seqlens,
+                8192,
+                8192,
+                logsumexp,
+                0.0,
+                seed,
+                offset,
+                1,
+                False,
+                scale=ctx.scale,  # type: ignore[attr-defined]
+                num_splits_key=None,
+                window_size=None,
+                shared_storage_dqdkdv=False,
+            )
+        )
+        _validate_cutlass_grad_bias_placeholder(grad_bias)
+        return grad_query, grad_key, grad_value, None, None
+
+
+def _static_cutlass_attention(
+    query: Tensor,
+    key: Tensor,
+    value: Tensor,
+    cu_seqlens: Tensor,
+    scale: float,
+) -> Tensor:
+    return _StaticCutlassAttentionFunction.apply(
+        query,
+        key,
+        value,
+        cu_seqlens,
+        scale,
+    )
 
 
 class MLAAttention(nn.Module):
@@ -1256,20 +1409,7 @@ class MLAAttention(nn.Module):
             k_pair_interleaved,
         )
 
-    def forward(self, hidden: Tensor, attention: PackedAttention) -> Tensor:
-        self._executed_backend = None
-        if hidden.device.type != "cuda" or hidden.dtype is not torch.bfloat16:
-            raise RuntimeError(
-                "MLA training requires CUDA BF16 hidden states, got "
-                f"{hidden.device}/{hidden.dtype}"
-            )
-        try:
-            from xformers.ops import memory_efficient_attention
-            from xformers.ops.fmha import MemoryEfficientAttentionCutlassOp
-            from xformers.ops.fmha.attn_bias import BlockDiagonalCausalMask
-        except Exception as exc:
-            raise RuntimeError(f"failed importing xFormers CUTLASS MLA: {exc}") from exc
-
+    def _compute(self, hidden: Tensor, attention: PackedAttention) -> Tensor:
         tokens = hidden.shape[0]
         qk_head_dim = self.config.qk_nope_head_dim + self.config.qk_rope_head_dim
         q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden)))
@@ -1296,22 +1436,13 @@ class MLAAttention(nn.Module):
             (k_nope, k_rope.expand(-1, self.config.num_heads, -1)), dim=-1
         )
         query = torch.cat((q_nope, q_rope), dim=-1)
-        lengths = _packed_lengths(attention)
-        bias = BlockDiagonalCausalMask.from_seqlens(
-            lengths, device=hidden.device
+        output = _static_cutlass_attention(
+            query.unsqueeze(0),
+            key.unsqueeze(0),
+            value.unsqueeze(0),
+            attention.cu_seqlens,
+            self.scaling,
         )
-        try:
-            output = memory_efficient_attention(
-                query.unsqueeze(0),
-                key.unsqueeze(0),
-                value.unsqueeze(0),
-                attn_bias=bias,
-                p=0.0,
-                scale=self.scaling,
-                op=MemoryEfficientAttentionCutlassOp,
-            )
-        except Exception as exc:
-            raise RuntimeError(f"CUTLASS MLA execution failed: {exc}") from exc
         expected = (1, tokens, self.config.num_heads, self.config.v_head_dim)
         if tuple(output.shape) != expected:
             raise RuntimeError(
@@ -1319,7 +1450,27 @@ class MLAAttention(nn.Module):
             )
         gate = self.g_proj(hidden).float().sigmoid().to(hidden.dtype)
         output = output.squeeze(0) * gate.unsqueeze(-1)
-        result = self.dense(output.reshape(tokens, -1))
+        return self.dense(output.reshape(tokens, -1))
+
+    def forward_static(
+        self,
+        hidden: Tensor,
+        positions: Tensor,
+        cu_seqlens: Tensor,
+    ) -> Tensor:
+        return self._compute(
+            hidden,
+            PackedAttention(cu_seqlens, positions, 8_192),
+        )
+
+    def forward(self, hidden: Tensor, attention: PackedAttention) -> Tensor:
+        self._executed_backend = None
+        if hidden.device.type != "cuda" or hidden.dtype is not torch.bfloat16:
+            raise RuntimeError(
+                "MLA training requires CUDA BF16 hidden states, got "
+                f"{hidden.device}/{hidden.dtype}"
+            )
+        result = self._compute(hidden, attention)
         self._executed_backend = "cutlass"
         return result
 
@@ -1345,6 +1496,22 @@ class LingStudentBlock(nn.Module):
         self, hidden: Tensor, attention: PackedAttention
     ) -> tuple[Tensor, Tensor]:
         attention_output = self.attention(self.input_layernorm(hidden), attention)
+        attention_residual = hidden + attention_output
+        router_input = self.post_attention_layernorm(attention_residual)
+        block_output = attention_residual + self.shared_expert(router_input)
+        return block_output, router_input
+
+    def forward_static(
+        self,
+        hidden: Tensor,
+        positions: Tensor,
+        cu_seqlens: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        attention_output = self.attention.forward_static(
+            self.input_layernorm(hidden),
+            positions,
+            cu_seqlens,
+        )
         attention_residual = hidden + attention_output
         router_input = self.post_attention_layernorm(attention_residual)
         block_output = attention_residual + self.shared_expert(router_input)
@@ -1380,6 +1547,35 @@ class LingStudent(nn.Module):
         self.lm_head.weight.requires_grad_(False)
         if self.embedding.weight.data_ptr() == self.lm_head.weight.data_ptr():
             raise RuntimeError("embedding and LM head must have independent storage")
+        self._static_execution_sealed = False
+
+    def seal_for_static_execution(self) -> None:
+        if self._static_execution_sealed:
+            raise RuntimeError("Student static execution is already sealed")
+        self._static_execution_sealed = True
+
+    def static_forward(
+        self,
+        input_ids: Tensor,
+        positions: Tensor,
+        cu_seqlens: Tensor,
+    ) -> tuple[Tensor, ...]:
+        if not torch.compiler.is_compiling():
+            raise RuntimeError(
+                "static Student graph entry cannot execute eagerly"
+            )
+        hidden = self.embedding(input_ids)
+        router_inputs: tuple[Tensor, ...] = ()
+        for block in self.blocks:
+            hidden, router_input = activation_checkpoint.checkpoint(
+                block.forward_static,
+                hidden,
+                positions,
+                cu_seqlens,
+                use_reentrant=False,
+            )
+            router_inputs = (*router_inputs, router_input)
+        return (*router_inputs, hidden)
 
     @property
     def backend_report(self) -> dict[str, str]:
@@ -1424,6 +1620,13 @@ class LingStudent(nn.Module):
         *,
         return_logits: bool = False,
     ) -> StudentForward:
+        if self._static_execution_sealed and (
+            self.training or not torch.is_inference_mode_enabled()
+        ):
+            raise RuntimeError(
+                "raw/eager Student forward is sealed after static compilation; "
+                "only eval mode inside torch.inference_mode() is allowed"
+            )
         if not isinstance(input_ids, Tensor):
             raise TypeError(f"input_ids must be a torch.Tensor, got {type(input_ids).__name__}")
         if input_ids.ndim == 2:
@@ -1503,6 +1706,7 @@ __all__ = [
     "StudentForward",
     "dequantize_block_fp8",
     "load_student_weights",
+    "prepare_static_student_runtime",
     "validate_packed_attention",
     "validate_training_backends",
 ]

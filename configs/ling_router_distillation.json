@@ -137,6 +137,21 @@
       "third_party/composable_kernel_tiled": "50fad035248b154cdfa4505cf5de7465ce146149",
       "third_party/cutlass": "8afb19d9047afc26816a046059afe66763e68aa5"
     },
+    "torch_attention_meta_patch": "patches/torch-2.13-efficient-attention-backward-meta.patch",
+    "torch_attention_meta_patch_sha256": "475809ebf80cde189f44c54ad43c55467ac37b613c016cf959c800fbd97c0de4",
+    "torch_attention_meta_relative_path": "torch/_meta_registrations.py",
+    "torch_attention_meta_preimage_sha256": "382cfd231f3d8ca0de04aae57e9a523e23eb7d8055c9485f4effb046eb7807d0",
+    "torch_attention_meta_postimage_sha256": "1eeb2396f3ef545711c5518ec251ad7c9be267d642872e11fcbc01abef598afd",
+    "static_kda_source": "ling_static_kda.py",
+    "static_kda_source_digest": "6fda53edd4b30da50ec3d5406b7eb9f37274f58432f188a56bc2dc908594621f",
+    "static_attention_backend": {
+      "kda_provider_sha256": "5b6aef8b3d3c50b37e86aa8337e4e0329ca33328847b0e68ff2fb7a00c71f6e4",
+      "mla_provider_sha256": "1dc2ebd5b71fdc5150ab5ce4343d6f7e1b703826f753a12c6919dbef8de7243f",
+      "compute_capability": [8, 9],
+      "kda_chunk_size": 64,
+      "max_seqlen": 8192,
+      "numeric_oracle_sha256": "957c558533ec45397d74c4c88549decaac94fb176815bc42856d1e305d1c1c97"
+    },
     "vllm_source": "/mnt/s8t/scratch-up-llm/playground/cache/vllm-ling-v3",
     "vllm_commit": "ba1cdcfcf05f581d1f58cc911644fed62317c8c6",
     "flashinfer": "0.6.16.post4",
@@ -158,10 +173,16 @@
     "runtime_receipt": "ling-runtime.json",
     "vllm_patch": "patches/vllm_bailing_moe_v3_taps.patch",
     "vllm_patch_preimages": {
+      "vllm/compilation/compiler_interface.py": "8d84e2864bf83f754bae9e9f77119e0287cca9f97f5fa5ec2535e07b5ad88944",
+      "vllm/compilation/decorators.py": "dd7167637a478aeaea3f2410a727ddefc702bda1d9bf632831c2a8b4811ebb1e",
+      "vllm/config/scheduler.py": "3cf5d41a5d662ab0eada6f3128e2538abc0a250d6aef82acab7df7dd84e498bc",
+      "vllm/config/vllm.py": "e5998e73e1ca0b2de5e4eb1c8ec898b6e1fe65d658f13b3e8971b28b4f87d9bc",
+      "vllm/engine/arg_utils.py": "b469c8356b1df4ed9d9ef40767938f6b2bfe372c0279df4369732962bee7c721",
       "vllm/model_executor/models/bailing_moe_v3.py": "da00743087b350e5c9f734df7f957e5d19c3309362587e4868914612d55c4aa9",
       "vllm/distributed/kv_transfer/kv_connector/v1/example_hidden_states_connector.py": "f7addcd445c0e55581d475beba99351f67d1539608ff73d1d5b158db84f160a7",
       "vllm/v1/core/kv_cache_utils.py": "7789a6c9f1f0663f2d0a199909ee9699d045c08782cd7f9c978ad0d6ed0ac7da",
       "vllm/v1/worker/gpu/attn_utils.py": "5f889b6694eb83cdfa1f2d099e646e2c985d5213a68168edc821038de58946a0",
+      "vllm/v1/worker/gpu_worker.py": "b07bf9e21c2ec380e9be874bd2df57ba672189bde404d61816ca92b003b799ab",
       "vllm/v1/worker/gpu_model_runner.py": "36dc040b14a00ee787243082f6596f33fb631f89ed85acf06e1822a531d55c9a"
     },
     "allowed_dirty_files": {

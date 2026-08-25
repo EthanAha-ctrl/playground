@@ -23,7 +23,7 @@ from ling_checkpoint import (
     save_checkpoint_atomic,
 )
 from ling_contract import CONFIG_PATH, Provenance, RunContext, TrainingCursor, load_config
-from ling_loss import TeacherTargets
+from ling_loss import TeacherTargets, alignment_loss
 from ling_student import StudentForward
 from ling_phase3 import Phase3Runtime, Phase3TrainingState, run_phase3
 
@@ -384,6 +384,9 @@ class _Runtime(Phase3Runtime):
         self._event("prompts")
         return self.eval_prompts
 
+    def preflight_student_runtime(self) -> None:
+        self._event("student-preflight")
+
     def build_training_state(self, context: RunContext, checkpoint: object):
         assert context is self.context
         assert any(
@@ -446,7 +449,7 @@ class _Runtime(Phase3Runtime):
             logits=None,
         )
         target = TeacherTargets(record.hidden, record.final_output, record.token_ids)
-        return target, output, record.eligible_mask
+        return alignment_loss(target, output, record.eligible_mask)
 
     def build_checkpoint_state(self, **values):
         return SimpleNamespace(**values)
@@ -556,7 +559,10 @@ def test_production_phase3_rejects_phase1_path_swap_before_binding_state_and_sha
     assert runtime._phase1_sha256 is None
 
 
-@pytest.mark.parametrize("failure", ("runtime", "checkpoint", "targets", "receipt", "oracle", "prompts"))
+@pytest.mark.parametrize(
+    "failure",
+    ("runtime", "checkpoint", "targets", "receipt", "oracle", "prompts", "student-preflight"),
+)
 def test_phase3_completes_every_preflight_before_training_allocation(
     tmp_path: Path,
     failure: str,
@@ -605,13 +611,14 @@ def test_phase3_consumes_every_complete_trajectory_and_publishes_ordered_boundar
     assert result.cursor.phase_eligible_tokens == 5
     assert result.cursor.optimizer_steps == runtime.initial_steps + 2
     assert result.teacher_construct_count == 0
-    assert runtime.events[:7] == [
+    assert runtime.events[:8] == [
         "runtime",
         "checkpoint",
         "targets",
         "receipt",
         "oracle",
         "prompts",
+        "student-preflight",
         "build",
     ]
     milestone = ["save:rolling", "eval", "tensorboard", "jsonl"]
@@ -623,10 +630,49 @@ def test_phase3_consumes_every_complete_trajectory_and_publishes_ordered_boundar
         "jsonl",
         "oob",
     ]
-    assert runtime.events[7:11] == milestone
+    assert runtime.events[8:12] == milestone
     assert runtime.events[-6:] == complete
     assert result.complete_checkpoint.is_file()
     assert result.oob_report.is_file()
+
+
+def test_production_phase3_forward_uses_compiled_static_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    student = _TinyStudent()
+    optimizer = torch.optim.SGD(student.parameters(), lr=0.1)
+    scheduler = TokenCosineScheduler(10, 0.1, 1e-3, 0.1)
+    calls: list[tuple[torch.Tensor, ...]] = []
+
+    def compiled(*inputs: torch.Tensor):
+        calls.append(inputs)
+        total = student.scale.float().square()
+        outputs = tuple(torch.zeros((8_192, 2), dtype=torch.bfloat16) for _ in range(13))
+        components = torch.zeros((13, 2), dtype=torch.float32)
+        return total, outputs, components
+
+    state = Phase3TrainingState(
+        student=student,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        parameters=tuple(student.parameters()),
+        compiled_student=compiled,
+    )
+    tensors = tuple(torch.zeros((), dtype=torch.float32) for _ in range(7))
+    monkeypatch.setattr(
+        ling_phase3,
+        "pack_static_microbatch",
+        lambda records: SimpleNamespace(tensors=lambda: tensors),
+    )
+
+    report = ling_phase3.ProductionPhase3Runtime().forward_student(
+        state,
+        SimpleNamespace(),
+    )
+
+    assert len(calls) == 1
+    assert len(calls[0]) == 7
+    assert report.total.requires_grad
 
 
 def test_phase3_resume_replays_manifest_but_skips_already_committed_prefix(
@@ -651,7 +697,7 @@ def test_phase3_resume_replays_manifest_but_skips_already_committed_prefix(
     assert result.cursor.global_eligible_tokens == runtime.initial_global + 5
     assert result.cursor.phase_eligible_tokens == 5
     assert result.cursor.optimizer_steps == runtime.initial_steps + 2
-    assert runtime.events[:9] == [
+    assert runtime.events[:10] == [
         "runtime",
         "checkpoint",
         "targets",
@@ -660,9 +706,10 @@ def test_phase3_resume_replays_manifest_but_skips_already_committed_prefix(
         "prompts",
         "checkpoint",
         "binding",
+        "student-preflight",
         "build",
     ]
-    assert runtime.events[9] == "publication"
+    assert runtime.events[10] == "publication"
 
 
 def test_phase3_resume_repairs_checkpointed_but_unpublished_eval_before_replay(
@@ -681,9 +728,10 @@ def test_phase3_resume_repairs_checkpointed_but_unpublished_eval_before_replay(
         prefetch_bound=2,
     )
 
-    assert runtime.events[6:14] == [
+    assert runtime.events[6:15] == [
         "checkpoint",
         "binding",
+        "student-preflight",
         "build",
         "publication",
         "eval",
@@ -744,7 +792,9 @@ def test_phase3_complete_resume_repairs_final_publication_and_runs_only_oob(
         "trajectory-1",
         "trajectory-2",
     )
-    assert runtime.events[9:] == [
+    assert runtime.events[8:] == [
+        "student-preflight",
+        "build",
         "ensure:complete",
         "publication",
         "eval",

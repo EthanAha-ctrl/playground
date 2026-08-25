@@ -52,6 +52,7 @@ from ling_targets import (
 )
 from ling_student import LingStudentConfig, _RMSNorm
 from ling_teacher import LingTeacher
+from ling_teacher_selection import require_selected_teacher_mode
 
 
 DEFERRED_MANIFEST_NAME = "deferred-long.json"
@@ -238,6 +239,7 @@ class ProductionPhase2Runtime:
     def open_teacher(self, context: RunContext) -> ContextManager[object]:
         return LingTeacher(
             context.config,
+            mode=require_selected_teacher_mode(context.config),
             max_request_tokens=context.config.schedule.deferred_max_tokens,
         )
 
